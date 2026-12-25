@@ -1,0 +1,147 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{InputEvent, OsKind, QualityPreset, VideoCodecKind};
+
+/// Information about a physical or virtual display on the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub id: u32,
+    pub name: String,
+    pub is_primary: bool,
+    /// Origin in host virtual desktop coordinates (logical points on macOS, physical px on Windows).
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// Physical pixel width.
+    pub width: u32,
+    /// Physical pixel height.
+    pub height: u32,
+    /// Backing scale factor (e.g., 2.0 on Retina macOS, 1.5 on 150% Windows DPI).
+    pub scale_factor: f32,
+}
+
+/// Authentication method required by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthMethod {
+    /// Controller's Ed25519 key is already trusted; sign challenge directly.
+    TrustedKey,
+    /// Require 6-digit PIN or fixed password proof (bound to TLS exporter secret).
+    PinOrPassword,
+    /// Host requires interactive user approval on top of PIN.
+    PinAndManualApproval,
+}
+
+/// Capabilities negotiated upon successful authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilities {
+    pub os: OsKind,
+    pub host_name: String,
+    pub supported_video_codecs: Vec<VideoCodecKind>,
+    pub supports_audio: bool,
+    pub supports_file_transfer: bool,
+    pub supports_clipboard: bool,
+}
+
+/// Clipboard content synchronized between peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardPayload {
+    Text(String),
+    /// PNG-encoded RGBA image bytes.
+    ImagePng(Vec<u8>),
+}
+
+/// Remote cursor shape hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    Arrow,
+    IBeam,
+    Pointer,
+    Crosshair,
+    ResizeEw,
+    ResizeNs,
+    ResizeNwSe,
+    ResizeNeSw,
+    Grab,
+    Grabbing,
+    Hidden,
+}
+
+/// Reliable control-channel messages exchanged over the primary bidirectional QUIC stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    // --- Handshake & Authentication ---
+    AuthHello {
+        protocol_version: u16,
+        device_id: String,
+        device_name: String,
+        os: OsKind,
+        public_key: [u8; 32],
+    },
+    AuthChallenge {
+        method: AuthMethod,
+        salt: [u8; 32],
+        host_device_id: String,
+        host_name: String,
+        host_os: OsKind,
+        host_public_key: [u8; 32],
+    },
+    AuthResponse {
+        /// Ed25519 signature over (tls_exporter_secret || salt).
+        key_signature: Vec<u8>,
+        /// Optional HMAC-SHA256(Argon2(pin, salt), tls_exporter_secret) for PIN/password auth.
+        pin_proof: Option<[u8; 32]>,
+        /// Controller asks host to remember this device in its trusted list.
+        request_trust: bool,
+    },
+    AuthResult {
+        accepted: bool,
+        reason: Option<String>,
+        capabilities: Option<HostCapabilities>,
+        displays: Vec<DisplayInfo>,
+    },
+
+    // --- Session & Video Control ---
+    DisplayList(Vec<DisplayInfo>),
+    SelectDisplay {
+        display_id: u32,
+        preferred_codec: Option<VideoCodecKind>,
+        quality: QualityPreset,
+    },
+    RequestKeyFrame {
+        display_id: u32,
+    },
+    VideoConfigUpdate {
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+        scale_percent: u8,
+    },
+    AudioControl {
+        enabled: bool,
+    },
+
+    // --- Input & Cursor ---
+    Input(InputEvent),
+    CursorUpdate {
+        visible: bool,
+        shape: CursorShape,
+    },
+
+    // --- Clipboard ---
+    ClipboardSync {
+        /// SHA-256 of canonical clipboard content for deduplication / loop prevention.
+        content_hash: [u8; 32],
+        payload: ClipboardPayload,
+    },
+
+    // --- Keepalive & Telemetry ---
+    Ping {
+        seq: u64,
+        sent_at_us: u64,
+    },
+    Pong {
+        seq: u64,
+        sent_at_us: u64,
+    },
+    Disconnect {
+        reason: String,
+    },
+}

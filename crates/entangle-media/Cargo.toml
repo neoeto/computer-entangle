@@ -1,0 +1,18 @@
+[package]
+name = "entangle-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+entangle-proto.workspace = true
+entangle-transport.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+xcap = "0.11"
+openh264 = "0.9"
+rusty-opus = "1"
+cpal = "0.18"
+ringbuf = "0.4"

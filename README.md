@@ -1,0 +1,47 @@
+# Computer Entangle
+
+纯 Rust 全栈（`Iced 0.14` + `wgpu` + `QUIC/TLS 1.3`）跨平台（macOS & Windows）局域网远程控制应用，主控与被控二合一，并面向公网远程控制预留了完整的传输层扩展架构。
+
+## 核心能力（v1 局域网版）
+
+- **低延迟桌面串流与 GPU 直出渲染**：
+  - 跨平台多显示器采集（macOS `ScreenCaptureKit`/CoreGraphics、Windows `DXGI`/`WGC`）
+  - Apple Silicon `VideoToolbox` 原生硬件 H.264/H.265 编码 + 跨平台 `OpenH264` 编解码兜底 + `RawRGBA` 调试模式
+  - `Iced 0.14` `shader::Primitive` + `nv12.wgsl` 双平台统一 GPU 着色器直出（复用持久化纹理，零帧间显存抖动）
+  - 基于 QUIC 遥测的自适应码率/帧率控制器（ABR）
+- **完整键鼠与双向剪贴板**：
+  - 统一物理键码映射，macOS ↔ Windows 智能 `Cmd ↔ Ctrl` 快捷键互转（支持切换为原样透传）
+  - 高分屏 Retina / 多显示器不同 DPI 精确坐标映射，失焦/断连自动释放按键防卡键
+  - 双向文本与 PNG 图片剪贴板同步（SHA-256 哈希去重防回环）
+- **远程系统音频回传**：
+  - `cpal 0.18` 跨平台系统音频环回采集（无需第三方虚拟声卡）+ 纯 Rust `rusty-opus` 编解码 + QUIC 不可靠数据报（Datagram）传输 + 无锁环形抖动缓冲播放
+- **双栏文件传输管理器**：
+  - 独立 QUIC 双向流多路复用（不阻塞键鼠与画面）
+  - 双栏目录浏览、支持画布拖放快捷上传、256 KiB 分块传输、`.entangle.part` 断点续传与 BLAKE3 完整性校验
+- **安全与发现**：
+  - mDNS (`_entangle._udp.local.`) 局域网自动发现 + 手动 `IP:Port` 直连
+  - Ed25519 设备身份 + 自签名 X.509 mTLS (TLS 1.3) + 绑定 TLS Exporter 的 Argon2id 6 位动态连接码/固定密码认证 + 可信设备免密直连与人工确认开关
+- **公网扩展预留（v2 Ready）**：
+  - `entangle-transport` 抽象了 `EndpointLocator::WanPeer`、`SignalingClient` 与 `RelayClient`，未来只需在 `quinn::Endpoint::new_with_abstract_socket` 底层接入 ICE/STUN 打洞与中继封装，上层音视频、控制、文件与端到端加密零改动。
+
+## 快速运行
+
+```bash
+# 运行全部测试
+cargo test --workspace
+
+# 启动应用（Release 模式推荐获得最佳编解码帧率）
+cargo run -p entangle-app --release
+```
+
+### 单机双开回环测试（支持 `--profile` 与 `--port`）
+
+```bash
+# 终端 1：启动被控端实例
+cargo run -p entangle-app --release -- --profile host --port 29480
+
+# 终端 2：启动主控端实例
+cargo run -p entangle-app --release -- --profile client --port 29481
+```
+
+> **macOS 提示**：作为被控端使用时，请在「系统设置 → 隐私与安全性」中授予应用 **屏幕录制** 与 **辅助功能** 权限（应用左侧面板提供状态检测与一键跳转按钮）。

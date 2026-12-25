@@ -1,0 +1,415 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use entangle_identity::{
+    DeviceId, DeviceIdentity, TLS_EXPORTER_LABEL, build_client_tls_config, build_server_tls_config,
+    extract_ed25519_pubkey,
+};
+use entangle_proto::{
+    AudioDatagram, BiStreamKind, MAX_VIDEO_FRAME_BYTES, UniStreamKind, VideoFrameHeader,
+    encode_framed, read_framed,
+};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use rustls_pki_types::CertificateDer;
+
+use crate::{
+    ConnectionMetrics, EndpointLocator, TransportConnector, TransportError, TransportRouteKind,
+};
+
+/// Dual-role QUIC endpoint (simultaneously listens for incoming Host connections and initiates
+/// outbound Controller connections over the same UDP socket).
+#[derive(Clone)]
+pub struct QuicTransport {
+    endpoint: Endpoint,
+    identity: DeviceIdentity,
+    local_addr: SocketAddr,
+}
+
+impl QuicTransport {
+    /// Bind a dual-role QUIC endpoint on `0.0.0.0:<port>` (or ephemeral port if `port == 0`).
+    /// Falls back to an ephemeral OS-assigned port if the preferred port is already in use.
+    pub fn bind(identity: DeviceIdentity, preferred_port: u16) -> Result<Self, TransportError> {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), preferred_port);
+        Self::bind_addr(identity, bind_addr)
+    }
+
+    /// Bind a dual-role QUIC endpoint on a specific local socket address.
+    pub fn bind_addr(identity: DeviceIdentity, bind_addr: SocketAddr) -> Result<Self, TransportError> {
+        let server_tls = build_server_tls_config(&identity)?;
+        let quic_server = QuicServerConfig::try_from(server_tls)
+            .map_err(|e| TransportError::Identity(entangle_identity::IdentityError::Tls(e.to_string())))?;
+
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        server_config.transport_config(Arc::new(build_low_latency_transport_config()));
+
+        let endpoint = match Endpoint::server(server_config.clone(), bind_addr) {
+            Ok(ep) => ep,
+            Err(_) if bind_addr.port() != 0 => {
+                let fallback = SocketAddr::new(bind_addr.ip(), 0);
+                Endpoint::server(server_config, fallback)?
+            }
+            Err(e) => return Err(TransportError::Io(e)),
+        };
+
+        let local_addr = endpoint.local_addr()?;
+        Ok(Self {
+            endpoint,
+            identity,
+            local_addr,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn identity(&self) -> &DeviceIdentity {
+        &self.identity
+    }
+
+    /// Accept the next incoming QUIC connection on this host endpoint.
+    pub async fn accept(&self) -> Result<TransportSession, TransportError> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(TransportError::EndpointClosed)?;
+        let conn = incoming.await?;
+        Ok(TransportSession {
+            conn,
+            route: TransportRouteKind::LanDirect,
+        })
+    }
+
+    /// Gracefully close the endpoint and all active connections.
+    pub fn close(&self) {
+        self.endpoint.close(VarInt::from_u32(0), b"shutdown");
+    }
+
+    fn client_config(
+        &self,
+        expected_device_id: Option<DeviceId>,
+    ) -> Result<quinn::ClientConfig, TransportError> {
+        let client_tls = build_client_tls_config(&self.identity, expected_device_id)?;
+        let quic_client = QuicClientConfig::try_from(client_tls)
+            .map_err(|e| TransportError::Identity(entangle_identity::IdentityError::Tls(e.to_string())))?;
+        let mut cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+        cfg.transport_config(Arc::new(build_low_latency_transport_config()));
+        Ok(cfg)
+    }
+}
+
+#[async_trait]
+impl TransportConnector for QuicTransport {
+    async fn connect(&self, target: &EndpointLocator) -> Result<TransportSession, TransportError> {
+        match target {
+            EndpointLocator::LanDirect {
+                addr,
+                expected_device_id,
+            } => {
+                let cfg = self.client_config(expected_device_id.clone())?;
+                let server_name = expected_device_id
+                    .as_ref()
+                    .map(|id| format!("{}.entangle.local", id.as_str().to_lowercase()))
+                    .unwrap_or_else(|| "localhost".to_string());
+                let conn = self.endpoint.connect_with(cfg, *addr, &server_name)?.await?;
+                Ok(TransportSession {
+                    conn,
+                    route: TransportRouteKind::LanDirect,
+                })
+            }
+            EndpointLocator::WanPeer { device_id, .. } => Err(TransportError::WanNotConfigured(
+                format!(
+                    "WAN peer {device_id} requires Phase-2 Signaling/ICE/Relay connector"
+                ),
+            )),
+        }
+    }
+}
+
+fn build_low_latency_transport_config() -> TransportConfig {
+    let mut tc = TransportConfig::default();
+    tc.keep_alive_interval(Some(Duration::from_secs(5)));
+    tc.max_idle_timeout(Some(
+        Duration::from_secs(20)
+            .try_into()
+            .expect("valid idle timeout"),
+    ));
+    tc.initial_rtt(Duration::from_millis(5));
+    tc.datagram_receive_buffer_size(Some(256 * 1024));
+    tc.datagram_send_buffer_size(256 * 1024);
+    tc.max_concurrent_uni_streams(VarInt::from_u32(256));
+    tc.max_concurrent_bidi_streams(VarInt::from_u32(64));
+    tc
+}
+
+/// Authenticated/encrypted QUIC session exposing Entangle's 4 logical channel classes:
+/// - Control (reliable bidirectional)
+/// - Video (per-frame unidirectional stream with zero HoL blocking)
+/// - Audio (unreliable QUIC datagrams)
+/// - FileControl / FileTransfer (multiplexed bidirectional streams)
+#[derive(Clone)]
+pub struct TransportSession {
+    conn: Connection,
+    route: TransportRouteKind,
+}
+
+impl TransportSession {
+    pub fn remote_address(&self) -> SocketAddr {
+        self.conn.remote_address()
+    }
+
+    pub fn route_kind(&self) -> TransportRouteKind {
+        self.route
+    }
+
+    /// Extract the verified Ed25519 public key from the peer's mTLS certificate.
+    pub fn peer_public_key(&self) -> Result<[u8; 32], TransportError> {
+        let identity = self
+            .conn
+            .peer_identity()
+            .ok_or_else(|| TransportError::InvalidPeerCert("missing peer certificate".into()))?;
+        let certs = identity
+            .downcast::<Vec<CertificateDer<'static>>>()
+            .map_err(|_| TransportError::InvalidPeerCert("unexpected peer identity type".into()))?;
+        let leaf = certs
+            .first()
+            .ok_or_else(|| TransportError::InvalidPeerCert("empty certificate chain".into()))?;
+        extract_ed25519_pubkey(leaf.as_ref())
+            .map_err(|e| TransportError::InvalidPeerCert(e.to_string()))
+    }
+
+    /// Export 32-byte TLS 1.3 session-bound keying material for MITM-proof authentication.
+    pub fn tls_exporter_secret(&self) -> Result<[u8; 32], TransportError> {
+        let mut out = [0u8; 32];
+        self.conn
+            .export_keying_material(&mut out, TLS_EXPORTER_LABEL, b"entangle")
+            .map_err(|e| TransportError::KeyExport(format!("{e:?}")))?;
+        Ok(out)
+    }
+
+    /// Open a tagged bidirectional stream (Control, FileControl, or FileTransfer).
+    pub async fn open_bi_stream(
+        &self,
+        kind: BiStreamKind,
+    ) -> Result<(SendStream, RecvStream), TransportError> {
+        let (mut send, recv) = self.conn.open_bi().await?;
+        let priority = match kind {
+            BiStreamKind::Control => 100,
+            BiStreamKind::FileControl => 20,
+            BiStreamKind::FileTransfer => 0,
+        };
+        let _ = send.set_priority(priority);
+        send.write_all(&[kind as u8]).await?;
+        Ok((send, recv))
+    }
+
+    /// Accept the next incoming bidirectional stream and read its `BiStreamKind` header byte.
+    pub async fn accept_bi_stream(
+        &self,
+    ) -> Result<(BiStreamKind, SendStream, RecvStream), TransportError> {
+        let (send, mut recv) = self.conn.accept_bi().await?;
+        let mut kind_byte = [0u8; 1];
+        recv.read_exact(&mut kind_byte).await?;
+        let kind = BiStreamKind::try_from(kind_byte[0])?;
+        Ok((kind, send, recv))
+    }
+
+    /// Send one encoded video frame on its own unidirectional QUIC stream (avoids inter-frame HoL).
+    pub async fn send_video_frame(
+        &self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let mut send = self.conn.open_uni().await?;
+        // Keyframes get higher transmission priority than delta frames.
+        let _ = send.set_priority(if header.is_keyframe { 80 } else { 50 });
+        let header_bytes = encode_framed(header, 4096)?;
+        send.write_all(&[UniStreamKind::VideoFrame as u8]).await?;
+        send.write_all(&header_bytes).await?;
+        send.write_all(payload).await?;
+        send.finish().map_err(|_| TransportError::EndpointClosed)?;
+        Ok(())
+    }
+
+    /// Receive the next video frame from an incoming unidirectional QUIC stream.
+    pub async fn accept_video_frame(&self) -> Result<(VideoFrameHeader, Vec<u8>), TransportError> {
+        let mut recv = self.conn.accept_uni().await?;
+        let mut kind_byte = [0u8; 1];
+        recv.read_exact(&mut kind_byte).await?;
+        let _ = UniStreamKind::try_from(kind_byte[0])?;
+        let header: VideoFrameHeader = read_framed(&mut recv, 4096).await?;
+        let len = header.payload_len as usize;
+        if len > MAX_VIDEO_FRAME_BYTES {
+            return Err(TransportError::Proto(
+                entangle_proto::ProtoError::FrameTooLarge {
+                    actual: len,
+                    limit: MAX_VIDEO_FRAME_BYTES,
+                },
+            ));
+        }
+        let mut payload = vec![0u8; len];
+        recv.read_exact(&mut payload).await?;
+        Ok((header, payload))
+    }
+
+    /// Send one low-latency audio packet via QUIC unreliable datagram.
+    pub fn send_audio_datagram(&self, packet: &AudioDatagram) -> Result<(), TransportError> {
+        let bytes = postcard::to_allocvec(packet).map_err(entangle_proto::ProtoError::from)?;
+        self.conn.send_datagram(Bytes::from(bytes))?;
+        Ok(())
+    }
+
+    /// Receive the next unreliable audio datagram.
+    pub async fn recv_audio_datagram(&self) -> Result<AudioDatagram, TransportError> {
+        let raw = self.conn.read_datagram().await?;
+        let pkt: AudioDatagram =
+            postcard::from_bytes(&raw).map_err(entangle_proto::ProtoError::from)?;
+        Ok(pkt)
+    }
+
+    /// Snapshot live QUIC connection statistics for ABR and UI telemetry.
+    pub fn metrics(&self) -> ConnectionMetrics {
+        let stats = self.conn.stats();
+        ConnectionMetrics {
+            rtt_ms: self.conn.rtt().as_secs_f32() * 1000.0,
+            lost_packets: stats.path.lost_packets,
+            congestion_events: stats.path.congestion_events,
+            cwnd_bytes: stats.path.cwnd,
+            sent_bytes: stats.udp_tx.bytes,
+            recv_bytes: stats.udp_rx.bytes,
+            route: Some(self.route),
+        }
+    }
+
+    pub fn close(&self, reason: &str) {
+        self.conn
+            .close(VarInt::from_u32(0), reason.as_bytes());
+    }
+
+    pub async fn closed(&self) {
+        let _ = self.conn.closed().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entangle_proto::{
+        AudioCodecKind, AudioDatagramHeader, ControlMessage, MAX_CONTROL_FRAME_BYTES,
+        VideoCodecKind, write_framed,
+    };
+
+    #[tokio::test]
+    async fn quic_loopback_multiplexes_control_video_and_audio() {
+        let host_id = DeviceIdentity::generate();
+        let client_id = DeviceIdentity::generate();
+
+        let host_ep = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let client_ep = QuicTransport::bind_addr(
+            client_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        let host_addr = host_ep.local_addr();
+        let expected_host_dev_id = host_id.device_id().clone();
+
+        let accept_task = tokio::spawn(async move { host_ep.accept().await.unwrap() });
+        let client_sess = client_ep
+            .connect(&EndpointLocator::LanDirect {
+                addr: host_addr,
+                expected_device_id: Some(expected_host_dev_id),
+            })
+            .await
+            .unwrap();
+        let host_sess = accept_task.await.unwrap();
+
+        // Verify mTLS peer keys & identical TLS exporter secret
+        assert_eq!(
+            client_sess.peer_public_key().unwrap(),
+            host_id.public_key_bytes()
+        );
+        assert_eq!(
+            host_sess.peer_public_key().unwrap(),
+            client_id.public_key_bytes()
+        );
+        assert_eq!(
+            client_sess.tls_exporter_secret().unwrap(),
+            host_sess.tls_exporter_secret().unwrap()
+        );
+
+        // 1. Control BiStream
+        let host_ctrl = host_sess.clone();
+        let ctrl_server = tokio::spawn(async move {
+            let (kind, mut send, mut recv) = host_ctrl.accept_bi_stream().await.unwrap();
+            assert_eq!(kind, BiStreamKind::Control);
+            let msg: ControlMessage = read_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+            write_framed(&mut send, &msg, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap();
+        });
+        let (mut c_send, mut c_recv) = client_sess
+            .open_bi_stream(BiStreamKind::Control)
+            .await
+            .unwrap();
+        let ping = ControlMessage::Ping {
+            seq: 9,
+            sent_at_us: 12345,
+        };
+        write_framed(&mut c_send, &ping, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap();
+        let echoed: ControlMessage = read_framed(&mut c_recv, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(echoed, ping);
+        ctrl_server.await.unwrap();
+
+        // 2. Video UniStream
+        let host_vid = host_sess.clone();
+        let vid_task = tokio::spawn(async move {
+            let hdr = VideoFrameHeader {
+                display_id: 1,
+                codec: VideoCodecKind::H264,
+                frame_id: 42,
+                pts_us: 16_666,
+                width: 1920,
+                height: 1080,
+                is_keyframe: true,
+                payload_len: 5,
+            };
+            host_vid.send_video_frame(&hdr, b"hello").await.unwrap();
+        });
+        let (hdr, payload) = client_sess.accept_video_frame().await.unwrap();
+        assert_eq!(hdr.frame_id, 42);
+        assert_eq!(payload, b"hello");
+        vid_task.await.unwrap();
+
+        // 3. Audio Datagram
+        let pkt = AudioDatagram {
+            header: AudioDatagramHeader {
+                seq: 7,
+                timestamp_ms: 20,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodecKind::Opus,
+            },
+            payload: vec![1, 2, 3, 4],
+        };
+        host_sess.send_audio_datagram(&pkt).unwrap();
+        let recv_pkt = client_sess.recv_audio_datagram().await.unwrap();
+        assert_eq!(recv_pkt, pkt);
+
+        client_sess.close("done");
+        host_sess.close("done");
+    }
+}

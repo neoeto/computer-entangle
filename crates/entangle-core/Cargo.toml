@@ -1,0 +1,20 @@
+[package]
+name = "entangle-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+entangle-proto.workspace = true
+entangle-identity.workspace = true
+entangle-transport.workspace = true
+entangle-media.workspace = true
+entangle-input.workspace = true
+entangle-files.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

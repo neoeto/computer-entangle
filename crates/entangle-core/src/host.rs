@@ -1,0 +1,780 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use entangle_files::{serve_file_control_stream, serve_file_transfer_stream};
+use entangle_identity::{
+    AppConfig, ConfigStore, DeviceId, generate_salt, generate_six_digit_pin, verify_pin_proof,
+    verify_session_challenge,
+};
+use entangle_input::{ClipboardBridge, NativeInputInjector};
+use entangle_media::{
+    AbrController, NativeScreenCapturer, ScreenCapturer, SystemAudioCapturer,
+    create_video_encoder, scale_rgba, supported_video_codecs,
+};
+use entangle_proto::{
+    AuthMethod, BiStreamKind, ControlMessage, DisplayInfo, HostCapabilities,
+    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset,
+    VideoFrameHeader, read_framed, write_framed,
+};
+use entangle_transport::{QuicTransport, TransportSession};
+use parking_lot::RwLock;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::CoreError;
+
+/// Information about a currently connected remote controller.
+#[derive(Debug, Clone)]
+pub struct ActiveControllerInfo {
+    pub session_id: u64,
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub os: OsKind,
+    pub remote_addr: SocketAddr,
+}
+
+/// Pending manual consent request shown in the Host UI when `require_manual_approval` is enabled.
+#[derive(Debug, Clone)]
+pub struct PendingApprovalInfo {
+    pub request_id: u64,
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub os: OsKind,
+    pub remote_addr: SocketAddr,
+}
+
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    Listening { port: u16 },
+    PinChanged(String),
+    ApprovalRequested(PendingApprovalInfo),
+    ControllerConnected(ActiveControllerInfo),
+    ControllerDisconnected { session_id: u64, reason: String },
+    Error(String),
+}
+
+struct SharedHostState {
+    config: RwLock<AppConfig>,
+    store: ConfigStore,
+    current_pin: RwLock<String>,
+    host_enabled: AtomicBool,
+    active_session: RwLock<Option<(ActiveControllerInfo, TransportSession)>>,
+    pending_approvals: RwLock<std::collections::HashMap<u64, oneshot::Sender<bool>>>,
+    next_id: AtomicU32,
+}
+
+/// Handle for controlling the running `HostService` from any UI or headless daemon.
+#[derive(Clone)]
+pub struct HostServiceHandle {
+    state: Arc<SharedHostState>,
+    events_tx: broadcast::Sender<HostEvent>,
+    transport: QuicTransport,
+}
+
+impl HostServiceHandle {
+    /// Start the host accept loop over an existing dual-role `QuicTransport`.
+    pub fn start(
+        transport: QuicTransport,
+        store: ConfigStore,
+        config: AppConfig,
+        capturer: Option<Arc<dyn ScreenCapturer>>,
+        enable_native_input: bool,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(64);
+        let initial_pin = generate_six_digit_pin();
+        let host_enabled = AtomicBool::new(config.host_enabled);
+
+        let state = Arc::new(SharedHostState {
+            config: RwLock::new(config),
+            store,
+            current_pin: RwLock::new(initial_pin),
+            host_enabled,
+            active_session: RwLock::new(None),
+            pending_approvals: RwLock::new(std::collections::HashMap::new()),
+            next_id: AtomicU32::new(1),
+        });
+
+        let capturer: Arc<dyn ScreenCapturer> =
+            capturer.unwrap_or_else(|| Arc::new(NativeScreenCapturer::new()));
+
+        let port = transport.local_addr().port();
+        let _ = events_tx.send(HostEvent::Listening { port });
+
+        let accept_transport = transport.clone();
+        let accept_state = state.clone();
+        let accept_events = events_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let session = match accept_transport.accept().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::info!("host accept loop ended: {e}");
+                        break;
+                    }
+                };
+                if !accept_state.host_enabled.load(Ordering::Relaxed) {
+                    session.close("host disabled");
+                    continue;
+                }
+                let st = accept_state.clone();
+                let ev = accept_events.clone();
+                let cap = capturer.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        handle_incoming_session(session, st, ev.clone(), cap, enable_native_input)
+                            .await
+                    {
+                        tracing::warn!("host session ended with error: {e}");
+                    }
+                });
+            }
+        });
+
+        Self {
+            state,
+            events_tx,
+            transport,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.transport.local_addr().port()
+    }
+
+    pub fn current_pin(&self) -> String {
+        self.state.current_pin.read().clone()
+    }
+
+    pub fn rotate_pin(&self) -> String {
+        let new_pin = generate_six_digit_pin();
+        *self.state.current_pin.write() = new_pin.clone();
+        let _ = self.events_tx.send(HostEvent::PinChanged(new_pin.clone()));
+        new_pin
+    }
+
+    pub fn set_host_enabled(&self, enabled: bool) {
+        self.state.host_enabled.store(enabled, Ordering::Relaxed);
+        {
+            let mut cfg = self.state.config.write();
+            cfg.host_enabled = enabled;
+            let _ = self.state.store.save(&cfg);
+        }
+        if !enabled {
+            self.disconnect_active_controller("主控连接已由被控端关闭");
+        }
+    }
+
+    pub fn is_host_enabled(&self) -> bool {
+        self.state.host_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn active_controller(&self) -> Option<ActiveControllerInfo> {
+        self.state
+            .active_session
+            .read()
+            .as_ref()
+            .map(|(info, _)| info.clone())
+    }
+
+    pub fn disconnect_active_controller(&self, reason: &str) {
+        if let Some((info, sess)) = self.state.active_session.write().take() {
+            sess.close(reason);
+            let _ = self.events_tx.send(HostEvent::ControllerDisconnected {
+                session_id: info.session_id,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    pub fn respond_approval(&self, request_id: u64, allow: bool) {
+        if let Some(tx) = self.state.pending_approvals.write().remove(&request_id) {
+            let _ = tx.send(allow);
+        }
+    }
+
+    pub fn config_snapshot(&self) -> AppConfig {
+        self.state.config.read().clone()
+    }
+
+    pub fn update_config<F: FnOnce(&mut AppConfig)>(&self, f: F) {
+        let mut cfg = self.state.config.write();
+        f(&mut cfg);
+        let _ = self.state.store.save(&cfg);
+    }
+}
+
+async fn handle_incoming_session(
+    session: TransportSession,
+    state: Arc<SharedHostState>,
+    events_tx: broadcast::Sender<HostEvent>,
+    capturer: Arc<dyn ScreenCapturer>,
+    enable_native_input: bool,
+) -> Result<(), CoreError> {
+    let peer_cert_pk = session.peer_public_key()?;
+    let tls_exporter = session.tls_exporter_secret()?;
+
+    // 1. Accept primary control stream
+    let (kind, mut ctrl_send, mut ctrl_recv) = session.accept_bi_stream().await?;
+    if kind != BiStreamKind::Control {
+        session.close("expected control stream first");
+        return Ok(());
+    }
+
+    let hello: ControlMessage = read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await?;
+    let ControlMessage::AuthHello {
+        protocol_version,
+        device_id,
+        device_name,
+        os: controller_os,
+        public_key,
+    } = hello
+    else {
+        session.close("expected AuthHello");
+        return Ok(());
+    };
+
+    if protocol_version != PROTOCOL_VERSION {
+        let _ = write_framed(
+            &mut ctrl_send,
+            &ControlMessage::AuthResult {
+                accepted: false,
+                reason: Some(format!(
+                    "协议版本不兼容 (对端 v{protocol_version}, 本机 v{PROTOCOL_VERSION})"
+                )),
+                capabilities: None,
+                displays: vec![],
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Bind protocol identity strictly to the mTLS certificate public key!
+    if public_key != peer_cert_pk || DeviceId::from_public_key(&peer_cert_pk).as_str() != device_id
+    {
+        let _ = write_framed(
+            &mut ctrl_send,
+            &ControlMessage::AuthResult {
+                accepted: false,
+                reason: Some("设备证书身份校验失败".into()),
+                capabilities: None,
+                displays: vec![],
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await;
+        return Ok(());
+    }
+
+    let (is_trusted, require_manual, host_identity, host_name, preferred_codec, audio_allowed) = {
+        let cfg = state.config.read();
+        (
+            cfg.is_trusted_pubkey(&peer_cert_pk),
+            cfg.require_manual_approval,
+            cfg.identity()?,
+            cfg.device_name.clone(),
+            cfg.preferred_codec,
+            cfg.audio_enabled,
+        )
+    };
+
+    let method = if is_trusted {
+        AuthMethod::TrustedKey
+    } else if require_manual {
+        AuthMethod::PinAndManualApproval
+    } else {
+        AuthMethod::PinOrPassword
+    };
+
+    let salt = generate_salt();
+    write_framed(
+        &mut ctrl_send,
+        &ControlMessage::AuthChallenge {
+            method,
+            salt,
+            host_device_id: host_identity.device_id().as_str().to_string(),
+            host_name: host_name.clone(),
+            host_os: OsKind::current(),
+            host_public_key: host_identity.public_key_bytes(),
+        },
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await?;
+
+    let resp: ControlMessage = read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await?;
+    let ControlMessage::AuthResponse {
+        key_signature,
+        pin_proof,
+        request_trust,
+    } = resp
+    else {
+        session.close("expected AuthResponse");
+        return Ok(());
+    };
+
+    // Always verify Ed25519 signature over (tls_exporter || salt)
+    if verify_session_challenge(&peer_cert_pk, &tls_exporter, &salt, &key_signature).is_err() {
+        let _ = write_framed(
+            &mut ctrl_send,
+            &ControlMessage::AuthResult {
+                accepted: false,
+                reason: Some("设备签名校验失败".into()),
+                capabilities: None,
+                displays: vec![],
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Verify PIN or fixed password unless already trusted
+    if method != AuthMethod::TrustedKey {
+        let Some(proof) = pin_proof else {
+            let _ = write_framed(
+                &mut ctrl_send,
+                &ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: Some("需要输入 6 位连接码或访问密码".into()),
+                    capabilities: None,
+                    displays: vec![],
+                },
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        };
+
+        let pin = state.current_pin.read().clone();
+        let fixed_pw = state.config.read().fixed_password.clone();
+        let pin_ok = verify_pin_proof(&pin, &salt, &tls_exporter, &proof).unwrap_or(false);
+        let fixed_ok = fixed_pw
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| verify_pin_proof(p, &salt, &tls_exporter, &proof).unwrap_or(false))
+            .unwrap_or(false);
+
+        if !pin_ok && !fixed_ok {
+            let _ = write_framed(
+                &mut ctrl_send,
+                &ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: Some("连接码或访问密码不正确".into()),
+                    capabilities: None,
+                    displays: vec![],
+                },
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        }
+    }
+
+    // Optional manual consent dialog
+    if method == AuthMethod::PinAndManualApproval {
+        let req_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+        let (tx, rx) = oneshot::channel();
+        state.pending_approvals.write().insert(req_id, tx);
+        let _ = events_tx.send(HostEvent::ApprovalRequested(PendingApprovalInfo {
+            request_id: req_id,
+            device_id: DeviceId(device_id.clone()),
+            device_name: device_name.clone(),
+            os: controller_os,
+            remote_addr: session.remote_address(),
+        }));
+        let approved = tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+        state.pending_approvals.write().remove(&req_id);
+        if !approved {
+            let _ = write_framed(
+                &mut ctrl_send,
+                &ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: Some("被控端拒绝了连接请求或等待超时".into()),
+                    capabilities: None,
+                    displays: vec![],
+                },
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        }
+    }
+
+    if request_trust && !is_trusted {
+        let mut cfg = state.config.write();
+        cfg.add_trusted_device(
+            DeviceId(device_id.clone()),
+            device_name.clone(),
+            controller_os,
+            peer_cert_pk,
+        );
+        let _ = state.store.save(&cfg);
+    }
+
+    let displays = capturer.list_displays().unwrap_or_else(|_| {
+        vec![DisplayInfo {
+            id: 1,
+            name: "Primary Display".into(),
+            is_primary: true,
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        }]
+    });
+
+    let caps = HostCapabilities {
+        os: OsKind::current(),
+        host_name,
+        supported_video_codecs: supported_video_codecs(),
+        supports_audio: audio_allowed,
+        supports_file_transfer: true,
+        supports_clipboard: true,
+    };
+
+    write_framed(
+        &mut ctrl_send,
+        &ControlMessage::AuthResult {
+            accepted: true,
+            reason: None,
+            capabilities: Some(caps),
+            displays: displays.clone(),
+        },
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await?;
+
+    let session_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+    let ctrl_info = ActiveControllerInfo {
+        session_id,
+        device_id: DeviceId(device_id),
+        device_name,
+        os: controller_os,
+        remote_addr: session.remote_address(),
+    };
+
+    // Replace any previous active session cleanly
+    if let Some((prev, prev_sess)) = state
+        .active_session
+        .write()
+        .replace((ctrl_info.clone(), session.clone()))
+    {
+        prev_sess.close("replaced by newer session");
+        let _ = events_tx.send(HostEvent::ControllerDisconnected {
+            session_id: prev.session_id,
+            reason: "新设备接入".into(),
+        });
+    }
+    let _ = events_tx.send(HostEvent::ControllerConnected(ctrl_info.clone()));
+
+    // Shared streaming parameters updated dynamically by control commands & ABR
+    let active_display_id = Arc::new(AtomicU32::new(
+        displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map(|d| d.id)
+            .unwrap_or(1),
+    ));
+    let target_bitrate_kbps = Arc::new(AtomicU32::new(10_000));
+    let max_fps = Arc::new(AtomicU8::new(30));
+    let scale_percent = Arc::new(AtomicU8::new(100));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let audio_streaming_enabled = Arc::new(AtomicBool::new(audio_allowed));
+    let preferred_codec_slot = Arc::new(RwLock::new(preferred_codec));
+    let quality_preset_slot = Arc::new(RwLock::new(QualityPreset::Auto));
+    let running = Arc::new(AtomicBool::new(true));
+
+    // Control outbound channel (for Pong, ClipboardSync, DisplayList)
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
+    let ctrl_writer = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Spawn file control / file transfer stream acceptor
+    let file_session = session.clone();
+    let file_running = running.clone();
+    let file_task = tokio::spawn(async move {
+        while file_running.load(Ordering::Relaxed) {
+            let Ok((stream_kind, s_send, s_recv)) = file_session.accept_bi_stream().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                match stream_kind {
+                    BiStreamKind::FileControl => {
+                        let _ = serve_file_control_stream(s_send, s_recv).await;
+                    }
+                    BiStreamKind::FileTransfer => {
+                        let _ = serve_file_transfer_stream(s_send, s_recv).await;
+                    }
+                    BiStreamKind::Control => {}
+                }
+            });
+        }
+    });
+
+    // Spawn video capture -> encode -> QUIC UniStream pipeline
+    let vid_session = session.clone();
+    let vid_running = running.clone();
+    let vid_capturer = capturer.clone();
+    let vid_display = active_display_id.clone();
+    let vid_bitrate = target_bitrate_kbps.clone();
+    let vid_fps = max_fps.clone();
+    let vid_scale = scale_percent.clone();
+    let vid_force_kf = force_keyframe.clone();
+    let vid_codec_slot = preferred_codec_slot.clone();
+    let vid_quality_slot = quality_preset_slot.clone();
+
+    let video_task = tokio::spawn(async move {
+        let mut frame_id: u64 = 1;
+        let started = Instant::now();
+        let mut last_abr_tick = Instant::now();
+        let mut abr = AbrController::new(*vid_quality_slot.read());
+        let mut encoder: Option<Box<dyn entangle_media::VideoEncoder>> = None;
+        let mut encoder_codec = *vid_codec_slot.read();
+
+        while vid_running.load(Ordering::Relaxed) {
+            let frame_start = Instant::now();
+
+            // Periodic 1 Hz ABR adjustment
+            if last_abr_tick.elapsed() >= Duration::from_secs(1) {
+                last_abr_tick = Instant::now();
+                let desired_preset = *vid_quality_slot.read();
+                if abr.preset() != desired_preset {
+                    let t = abr.set_preset(desired_preset);
+                    vid_bitrate.store(t.bitrate_kbps, Ordering::Relaxed);
+                    vid_fps.store(t.max_fps, Ordering::Relaxed);
+                    vid_scale.store(t.scale_percent, Ordering::Relaxed);
+                } else if let Some(t) = abr.update(&vid_session.metrics()) {
+                    vid_bitrate.store(t.bitrate_kbps, Ordering::Relaxed);
+                    vid_fps.store(t.max_fps, Ordering::Relaxed);
+                    vid_scale.store(t.scale_percent, Ordering::Relaxed);
+                }
+            }
+
+            let display_id = vid_display.load(Ordering::Relaxed);
+            let pts_us = started.elapsed().as_micros() as u64;
+            let cap_clone = vid_capturer.clone();
+            let captured =
+                tokio::task::spawn_blocking(move || cap_clone.capture_frame(display_id, pts_us))
+                    .await;
+
+            if let Ok(Ok(frame)) = captured {
+                let scale = vid_scale.load(Ordering::Relaxed);
+                let bitrate = vid_bitrate.load(Ordering::Relaxed);
+                let fps = vid_fps.load(Ordering::Relaxed).max(5);
+                let want_codec = *vid_codec_slot.read();
+                let force_kf = vid_force_kf.swap(false, Ordering::Relaxed) || frame_id == 1;
+
+                let (sw, sh, rgba) = scale_rgba(&frame.rgba, frame.width, frame.height, scale);
+
+                if encoder.is_none() || encoder_codec != want_codec {
+                    match create_video_encoder(want_codec, sw, sh, bitrate, fps) {
+                        Ok(enc) => {
+                            encoder_codec = want_codec;
+                            encoder = Some(enc);
+                        }
+                        Err(e) => {
+                            tracing::warn!("video encoder init failed: {e}");
+                        }
+                    }
+                }
+
+                if let Some(enc) = encoder.as_mut() {
+                    enc.set_bitrate_kbps(bitrate);
+                    if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, force_kf) {
+                        let header = VideoFrameHeader {
+                            display_id,
+                            codec: pkt.codec,
+                            frame_id,
+                            pts_us,
+                            width: pkt.width,
+                            height: pkt.height,
+                            is_keyframe: pkt.is_keyframe,
+                            payload_len: pkt.data.len() as u32,
+                        };
+                        frame_id += 1;
+                        if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let fps = vid_fps.load(Ordering::Relaxed).clamp(5, 60) as u64;
+            let frame_budget = Duration::from_micros(1_000_000 / fps);
+            let elapsed = frame_start.elapsed();
+            if elapsed < frame_budget {
+                tokio::time::sleep(frame_budget - elapsed).await;
+            }
+        }
+    });
+
+    // Optional audio loopback streaming task
+    let aud_session = session.clone();
+    let aud_running = running.clone();
+    let aud_enabled = audio_streaming_enabled.clone();
+    let audio_task = tokio::spawn(async move {
+        if !aud_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let (aud_tx, mut aud_rx) = mpsc::channel(32);
+        let _capturer = match SystemAudioCapturer::start(aud_tx) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::info!("system audio loopback unavailable: {e}");
+                return;
+            }
+        };
+        while aud_running.load(Ordering::Relaxed) {
+            tokio::select! {
+                Some(pkt) = aud_rx.recv() => {
+                    if aud_enabled.load(Ordering::Relaxed)
+                        && aud_session.send_audio_datagram(&pkt).is_err()
+                    {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    });
+
+    // Clipboard sync bridge on host (only if enabled & available)
+    let clipboard_enabled = state.config.read().clipboard_sync_enabled;
+    let clipboard = Arc::new(parking_lot::Mutex::new(if clipboard_enabled && enable_native_input {
+        ClipboardBridge::new().ok()
+    } else {
+        None
+    }));
+    let cb_poll_running = running.clone();
+    let cb_poll_bridge = clipboard.clone();
+    let cb_poll_tx = ctrl_out_tx.clone();
+    let clipboard_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(400));
+        while cb_poll_running.load(Ordering::Relaxed) {
+            tick.tick().await;
+            let changed = {
+                let mut guard = cb_poll_bridge.lock();
+                guard.as_mut().and_then(|b| b.poll_local_change())
+            };
+            if let Some((content_hash, payload)) = changed {
+                let _ = cb_poll_tx
+                    .try_send(ControlMessage::ClipboardSync {
+                        content_hash,
+                        payload,
+                    });
+            }
+        }
+    });
+
+    // Native input injector (created lazily when enabled)
+    let mut injector = if enable_native_input {
+        NativeInputInjector::new(controller_os).ok()
+    } else {
+        None
+    };
+
+    // Main incoming control message loop
+    let mut disconnect_reason = "对端已断开".to_string();
+    loop {
+        let msg: ControlMessage = match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        match msg {
+            ControlMessage::SelectDisplay {
+                display_id,
+                preferred_codec,
+                quality,
+            } => {
+                active_display_id.store(display_id, Ordering::Relaxed);
+                if let Some(c) = preferred_codec {
+                    *preferred_codec_slot.write() = c;
+                }
+                *quality_preset_slot.write() = quality;
+                force_keyframe.store(true, Ordering::Relaxed);
+            }
+            ControlMessage::RequestKeyFrame { .. } => {
+                force_keyframe.store(true, Ordering::Relaxed);
+            }
+            ControlMessage::VideoConfigUpdate {
+                target_bitrate_kbps: br,
+                max_fps: fps,
+                scale_percent: sc,
+            } => {
+                target_bitrate_kbps.store(br.clamp(500, 50_000), Ordering::Relaxed);
+                max_fps.store(fps.clamp(5, 60), Ordering::Relaxed);
+                scale_percent.store(sc.clamp(25, 100), Ordering::Relaxed);
+            }
+            ControlMessage::AudioControl { enabled } => {
+                audio_streaming_enabled.store(enabled, Ordering::Relaxed);
+            }
+            ControlMessage::Input(ev) => {
+                if let Some(inj) = injector.as_mut() {
+                    let _ = inj.inject(&ev, &displays);
+                }
+            }
+            ControlMessage::ClipboardSync {
+                content_hash,
+                payload,
+            } => {
+                let mut guard = clipboard.lock();
+                if let Some(b) = guard.as_mut() {
+                    let _ = b.apply_remote(content_hash, &payload);
+                }
+            }
+            ControlMessage::Ping { seq, sent_at_us } => {
+                let _ = ctrl_out_tx
+                    .try_send(ControlMessage::Pong { seq, sent_at_us });
+            }
+            ControlMessage::Disconnect { reason } => {
+                disconnect_reason = reason;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Cleanup all session tasks & release any held keys
+    running.store(false, Ordering::Relaxed);
+    if let Some(inj) = injector.as_mut() {
+        inj.release_all();
+    }
+    video_task.abort();
+    audio_task.abort();
+    file_task.abort();
+    clipboard_task.abort();
+    ctrl_writer.abort();
+
+    let mut active = state.active_session.write();
+    if active
+        .as_ref()
+        .is_some_and(|(info, _)| info.session_id == session_id)
+    {
+        *active = None;
+    }
+    let _ = events_tx.send(HostEvent::ControllerDisconnected {
+        session_id,
+        reason: disconnect_reason,
+    });
+    Ok(())
+}

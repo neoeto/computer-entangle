@@ -1,0 +1,653 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use entangle_files::{
+    TransferProgress, client_download_file, client_upload_file, request_file_control,
+};
+use entangle_identity::{
+    DeviceId, DeviceIdentity, compute_pin_proof, sign_session_challenge,
+};
+use entangle_input::ClipboardBridge;
+use entangle_media::{AudioPlayer, DecodedFrame, create_video_decoder};
+use entangle_proto::{
+    AuthMethod, BiStreamKind, ControlMessage, DisplayInfo, FileControlRequest, FileControlResponse,
+    HostCapabilities, InputEvent, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset,
+    VideoCodecKind, read_framed, write_framed,
+};
+use entangle_transport::{
+    EndpointLocator, QuicTransport, TransportConnector, TransportRouteKind, TransportSession,
+};
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{mpsc, watch};
+
+use crate::CoreError;
+
+/// Live session telemetry displayed in the viewer HUD pill.
+#[derive(Debug, Clone, Default)]
+pub struct SessionTelemetry {
+    pub rtt_ms: f32,
+    pub fps: f32,
+    pub rx_mbps: f32,
+    pub codec_label: String,
+    pub is_hardware: bool,
+    pub route: Option<TransportRouteKind>,
+}
+
+/// Shared double-buffer slot storing the latest decoded video frame for zero-stall GPU rendering.
+pub struct FrameBufferSlot {
+    latest: Mutex<Option<Arc<DecodedFrame>>>,
+    seq_tx: watch::Sender<u64>,
+    seq_rx: watch::Receiver<u64>,
+}
+
+impl FrameBufferSlot {
+    pub fn new() -> Self {
+        let (seq_tx, seq_rx) = watch::channel(0u64);
+        Self {
+            latest: Mutex::new(None),
+            seq_tx,
+            seq_rx,
+        }
+    }
+
+    pub fn publish(&self, frame: DecodedFrame) {
+        let id = frame.frame_id;
+        *self.latest.lock() = Some(Arc::new(frame));
+        let _ = self.seq_tx.send(id);
+    }
+
+    pub fn latest(&self) -> Option<Arc<DecodedFrame>> {
+        self.latest.lock().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.seq_rx.clone()
+    }
+}
+
+impl Default for FrameBufferSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Connect options passed when initiating a remote control session.
+#[derive(Debug, Clone)]
+pub struct ConnectRequest {
+    pub locator: EndpointLocator,
+    pub pin_or_password: Option<String>,
+    pub request_trust: bool,
+    pub device_name: String,
+    pub preferred_codec: Option<VideoCodecKind>,
+    pub enable_audio: bool,
+    pub enable_clipboard: bool,
+}
+
+/// Active Controller session handle owned by the Iced UI (or headless test client).
+#[derive(Clone)]
+pub struct ClientSessionHandle {
+    session: TransportSession,
+    pub host_device_id: DeviceId,
+    pub host_name: String,
+    pub host_os: OsKind,
+    pub capabilities: HostCapabilities,
+    displays: Arc<RwLock<Vec<DisplayInfo>>>,
+    ctrl_tx: mpsc::Sender<ControlMessage>,
+    frames: Arc<FrameBufferSlot>,
+    telemetry: Arc<RwLock<SessionTelemetry>>,
+    audio_muted: Arc<AtomicBool>,
+    audio_volume: Arc<RwLock<f32>>,
+    clipboard_enabled: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    next_transfer_id: Arc<AtomicU64>,
+}
+
+impl ClientSessionHandle {
+    /// Connect to a remote host, authenticate over mTLS + TLS-bound Ed25519/PIN, and start
+    /// video/audio/clipboard pipelines.
+    pub async fn connect(
+        transport: &QuicTransport,
+        identity: &DeviceIdentity,
+        req: ConnectRequest,
+    ) -> Result<Self, CoreError> {
+        let session = transport.connect(&req.locator).await?;
+        let peer_cert_pk = session.peer_public_key()?;
+        let tls_exporter = session.tls_exporter_secret()?;
+
+        let (mut ctrl_send, mut ctrl_recv) = session.open_bi_stream(BiStreamKind::Control).await?;
+
+        write_framed(
+            &mut ctrl_send,
+            &ControlMessage::AuthHello {
+                protocol_version: PROTOCOL_VERSION,
+                device_id: identity.device_id().as_str().to_string(),
+                device_name: req.device_name.clone(),
+                os: OsKind::current(),
+                public_key: identity.public_key_bytes(),
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let challenge: ControlMessage =
+            read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await?;
+        let ControlMessage::AuthChallenge {
+            method,
+            salt,
+            host_device_id,
+            host_name,
+            host_os,
+            host_public_key,
+        } = challenge
+        else {
+            return Err(CoreError::AuthRejected("unexpected auth challenge".into()));
+        };
+
+        if host_public_key != peer_cert_pk
+            || DeviceId::from_public_key(&peer_cert_pk).as_str() != host_device_id
+        {
+            return Err(CoreError::AuthRejected(
+                "远端证书与设备标识不匹配（已拒绝连接）".into(),
+            ));
+        }
+
+        let key_signature = sign_session_challenge(identity, &tls_exporter, &salt);
+        let pin_proof = match method {
+            AuthMethod::TrustedKey => None,
+            AuthMethod::PinOrPassword | AuthMethod::PinAndManualApproval => {
+                let pin = req.pin_or_password.as_deref().unwrap_or("");
+                if pin.is_empty() {
+                    return Err(CoreError::AuthRejected("需要输入连接码或密码".into()));
+                }
+                Some(compute_pin_proof(pin, &salt, &tls_exporter)?)
+            }
+        };
+
+        write_framed(
+            &mut ctrl_send,
+            &ControlMessage::AuthResponse {
+                key_signature,
+                pin_proof,
+                request_trust: req.request_trust,
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let result: ControlMessage = read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await?;
+        let ControlMessage::AuthResult {
+            accepted,
+            reason,
+            capabilities,
+            displays,
+        } = result
+        else {
+            return Err(CoreError::AuthRejected("unexpected auth result".into()));
+        };
+
+        if !accepted {
+            return Err(CoreError::AuthRejected(
+                reason.unwrap_or_else(|| "认证被拒绝".into()),
+            ));
+        }
+
+        let capabilities = capabilities.ok_or_else(|| {
+            CoreError::AuthRejected("missing host capabilities in AuthResult".into())
+        })?;
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+        let frames = Arc::new(FrameBufferSlot::new());
+        let telemetry = Arc::new(RwLock::new(SessionTelemetry {
+            route: Some(session.route_kind()),
+            ..Default::default()
+        }));
+        let displays_arc = Arc::new(RwLock::new(displays.clone()));
+        let running = Arc::new(AtomicBool::new(true));
+        let audio_muted = Arc::new(AtomicBool::new(!req.enable_audio));
+        let audio_volume = Arc::new(RwLock::new(1.0f32));
+        let clipboard_enabled = Arc::new(AtomicBool::new(req.enable_clipboard));
+
+        // Select initial display & codec
+        let primary_display = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map(|d| d.id)
+            .unwrap_or(1);
+        let chosen_codec = req
+            .preferred_codec
+            .filter(|c| capabilities.supported_video_codecs.contains(c))
+            .unwrap_or(VideoCodecKind::H264);
+        let _ = ctrl_tx
+            .send(ControlMessage::SelectDisplay {
+                display_id: primary_display,
+                preferred_codec: Some(chosen_codec),
+                quality: QualityPreset::Auto,
+            })
+            .await;
+
+        // 1. Control writer task
+        let writer_running = running.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = ctrl_rx.recv().await {
+                if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if matches!(msg, ControlMessage::Disconnect { .. }) {
+                    break;
+                }
+            }
+            writer_running.store(false, Ordering::Relaxed);
+        });
+
+        // 2. Clipboard bridge (optional)
+        let clipboard = Arc::new(Mutex::new(if req.enable_clipboard {
+            ClipboardBridge::new().ok()
+        } else {
+            None
+        }));
+        let cb_running = running.clone();
+        let cb_enabled = clipboard_enabled.clone();
+        let cb_bridge = clipboard.clone();
+        let cb_tx = ctrl_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(400));
+            while cb_running.load(Ordering::Relaxed) {
+                tick.tick().await;
+                if !cb_enabled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let changed = {
+                    let mut guard = cb_bridge.lock();
+                    guard.as_mut().and_then(|b| b.poll_local_change())
+                };
+                if let Some((content_hash, payload)) = changed {
+                    let _ = cb_tx.try_send(ControlMessage::ClipboardSync {
+                        content_hash,
+                        payload,
+                    });
+                }
+            }
+        });
+
+        // 3. Control reader task
+        let r_running = running.clone();
+        let r_displays = displays_arc.clone();
+        let r_cb = clipboard.clone();
+        let r_cb_enabled = clipboard_enabled.clone();
+        tokio::spawn(async move {
+            while r_running.load(Ordering::Relaxed) {
+                let msg: ControlMessage =
+                    match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                match msg {
+                    ControlMessage::DisplayList(list) => {
+                        *r_displays.write() = list;
+                    }
+                    ControlMessage::ClipboardSync {
+                        content_hash,
+                        payload,
+                    } => {
+                        if r_cb_enabled.load(Ordering::Relaxed) {
+                            let mut guard = r_cb.lock();
+                            if let Some(b) = guard.as_mut() {
+                                let _ = b.apply_remote(content_hash, &payload);
+                            }
+                        }
+                    }
+                    ControlMessage::Disconnect { .. } => break,
+                    _ => {}
+                }
+            }
+            r_running.store(false, Ordering::Relaxed);
+        });
+
+        // 4. Video receiver + decoder task
+        let v_session = session.clone();
+        let v_running = running.clone();
+        let v_frames = frames.clone();
+        let v_telemetry = telemetry.clone();
+        let v_ctrl_tx = ctrl_tx.clone();
+        tokio::spawn(async move {
+            let mut decoder: Option<Box<dyn entangle_media::VideoDecoder>> = None;
+            let mut current_codec: Option<VideoCodecKind> = None;
+            let mut frames_in_window: u32 = 0;
+            let mut bytes_in_window: u64 = 0;
+            let mut window_start = Instant::now();
+
+            while v_running.load(Ordering::Relaxed) {
+                let Ok((hdr, payload)) = v_session.accept_video_frame().await else {
+                    break;
+                };
+                bytes_in_window += payload.len() as u64;
+
+                if current_codec != Some(hdr.codec) {
+                    match create_video_decoder(hdr.codec) {
+                        Ok(dec) => {
+                            current_codec = Some(hdr.codec);
+                            let mut tel = v_telemetry.write();
+                            tel.codec_label = dec.backend_name().to_string();
+                            tel.is_hardware = dec.is_hardware();
+                            decoder = Some(dec);
+                        }
+                        Err(e) => {
+                            tracing::warn!("decoder init failed for {:?}: {e}", hdr.codec);
+                            continue;
+                        }
+                    }
+                }
+
+                if let Some(dec) = decoder.as_mut() {
+                    match dec.decode(hdr.display_id, hdr.frame_id, hdr.width, hdr.height, &payload) {
+                        Ok(Some(decoded)) => {
+                            frames_in_window += 1;
+                            v_frames.publish(decoded);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            let _ = v_ctrl_tx.try_send(ControlMessage::RequestKeyFrame {
+                                display_id: hdr.display_id,
+                            });
+                        }
+                    }
+                }
+
+                let elapsed = window_start.elapsed().as_secs_f32();
+                if elapsed >= 1.0 {
+                    let metrics = v_session.metrics();
+                    let mut tel = v_telemetry.write();
+                    tel.rtt_ms = metrics.rtt_ms;
+                    tel.fps = frames_in_window as f32 / elapsed;
+                    tel.rx_mbps = (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+                    tel.route = metrics.route;
+                    frames_in_window = 0;
+                    bytes_in_window = 0;
+                    window_start = Instant::now();
+                }
+            }
+            v_running.store(false, Ordering::Relaxed);
+        });
+
+        // 5. Audio receiver + jitter-buffered player task
+        if req.enable_audio && capabilities.supports_audio {
+            let a_session = session.clone();
+            let a_running = running.clone();
+            let a_muted = audio_muted.clone();
+            let a_vol = audio_volume.clone();
+            tokio::spawn(async move {
+                let mut player = match AudioPlayer::start() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::info!("audio playback unavailable: {e}");
+                        return;
+                    }
+                };
+                while a_running.load(Ordering::Relaxed) {
+                    player.set_muted(a_muted.load(Ordering::Relaxed));
+                    player.set_volume(*a_vol.read());
+                    match a_session.recv_audio_datagram().await {
+                        Ok(pkt) => {
+                            let _ = player.push_datagram(&pkt);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            session,
+            host_device_id: DeviceId(host_device_id),
+            host_name,
+            host_os,
+            capabilities,
+            displays: displays_arc,
+            ctrl_tx,
+            frames,
+            telemetry,
+            audio_muted,
+            audio_volume,
+            clipboard_enabled,
+            running,
+            next_transfer_id: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.read().clone()
+    }
+
+    pub fn latest_frame(&self) -> Option<Arc<DecodedFrame>> {
+        self.frames.latest()
+    }
+
+    pub fn frame_subscription(&self) -> watch::Receiver<u64> {
+        self.frames.subscribe()
+    }
+
+    pub fn telemetry(&self) -> SessionTelemetry {
+        self.telemetry.read().clone()
+    }
+
+    pub fn send_input(&self, event: InputEvent) {
+        let _ = self.ctrl_tx.try_send(ControlMessage::Input(event));
+    }
+
+    pub fn select_display(
+        &self,
+        display_id: u32,
+        preferred_codec: Option<VideoCodecKind>,
+        quality: QualityPreset,
+    ) {
+        let _ = self.ctrl_tx.try_send(ControlMessage::SelectDisplay {
+            display_id,
+            preferred_codec,
+            quality,
+        });
+    }
+
+    pub fn request_keyframe(&self, display_id: u32) {
+        let _ = self
+            .ctrl_tx
+            .try_send(ControlMessage::RequestKeyFrame { display_id });
+    }
+
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Relaxed);
+        let _ = self
+            .ctrl_tx
+            .try_send(ControlMessage::AudioControl { enabled: !muted });
+    }
+
+    pub fn set_audio_volume(&self, volume: f32) {
+        *self.audio_volume.write() = volume.clamp(0.0, 1.5);
+    }
+
+    pub fn set_clipboard_enabled(&self, enabled: bool) {
+        self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub async fn file_control(
+        &self,
+        req: FileControlRequest,
+    ) -> Result<FileControlResponse, CoreError> {
+        Ok(request_file_control(&self.session, req).await?)
+    }
+
+    pub fn next_transfer_id(&self) -> u64 {
+        self.next_transfer_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn upload_file(
+        &self,
+        transfer_id: u64,
+        local_path: PathBuf,
+        remote_path: String,
+        cancel: Arc<AtomicBool>,
+        progress_tx: Option<mpsc::Sender<TransferProgress>>,
+    ) -> Result<(), CoreError> {
+        client_upload_file(
+            &self.session,
+            transfer_id,
+            &local_path,
+            remote_path,
+            cancel,
+            progress_tx,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn download_file(
+        &self,
+        transfer_id: u64,
+        remote_path: String,
+        local_path: &Path,
+        cancel: Arc<AtomicBool>,
+        progress_tx: Option<mpsc::Sender<TransferProgress>>,
+    ) -> Result<(), CoreError> {
+        client_download_file(
+            &self.session,
+            transfer_id,
+            remote_path,
+            local_path,
+            cancel,
+            progress_tx,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        let _ = self.ctrl_tx.try_send(ControlMessage::Disconnect {
+            reason: "用户主动断开".into(),
+        });
+        self.session.close("disconnect");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use entangle_identity::ConfigStore;
+    use entangle_media::MockScreenCapturer;
+
+    use crate::HostServiceHandle;
+
+    #[tokio::test]
+    async fn end_to_end_host_client_pin_auth_video_and_file_listing() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.preferred_codec = VideoCodecKind::H264;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_transport = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_transport.local_addr();
+
+        let capturer = Arc::new(MockScreenCapturer::new(320, 240));
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+        let pin = host.current_pin();
+
+        // Client endpoint
+        let client_id = DeviceIdentity::generate();
+        let client_transport = QuicTransport::bind_addr(
+            client_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        // 1. Wrong PIN must be rejected
+        let bad = ClientSessionHandle::connect(
+            &client_transport,
+            &client_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: Some("999999".into()),
+                request_trust: false,
+                device_name: "Test Controller".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+            },
+        )
+        .await;
+        if pin != "999999" {
+            assert!(bad.is_err(), "wrong PIN should be rejected");
+        }
+
+        // 2. Valid PIN succeeds, streams decoded video frames, and serves file control!
+        let client = ClientSessionHandle::connect(
+            &client_transport,
+            &client_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: Some(pin),
+                request_trust: true,
+                device_name: "Test Controller".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(client.displays().len(), 2);
+
+        // Wait for at least one decoded video frame
+        let mut rx = client.frame_subscription();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *rx.borrow() == 0 {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("should receive decoded video frame within 5s");
+
+        let frame = client.latest_frame().expect("frame present");
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 240);
+
+        // Verify remote file listing over multiplexed FileControl stream
+        let roots = client
+            .file_control(FileControlRequest::ListRoots)
+            .await
+            .unwrap();
+        assert!(matches!(roots, FileControlResponse::Roots(list) if !list.is_empty()));
+
+        client.disconnect();
+    }
+}

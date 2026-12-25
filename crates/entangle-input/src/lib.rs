@@ -1,0 +1,19 @@
+//! Cross-platform input injection, keymap translation, DPI coordinate mapping, and clipboard sync.
+
+pub mod clipboard;
+pub mod injector;
+pub mod keymap;
+
+pub use clipboard::*;
+pub use injector::*;
+pub use keymap::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum InputError {
+    #[error("input injection error: {0}")]
+    Inject(String),
+    #[error("clipboard error: {0}")]
+    Clipboard(String),
+    #[error("image codec error: {0}")]
+    Image(String),
+}

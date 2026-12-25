@@ -1,0 +1,18 @@
+[package]
+name = "entangle-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+entangle-proto.workspace = true
+entangle-transport.workspace = true
+tokio.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+entangle-identity.workspace = true

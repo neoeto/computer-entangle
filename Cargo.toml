@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/entangle-proto",
+    "crates/entangle-identity",
+    "crates/entangle-transport",
+    "crates/entangle-media",
+    "crates/entangle-input",
+    "crates/entangle-files",
+    "crates/entangle-core",
+    "crates/entangle-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+entangle-proto = { path = "crates/entangle-proto" }
+entangle-identity = { path = "crates/entangle-identity" }
+entangle-transport = { path = "crates/entangle-transport" }
+entangle-media = { path = "crates/entangle-media" }
+entangle-input = { path = "crates/entangle-input" }
+entangle-files = { path = "crates/entangle-files" }
+entangle-core = { path = "crates/entangle-core" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+rand = "0.8"
+blake3 = "1"
+sha2 = "0.10"
+hmac = "0.12"
+argon2 = "0.5"
+rcgen = "0.13"
+x509-parser = "0.16"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+mdns-sd = "0.13"
+directories = "6"
+hex = "0.4"
+if-addrs = "0.13"
+parking_lot = "0.12"
+tempfile = "3"
