@@ -1,170 +1,265 @@
 use entangle_proto::VideoCodecKind;
 use entangle_transport::WanSignalingStatus;
-use iced::widget::{Space, button, column, container, row, text, text_input, toggler};
-use iced::{Alignment, Element, Length};
+use iced::widget::{Space, button, column, container, row, rule, text, text_input, toggler};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::app::EntangleApp;
 use crate::message::Message;
-use crate::ui::theme;
+use crate::ui::{icons, theme};
+
+const LABEL_WIDTH: f32 = 160.0;
 
 pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
     let codec_btn = |codec: VideoCodecKind| {
-        let style = if app.config.preferred_codec == codec {
-            theme::active_tab_button
-        } else {
-            theme::secondary_button
-        };
-        button(text(codec.label()).size(12))
-            .padding([6, 12])
-            .style(style)
-            .on_press(Message::SettingSelectCodec(codec))
+        let active = app.config.preferred_codec == codec;
+        button(
+            text(codec.label())
+                .size(12)
+                .font(if active {
+                    theme::FONT_SEMIBOLD
+                } else {
+                    theme::FONT_MEDIUM
+                }),
+        )
+        .padding([6, 14])
+        .style(theme::segmented_tab_button(active))
+        .on_press(Message::SettingSelectCodec(codec))
+    };
+
+    let (wan_label, wan_color) = match &app.wan_status {
+        WanSignalingStatus::Connected => ("信令已连接", theme::ACCENT_GREEN),
+        WanSignalingStatus::Connecting => ("连接中...", theme::ACCENT_AMBER),
+        WanSignalingStatus::Disconnected(_) => ("重连中", theme::ACCENT_RED),
+        WanSignalingStatus::Disabled => ("未启用", theme::TEXT_MUTED),
     };
 
     column![
-        // General & Security
-        container(
-            column![
-                text("通用与安全设置").size(15),
-                row![
-                    text("本机显示名称").size(13).width(Length::Fixed(140.0)),
-                    text_input("设备名称", &app.config.device_name)
-                        .on_input(Message::SettingDeviceNameChanged)
-                        .padding(8)
-                        .width(Length::Fill),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("固定访问密码（可选）").size(13).width(Length::Fixed(140.0)),
-                    text_input(
-                        "留空则仅使用 6 位动态连接码",
-                        app.config.fixed_password.as_deref().unwrap_or(""),
-                    )
-                    .on_input(Message::SettingFixedPasswordChanged)
-                    .secure(true)
-                    .padding(8)
+        // Section 1: General & Security
+        section_header(icons::SHIELD_CHECK, theme::ACCENT_SKY, "通用与安全", None),
+        column![
+            form_row(
+                "本机显示名称",
+                text_input("设备名称", &app.config.device_name)
+                    .on_input(Message::SettingDeviceNameChanged)
+                    .size(13)
+                    .padding([8, 12])
+                    .style(theme::text_input_style)
                     .width(Length::Fill),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("陌生设备接入需本机人工确认").size(13),
-                    Space::new().width(Length::Fill),
-                    toggler(app.config.require_manual_approval)
-                        .on_toggle(Message::SettingToggleManualApproval),
-                ]
-                .align_y(Alignment::Center),
+            ),
+            form_row(
+                "固定访问密码（可选）",
+                text_input(
+                    "留空则仅使用 6 位动态连接码",
+                    app.config.fixed_password.as_deref().unwrap_or(""),
+                )
+                .on_input(Message::SettingFixedPasswordChanged)
+                .secure(true)
+                .size(13)
+                .padding([8, 12])
+                .style(theme::text_input_style)
+                .width(Length::Fill),
+            ),
+            toggle_row(
+                "陌生设备接入需本机人工确认",
+                "未在可信列表中的主控端发起连接时，弹出本机二次确认提示",
+                app.config.require_manual_approval,
+                Message::SettingToggleManualApproval,
+            ),
+        ]
+        .spacing(12),
+        rule::horizontal(1).style(theme::rule_style),
+        // Section 2: Media & Clipboard
+        section_header(icons::VIDEO, theme::ACCENT_CYAN, "音视频与剪贴板", None),
+        column![
+            row![
+                text("首选视频编码器")
+                    .size(13)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(LABEL_WIDTH)),
+                container(
+                    row![
+                        codec_btn(VideoCodecKind::H264),
+                        codec_btn(VideoCodecKind::H265),
+                        codec_btn(VideoCodecKind::RawRgba),
+                    ]
+                    .spacing(4)
+                )
+                .padding(3)
+                .style(theme::inset_well_container),
             ]
-            .spacing(10)
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(theme::item_container),
-        // Media preferences
-        container(
-            column![
-                text("音视频与剪贴板").size(15),
+            .spacing(12)
+            .align_y(Alignment::Center),
+            toggle_row(
+                "默认开启远程音频回传",
+                "建立控制会话后自动回传被控端系统声音（Opus 低延迟流）",
+                app.config.audio_enabled,
+                Message::SettingToggleDefaultAudio,
+            ),
+            toggle_row(
+                "默认开启双向剪贴板同步",
+                "自动同步两端文本与 PNG 图片剪贴板（基于 SHA-256 防回环）",
+                app.config.clipboard_sync_enabled,
+                Message::SettingToggleDefaultClipboard,
+            ),
+        ]
+        .spacing(12),
+        rule::horizontal(1).style(theme::rule_style),
+        // Section 3: WAN Remote Control
+        section_header(
+            icons::GLOBE,
+            theme::ACCENT_BLUE_LIGHT,
+            "公网远程控制（Cloudflare Workers 信令 + P2P / 中继）",
+            Some((wan_label, wan_color)),
+        ),
+        column![
+            toggle_row(
+                "启用公网远程控制",
+                "通过设备码跨公网直连，并发尝试 UDP NAT 打洞与 443 端口 WSS 加密中继",
+                app.config.wan.enabled,
+                Message::SettingToggleWanEnabled,
+            ),
+            container(
                 row![
-                    text("首选视频编码器").size(13).width(Length::Fixed(140.0)),
-                    codec_btn(VideoCodecKind::H264),
-                    codec_btn(VideoCodecKind::H265),
-                    codec_btn(VideoCodecKind::RawRgba),
+                    icons::icon(icons::SHIELD_CHECK, 15.0, theme::ACCENT_SKY),
+                    text("端到端 TLS 1.3 加密始终终止在两端电脑之间，信令与中继节点无法解密任何画面、键鼠或文件数据。")
+                        .size(12)
+                        .color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                row![
-                    text("默认开启远程音频回传").size(13),
-                    Space::new().width(Length::Fill),
-                    toggler(app.config.audio_enabled).on_toggle(Message::SettingToggleDefaultAudio),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("默认开启双向剪贴板同步").size(13),
-                    Space::new().width(Length::Fill),
-                    toggler(app.config.clipboard_sync_enabled)
-                        .on_toggle(Message::SettingToggleDefaultClipboard),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10)
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(theme::item_container),
-        // Public Internet (WAN) via Cloudflare Workers Signaling + P2P Hole-Punch + WSS Relay
-        container(
-            column![
-                row![
-                    text("公网远程控制（Cloudflare Workers 信令 + P2P/中继）").size(15),
-                    Space::new().width(Length::Fill),
-                    {
-                        let (label, color) = match &app.wan_status {
-                            WanSignalingStatus::Connected => ("信令已连接", theme::ACCENT_GREEN),
-                            WanSignalingStatus::Connecting => ("连接中...", theme::ACCENT_AMBER),
-                            WanSignalingStatus::Disconnected(_) => ("已断开(重连中)", theme::ACCENT_RED),
-                            WanSignalingStatus::Disabled => ("未启用", theme::TEXT_MUTED),
-                        };
-                        container(text(label).size(11))
-                            .padding([2, 8])
-                            .style(theme::badge_container(color))
-                    },
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("启用公网远程控制").size(13),
-                    Space::new().width(Length::Fill),
-                    toggler(app.config.wan.enabled).on_toggle(Message::SettingToggleWanEnabled),
-                ]
-                .align_y(Alignment::Center),
-                text("部署仓库中 server/cloudflare-signaling 后，填入 Worker 域名即可通过设备码跨公网控制。端到端 TLS 1.3 加密终止在两端电脑，中继节点无法解密任何内容。")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                row![
-                    text("Cloudflare Worker URL").size(13).width(Length::Fixed(155.0)),
-                    text_input(
-                        "https://computer-entangle-signaling.<account>.workers.dev",
-                        &app.config.wan.signaling_url
-                    )
-                    .on_input(Message::SettingWanSignalingChanged)
-                    .padding(8)
-                    .width(Length::Fill),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("访问令牌 (可选)").size(13).width(Length::Fixed(155.0)),
-                    text_input(
-                        "与 wrangler secret put SIGNALING_TOKEN 一致",
-                        &app.config.wan.auth_token
-                    )
-                    .on_input(Message::SettingWanAuthTokenChanged)
-                    .secure(true)
-                    .padding(8)
-                    .width(Length::Fill),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("STUN 服务器列表").size(13).width(Length::Fixed(155.0)),
-                    text_input(
-                        "stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478",
-                        &app.wan_stun_input
-                    )
-                    .on_input(Message::SettingWanStunChanged)
-                    .padding(8)
-                    .width(Length::Fill),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10)
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(theme::item_container),
+            )
+            .padding([9, 12])
+            .width(Length::Fill)
+            .style(theme::alert_card_container(theme::ACCENT_BLUE)),
+            form_row(
+                "Cloudflare Worker URL",
+                text_input(
+                    "https://computer-entangle-signaling.<account>.workers.dev",
+                    &app.config.wan.signaling_url,
+                )
+                .on_input(Message::SettingWanSignalingChanged)
+                .font(theme::FONT_MONO)
+                .size(12.5)
+                .padding([8, 12])
+                .style(theme::text_input_style)
+                .width(Length::Fill),
+            ),
+            form_row(
+                "访问令牌（可选）",
+                text_input(
+                    "与 wrangler secret put SIGNALING_TOKEN 一致",
+                    &app.config.wan.auth_token,
+                )
+                .on_input(Message::SettingWanAuthTokenChanged)
+                .secure(true)
+                .size(12.5)
+                .padding([8, 12])
+                .style(theme::text_input_style)
+                .width(Length::Fill),
+            ),
+            form_row(
+                "STUN 服务器列表",
+                text_input(
+                    "stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478",
+                    &app.wan_stun_input,
+                )
+                .on_input(Message::SettingWanStunChanged)
+                .font(theme::FONT_MONO)
+                .size(12.5)
+                .padding([8, 12])
+                .style(theme::text_input_style)
+                .width(Length::Fill),
+            ),
+        ]
+        .spacing(12),
+        // Action Footer
         row![
             Space::new().width(Length::Fill),
-            button(text("保存配置").size(13))
-                .padding([8, 20])
-                .style(theme::primary_button)
-                .on_press(Message::SettingSave),
-        ],
+            button(
+                row![
+                    icons::icon(icons::CHECK, 14.0, Color::WHITE),
+                    text("保存配置").size(13).font(theme::FONT_SEMIBOLD),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([9, 22])
+            .style(theme::primary_button)
+            .on_press(Message::SettingSave),
+        ]
+        .padding([6, 0]),
+    ]
+    .spacing(16)
+    .padding([4, 4])
+    .into()
+}
+
+fn section_header<'a>(
+    svg_bytes: &'static [u8],
+    icon_color: Color,
+    title: &'static str,
+    badge: Option<(&'static str, Color)>,
+) -> Element<'a, Message> {
+    let mut r = row![
+        icons::icon(svg_bytes, 16.0, icon_color),
+        text(title)
+            .size(14.5)
+            .font(theme::FONT_SEMIBOLD)
+            .color(theme::TEXT_PRIMARY),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some((label, color)) = badge {
+        r = r.push(
+            container(text(label).size(11).font(theme::FONT_MEDIUM))
+                .padding([3, 9])
+                .style(theme::badge_container(color)),
+        );
+    }
+
+    r.into()
+}
+
+fn form_row<'a>(
+    label: &'static str,
+    input: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(13)
+            .color(theme::TEXT_SECONDARY)
+            .width(Length::Fixed(LABEL_WIDTH)),
+        input.into(),
     ]
     .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn toggle_row<'a>(
+    title: &'static str,
+    subtitle: &'static str,
+    value: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    row![
+        column![
+            text(title)
+                .size(13)
+                .font(theme::FONT_MEDIUM)
+                .color(theme::TEXT_PRIMARY),
+            text(subtitle).size(11.5).color(theme::TEXT_MUTED),
+        ]
+        .spacing(2),
+        Space::new().width(Length::Fill),
+        toggler(value)
+            .size(20.0)
+            .style(theme::toggler_style)
+            .on_toggle(on_toggle),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
     .into()
 }

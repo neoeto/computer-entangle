@@ -1,13 +1,16 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use entangle_proto::OsKind;
 use entangle_transport::WanSignalingStatus;
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, row, scrollable, svg, text,
-    text_input, toggler,
+    Column, Row, Space, button, checkbox, column, container, row, rule, scrollable, stack, svg,
+    text, text_input, toggler,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::app::EntangleApp;
 use crate::message::{HomeTab, Message};
+use crate::ui::icons;
 use crate::ui::settings::view_settings;
 use crate::ui::theme;
 
@@ -17,16 +20,43 @@ pub fn view_home(app: &EntangleApp) -> Element<'_, Message> {
     let left_panel = view_local_host_panel(app);
     let right_panel = view_right_workspace(app);
 
-    let body = row![left_panel, right_panel]
-        .spacing(16)
-        .padding(16)
-        .height(Length::Fill);
+    let body = container(
+        row![left_panel, right_panel]
+            .spacing(16)
+            .padding(16)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::root_container);
 
-    container(body)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::root_container)
-        .into()
+    if let Some(note) = &app.status_banner {
+        let toast = container(
+            row![
+                icons::icon(icons::CHECK_CIRCLE, 15.0, theme::ACCENT_GREEN),
+                text(note).size(12.5).color(theme::TEXT_PRIMARY),
+                button(icons::icon(icons::CLOSE, 13.0, theme::TEXT_SECONDARY))
+                    .padding([3, 5])
+                    .style(theme::ghost_button)
+                    .on_press(Message::DismissStatusBanner),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 12])
+        .style(theme::floating_pill_container);
+
+        let overlay = container(toast)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(22)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End);
+
+        stack![body, overlay].into()
+    } else {
+        body.into()
+    }
 }
 
 fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
@@ -38,119 +68,326 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
             .iter()
             .map(|ip| format!("{ip}:{}", app.listen_port))
             .collect::<Vec<_>>()
-            .join("  |  ")
+            .join("  ·  ")
     };
 
     let pin_display = if app.show_pin {
-        app.current_pin.clone()
+        format_pin_spaced(&app.current_pin)
     } else {
-        "• • • • • •".to_string()
+        "• • •   • • •".to_string()
     };
 
     let (mode_badge_text, mode_badge_color) = match &app.wan_status {
         WanSignalingStatus::Connected => ("LAN + 公网在线", theme::ACCENT_GREEN),
         WanSignalingStatus::Connecting => ("公网连接中", theme::ACCENT_AMBER),
         WanSignalingStatus::Disconnected(_) => ("公网重连中", theme::ACCENT_RED),
-        WanSignalingStatus::Disabled => ("局域网模式", theme::ACCENT_BLUE),
+        WanSignalingStatus::Disabled => ("局域网模式", theme::ACCENT_SKY),
     };
 
     let logo = svg(svg::Handle::from_memory(APP_ICON_SVG))
-        .width(Length::Fixed(28.0))
-        .height(Length::Fixed(28.0));
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0));
+
+    let mode_badge = container(
+        row![
+            status_dot(mode_badge_color, 6.0),
+            text(mode_badge_text).size(11).font(theme::FONT_MEDIUM),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 10])
+    .style(theme::badge_container(mode_badge_color));
+
+    // Host availability toggle strip
+    let host_dot_color = if app.host_enabled {
+        theme::ACCENT_GREEN
+    } else {
+        theme::TEXT_MUTED
+    };
+    let host_subtitle = if app.host_enabled {
+        "开启后可接收局域网与公网连接"
+    } else {
+        "已暂停接收外部远程控制请求"
+    };
+    let host_toggle_strip = container(
+        row![
+            column![
+                row![
+                    status_dot(host_dot_color, 7.0),
+                    text("允许本机被远程控制")
+                        .size(13.5)
+                        .font(theme::FONT_SEMIBOLD)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                text(host_subtitle).size(11.5).color(theme::TEXT_MUTED),
+            ]
+            .spacing(3),
+            Space::new().width(Length::Fill),
+            toggler(app.host_enabled)
+                .size(20.0)
+                .style(theme::toggler_style)
+                .on_toggle(Message::ToggleHostEnabled),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([11, 13])
+    .width(Length::Fill)
+    .style(theme::inset_well_container);
+
+    // Device ID card with instant copied feedback
+    let id_copied = app.is_copied("device_id");
+    let copy_id_btn = if id_copied {
+        button(
+            row![
+                text("已复制").size(11.5).font(theme::FONT_MEDIUM),
+                icons::icon(icons::CHECK, 13.0, theme::ACCENT_GREEN),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(theme::success_soft_button)
+        .on_press(Message::CopyText {
+            value: device_id.clone(),
+            tag: "device_id",
+            label: "设备码",
+        })
+    } else {
+        button(
+            row![
+                icons::icon(icons::COPY, 12.5, theme::TEXT_SECONDARY),
+                text("复制").size(11.5),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(theme::secondary_button)
+        .on_press(Message::CopyText {
+            value: device_id.clone(),
+            tag: "device_id",
+            label: "设备码",
+        })
+    };
+
+    let device_id_card = container(
+        column![
+            text("本机设备码").size(11.5).color(theme::TEXT_MUTED),
+            row![
+                text(device_id)
+                    .size(16.5)
+                    .font(theme::FONT_MONO_BOLD)
+                    .color(theme::TEXT_PRIMARY),
+                Space::new().width(Length::Fill),
+                copy_id_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                icons::icon(icons::WIFI, 12.5, theme::TEXT_MUTED),
+                text(ips_text)
+                    .size(11.5)
+                    .font(theme::FONT_MONO)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(7),
+    )
+    .padding(13)
+    .width(Length::Fill)
+    .style(theme::inset_well_container);
+
+    // Hero 6-digit PIN card
+    let pin_copied = app.is_copied("pin");
+    let pin_color = if app.host_enabled {
+        theme::ACCENT_SKY
+    } else {
+        theme::TEXT_MUTED
+    };
+    let pin_header = if app.host_enabled {
+        "临时 6 位连接码"
+    } else {
+        "临时 6 位连接码（已暂停）"
+    };
+
+    let pin_copy_btn = if pin_copied {
+        button(
+            row![
+                icons::icon(icons::CHECK, 13.0, theme::ACCENT_GREEN),
+                text("已复制").size(12).font(theme::FONT_MEDIUM),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(theme::success_soft_button)
+        .on_press(Message::CopyText {
+            value: app.current_pin.clone(),
+            tag: "pin",
+            label: "连接码",
+        })
+    } else {
+        button(
+            container(
+                row![
+                    icons::icon(icons::COPY, 13.0, theme::TEXT_SECONDARY),
+                    text("复制").size(12),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(theme::secondary_button)
+        .on_press(Message::CopyText {
+            value: app.current_pin.clone(),
+            tag: "pin",
+            label: "连接码",
+        })
+    };
+
+    let pin_card = container(
+        column![
+            container(text(pin_header).size(12).color(theme::TEXT_SECONDARY))
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            container(
+                text(pin_display)
+                    .size(30)
+                    .font(theme::FONT_MONO_BOLD)
+                    .color(pin_color),
+            )
+            .padding([6, 0])
+            .width(Length::Fill)
+            .center_x(Length::Fill),
+            row![
+                button(
+                    container(
+                        row![
+                            icons::icon(
+                                if app.show_pin {
+                                    icons::EYE_OFF
+                                } else {
+                                    icons::EYE
+                                },
+                                13.0,
+                                theme::TEXT_SECONDARY
+                            ),
+                            text(if app.show_pin { "隐藏" } else { "显示" }).size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::secondary_button)
+                .on_press(Message::ToggleShowPin),
+                button(
+                    container(
+                        row![
+                            icons::icon(icons::REFRESH, 13.0, theme::TEXT_SECONDARY),
+                            text("刷新").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::secondary_button)
+                .on_press(Message::RotatePin),
+                pin_copy_btn,
+            ]
+            .spacing(8),
+        ]
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(theme::hero_card_container);
 
     let mut col = column![
         row![
             logo,
-            text("Entangle").size(19).color(theme::TEXT_PRIMARY),
+            text("Entangle")
+                .size(20)
+                .font(theme::FONT_BOLD)
+                .color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
-            container(text(mode_badge_text).size(11))
-                .padding([3, 8])
-                .style(theme::badge_container(mode_badge_color)),
+            mode_badge,
         ]
-        .spacing(8)
+        .spacing(10)
         .align_y(Alignment::Center),
-        text("本机被控信息").size(13).color(theme::TEXT_MUTED),
-        // Device ID card
-        container(
-            column![
-                text("本机设备码").size(12).color(theme::TEXT_MUTED),
-                row![
-                    text(device_id.clone()).size(18).color(theme::TEXT_PRIMARY),
-                    Space::new().width(Length::Fill),
-                    button(text("复制").size(12))
-                        .padding([4, 10])
-                        .style(theme::secondary_button)
-                        .on_press(Message::CopyText(device_id)),
-                ]
-                .align_y(Alignment::Center),
-                text(format!("局域网地址: {ips_text}"))
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(6)
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(theme::item_container),
-        // Host toggle
-        row![
-            text("允许本机被远程控制").size(14),
-            Space::new().width(Length::Fill),
-            toggler(app.host_enabled).on_toggle(Message::ToggleHostEnabled),
-        ]
-        .align_y(Alignment::Center),
-        // Temporary 6-digit PIN card
-        container(
-            column![
-                text("临时 6 位连接码").size(12).color(theme::TEXT_MUTED),
-                row![
-                    text(pin_display).size(24).color(theme::ACCENT_GREEN),
-                    Space::new().width(Length::Fill),
-                ],
-                row![
-                    button(text(if app.show_pin { "隐藏" } else { "显示" }).size(12))
-                        .padding([5, 10])
-                        .style(theme::secondary_button)
-                        .on_press(Message::ToggleShowPin),
-                    button(text("刷新").size(12))
-                        .padding([5, 10])
-                        .style(theme::secondary_button)
-                        .on_press(Message::RotatePin),
-                    button(text("复制").size(12))
-                        .padding([5, 10])
-                        .style(theme::secondary_button)
-                        .on_press(Message::CopyText(app.current_pin.clone())),
-                ]
-                .spacing(8),
-            ]
-            .spacing(8)
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(theme::item_container),
+        host_toggle_strip,
+        device_id_card,
+        pin_card,
     ]
     .spacing(12);
 
-    // Active incoming controller alert
+    // Active incoming controller alert (uses 12px alert_card_container, not pill badge)
     if let Some(ctrl) = &app.active_controller {
         col = col.push(
             container(
                 column![
-                    text("正在被远程控制").size(13).color(theme::ACCENT_AMBER),
-                    text(format!("{} ({})", ctrl.device_name, os_label(ctrl.os))).size(13),
-                    text(format!("来源: {}", ctrl.remote_addr))
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
-                    button(text("立即断开控制").size(12))
-                        .padding([6, 12])
-                        .style(theme::danger_button)
-                        .on_press(Message::KickActiveController),
+                    row![
+                        icons::icon(icons::SHIELD_ALERT, 15.0, theme::ACCENT_AMBER),
+                        text("正在被远程控制")
+                            .size(13)
+                            .font(theme::FONT_SEMIBOLD)
+                            .color(theme::ACCENT_AMBER),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(format!("{} ({})", ctrl.device_name, os_label(ctrl.os)))
+                        .size(13)
+                        .font(theme::FONT_MEDIUM)
+                        .color(theme::TEXT_PRIMARY),
+                    row![
+                        text("来源:").size(11.5).color(theme::TEXT_SECONDARY),
+                        text(ctrl.remote_addr.to_string())
+                            .size(11.5)
+                            .font(theme::FONT_MONO)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                    button(
+                        container(
+                            row![
+                                icons::icon(icons::POWER, 13.0, Color::WHITE),
+                                text("立即断开控制").size(12).font(theme::FONT_MEDIUM),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                    )
+                    .padding([7, 12])
+                    .width(Length::Fill)
+                    .style(theme::danger_button)
+                    .on_press(Message::KickActiveController),
                 ]
-                .spacing(6),
+                .spacing(7),
             )
-            .padding(12)
+            .padding(13)
             .width(Length::Fill)
-            .style(theme::badge_container(theme::ACCENT_AMBER)),
+            .style(theme::alert_card_container(theme::ACCENT_AMBER)),
         );
     }
 
@@ -159,31 +396,51 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
         col = col.push(
             container(
                 column![
-                    text("收到远程控制请求").size(13).color(theme::ACCENT_BLUE),
-                    text(format!("{} ({})", req.device_name, req.remote_addr)).size(12),
                     row![
-                        button(text("允许").size(12))
-                            .padding([6, 14])
-                            .style(theme::primary_button)
-                            .on_press(Message::RespondApproval {
-                                request_id: req.request_id,
-                                allow: true,
-                            }),
-                        button(text("拒绝").size(12))
-                            .padding([6, 14])
-                            .style(theme::danger_button)
-                            .on_press(Message::RespondApproval {
-                                request_id: req.request_id,
-                                allow: false,
-                            }),
+                        icons::icon(icons::SHIELD_ALERT, 15.0, theme::ACCENT_SKY),
+                        text("收到远程控制请求")
+                            .size(13)
+                            .font(theme::FONT_SEMIBOLD)
+                            .color(theme::ACCENT_SKY),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(format!("{} ({})", req.device_name, req.remote_addr))
+                        .size(12)
+                        .color(theme::TEXT_PRIMARY),
+                    row![
+                        button(
+                            container(text("允许").size(12).font(theme::FONT_MEDIUM))
+                                .width(Length::Fill)
+                                .center_x(Length::Fill),
+                        )
+                        .padding([6, 12])
+                        .width(Length::Fill)
+                        .style(theme::primary_button)
+                        .on_press(Message::RespondApproval {
+                            request_id: req.request_id,
+                            allow: true,
+                        }),
+                        button(
+                            container(text("拒绝").size(12).font(theme::FONT_MEDIUM))
+                                .width(Length::Fill)
+                                .center_x(Length::Fill),
+                        )
+                        .padding([6, 12])
+                        .width(Length::Fill)
+                        .style(theme::danger_ghost_button)
+                        .on_press(Message::RespondApproval {
+                            request_id: req.request_id,
+                            allow: false,
+                        }),
                     ]
                     .spacing(8),
                 ]
                 .spacing(8),
             )
-            .padding(12)
+            .padding(13)
             .width(Length::Fill)
-            .style(theme::item_container),
+            .style(theme::alert_card_container(theme::ACCENT_BLUE)),
         );
     }
 
@@ -191,86 +448,124 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
     if !app.permissions.all_granted() {
         let mut perm_col = column![
             row![
-                text("系统权限检查").size(13).color(theme::ACCENT_AMBER),
+                icons::icon(icons::ALERT_TRIANGLE, 14.0, theme::ACCENT_AMBER),
+                text("系统权限检查")
+                    .size(13)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(theme::ACCENT_AMBER),
                 Space::new().width(Length::Fill),
-                button(text("重新检测").size(11))
-                    .padding([3, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::RefreshPermissions),
+                button(
+                    row![
+                        icons::icon(icons::REFRESH, 11.5, theme::TEXT_SECONDARY),
+                        text("重检").size(11),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .style(theme::ghost_button)
+                .on_press(Message::RefreshPermissions),
             ]
+            .spacing(6)
             .align_y(Alignment::Center),
         ]
-        .spacing(6);
+        .spacing(8);
 
         if !app.permissions.screen_recording {
             perm_col = perm_col.push(
                 row![
-                    text("屏幕录制: 未授权").size(12).color(theme::ACCENT_RED),
+                    status_dot(theme::ACCENT_RED, 6.0),
+                    text("屏幕录制未授权")
+                        .size(12)
+                        .color(theme::TEXT_PRIMARY),
                     Space::new().width(Length::Fill),
                     button(text("去授权").size(11))
-                        .padding([3, 8])
+                        .padding([3, 10])
                         .style(theme::secondary_button)
                         .on_press(Message::OpenScreenRecordingSettings),
                 ]
+                .spacing(7)
                 .align_y(Alignment::Center),
             );
         }
         if !app.permissions.accessibility {
             perm_col = perm_col.push(
                 row![
-                    text("辅助功能(键鼠): 未授权").size(12).color(theme::ACCENT_RED),
+                    status_dot(theme::ACCENT_RED, 6.0),
+                    text("辅助功能(键鼠)未授权")
+                        .size(12)
+                        .color(theme::TEXT_PRIMARY),
                     Space::new().width(Length::Fill),
                     button(text("去授权").size(11))
-                        .padding([3, 8])
+                        .padding([3, 10])
                         .style(theme::secondary_button)
                         .on_press(Message::OpenAccessibilitySettings),
                 ]
+                .spacing(7)
                 .align_y(Alignment::Center),
             );
         }
 
         col = col.push(
             container(perm_col)
-                .padding(12)
+                .padding(13)
                 .width(Length::Fill)
-                .style(theme::item_container),
+                .style(theme::alert_card_container(theme::ACCENT_AMBER)),
         );
     }
 
-    if let Some(note) = &app.status_banner {
-        col = col.push(
-            container(text(note).size(12).color(theme::TEXT_MUTED))
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(theme::item_container),
-        );
-    }
-
-    container(scrollable(col))
-        .width(Length::Fixed(330.0))
-        .height(Length::Fill)
-        .padding(16)
-        .style(theme::card_container)
-        .into()
+    container(
+        scrollable(col)
+            .direction(theme::slim_scrollbar())
+            .style(theme::scrollable_style),
+    )
+    .width(Length::Fixed(348.0))
+    .height(Length::Fill)
+    .padding(16)
+    .style(theme::sidebar_container)
+    .into()
 }
 
 fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
-    // Quick Direct Connect bar
+    // Quick Direct Connect card
     let connect_btn_label = if app.connecting {
         "连接中..."
     } else {
         "连接远程桌面"
     };
-    let mut connect_btn = button(text(connect_btn_label).size(14))
-        .padding([10, 18])
-        .style(theme::primary_button);
+    let mut connect_btn = button(
+        row![
+            icons::icon(icons::ZAP, 14.5, Color::WHITE),
+            text(connect_btn_label).size(13.5).font(theme::FONT_SEMIBOLD),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 18])
+    .style(theme::primary_button);
     if !app.connecting {
         connect_btn = connect_btn.on_press(Message::ConnectSubmitted);
     }
 
     let connect_card = container(
         column![
-            text("发起远程控制（局域网 IP 或 公网设备码）").size(15),
+            row![
+                icons::icon(icons::LINK, 16.0, theme::ACCENT_SKY),
+                text("发起远程控制")
+                    .size(15.5)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(theme::TEXT_PRIMARY),
+                Space::new().width(Length::Fill),
+                container(
+                    text("P2P 直连 · WSS 中继")
+                        .size(11)
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .padding([3, 10])
+                .style(theme::neutral_pill_container),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             row![
                 text_input(
                     "输入 192.168.1.20:29480 或公网设备码 ENT-123-456-789",
@@ -278,55 +573,73 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
                 )
                 .on_input(Message::ConnectAddrChanged)
                 .on_submit(Message::ConnectSubmitted)
-                .padding(10)
-                .width(Length::FillPortion(3)),
-                text_input("6 位连接码或密码（已信任设备可留空）", &app.connect_pin)
+                .size(13.5)
+                .padding([10, 12])
+                .style(theme::text_input_style)
+                .width(Length::FillPortion(5)),
+                text_input("6 位连接码或密码", &app.connect_pin)
                     .on_input(Message::ConnectPinChanged)
                     .on_submit(Message::ConnectSubmitted)
                     .secure(true)
-                    .padding(10)
-                    .width(Length::FillPortion(2)),
+                    .size(13.5)
+                    .padding([10, 12])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(3)),
                 connect_btn,
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            row![
-                checkbox(app.remember_trust)
-                    .label("认证后加入对方可信设备列表（下次免密直连）")
-                    .on_toggle(Message::ToggleRememberTrust),
-                Space::new().width(Length::Fill),
-                text("公网连接自动并发尝试 P2P UDP 打洞 + Cloudflare WSS 加密中继")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .align_y(Alignment::Center),
+            checkbox(app.remember_trust)
+                .label("认证后加入对方可信设备列表（下次免密直连）")
+                .size(16)
+                .text_size(12.5)
+                .spacing(8)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleRememberTrust),
         ]
-        .spacing(10),
+        .spacing(12),
     )
     .padding(16)
     .width(Length::Fill)
     .style(theme::card_container);
 
-    // Navigation Tabs
-    let tab_bar = row![
-        tab_button(
-            format!("局域网发现 ({})", app.discovered_peers.len()),
-            HomeTab::LanDiscovery,
-            app.home_tab,
-        ),
-        tab_button(
-            format!("最近连接 ({})", app.config.recent_peers.len()),
-            HomeTab::Recent,
-            app.home_tab,
-        ),
-        tab_button(
-            format!("可信设备 ({})", app.config.trusted_devices.len()),
-            HomeTab::Trusted,
-            app.home_tab,
-        ),
-        tab_button("设置与安全".to_string(), HomeTab::Settings, app.home_tab),
-    ]
-    .spacing(8);
+    // Segmented Navigation Tabs inside recessed rail
+    let tab_rail = container(
+        row![
+            tab_button(
+                icons::RADAR,
+                "局域网发现",
+                Some(app.discovered_peers.len()),
+                HomeTab::LanDiscovery,
+                app.home_tab,
+            ),
+            tab_button(
+                icons::CLOCK,
+                "最近连接",
+                Some(app.config.recent_peers.len()),
+                HomeTab::Recent,
+                app.home_tab,
+            ),
+            tab_button(
+                icons::SHIELD_CHECK,
+                "可信设备",
+                Some(app.config.trusted_devices.len()),
+                HomeTab::Trusted,
+                app.home_tab,
+            ),
+            tab_button(
+                icons::SETTINGS,
+                "设置与安全",
+                None,
+                HomeTab::Settings,
+                app.home_tab,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    )
+    .padding(4)
+    .style(theme::inset_well_container);
 
     let tab_content: Element<'_, Message> = match app.home_tab {
         HomeTab::LanDiscovery => view_discovered_list(app),
@@ -336,9 +649,16 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
     };
 
     let main_card = container(
-        column![tab_bar, scrollable(tab_content).height(Length::Fill)]
-            .spacing(14)
-            .height(Length::Fill),
+        column![
+            tab_rail,
+            rule::horizontal(1).style(theme::rule_style),
+            scrollable(tab_content)
+                .direction(theme::slim_scrollbar())
+                .style(theme::scrollable_style)
+                .height(Length::Fill),
+        ]
+        .spacing(12)
+        .height(Length::Fill),
     )
     .padding(16)
     .width(Length::Fill)
@@ -348,55 +668,103 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
     let mut right_col = column![connect_card].spacing(14).height(Length::Fill);
     if let Some(err) = &app.connect_error {
         right_col = right_col.push(
-            container(text(err).size(13).color(theme::ACCENT_RED))
-                .padding([8, 12])
-                .width(Length::Fill)
-                .style(theme::badge_container(theme::ACCENT_RED)),
+            container(
+                row![
+                    icons::icon(icons::ALERT_TRIANGLE, 15.0, theme::ACCENT_RED),
+                    text(err)
+                        .size(12.5)
+                        .color(Color::from_rgb(0.99, 0.72, 0.72))
+                        .width(Length::Fill),
+                    button(icons::icon(icons::CLOSE, 13.0, theme::TEXT_SECONDARY))
+                        .padding([3, 6])
+                        .style(theme::ghost_button)
+                        .on_press(Message::DismissConnectError),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(theme::alert_card_container(theme::ACCENT_RED)),
         );
     }
     right_col = right_col.push(main_card);
     right_col.into()
 }
 
-fn tab_button(label: String, tab: HomeTab, active: HomeTab) -> Element<'static, Message> {
-    let style = if tab == active {
-        theme::active_tab_button
+fn tab_button(
+    svg_bytes: &'static [u8],
+    label: &'static str,
+    count: Option<usize>,
+    tab: HomeTab,
+    active: HomeTab,
+) -> Element<'static, Message> {
+    let is_active = tab == active;
+    let icon_color = if is_active {
+        theme::ACCENT_SKY
     } else {
-        theme::secondary_button
+        theme::TEXT_MUTED
     };
-    button(text(label).size(13))
-        .padding([7, 14])
-        .style(style)
+
+    let mut content = Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(icons::icon(svg_bytes, 14.0, icon_color))
+        .push(
+            text(label)
+                .size(13)
+                .font(if is_active {
+                    theme::FONT_SEMIBOLD
+                } else {
+                    theme::FONT_MEDIUM
+                }),
+        );
+
+    if let Some(n) = count {
+        content = content.push(
+            container(text(n.to_string()).size(11).font(theme::FONT_MONO_BOLD))
+                .padding([1, 6])
+                .style(theme::count_chip_container(is_active)),
+        );
+    }
+
+    button(content)
+        .padding([7, 12])
+        .style(theme::segmented_tab_button(is_active))
         .on_press(Message::SelectHomeTab(tab))
         .into()
 }
 
 fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
     if app.discovered_peers.is_empty() {
-        return container(
-            column![
-                text("正在通过 mDNS 扫描局域网中的 Computer Entangle 设备...")
-                    .size(14)
-                    .color(theme::TEXT_MUTED),
-                text("你也可以直接在上方输入另一台电脑的 局域网IP:端口（默认 29480）发起直连。")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(6),
-        )
-        .padding(24)
-        .into();
+        return view_empty_state(
+            icons::RADAR,
+            "正在扫描局域网设备...",
+            "同一局域网下运行 Computer Entangle 的电脑将自动出现在此，也可在上方直接输入 IP:端口 或公网设备码连接。",
+        );
     }
 
     let mut list = Column::new().spacing(10);
-    for peer in &app.discovered_peers {
+    for (idx, peer) in app.discovered_peers.iter().enumerate() {
+        let is_selected = app.selected_peer_id.as_ref() == Some(&peer.device_id);
+        let btn_style = if idx == 0 || is_selected {
+            theme::primary_button
+        } else {
+            theme::secondary_button
+        };
         let card = container(
             Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(os_avatar(peer.os))
                 .push(
                     column![
                         row![
-                            text(&peer.name).size(15),
-                            container(text(os_label(peer.os)).size(11))
+                            text(&peer.name)
+                                .size(14.5)
+                                .font(theme::FONT_SEMIBOLD)
+                                .color(theme::TEXT_PRIMARY),
+                            container(text(os_label(peer.os)).size(11).font(theme::FONT_MEDIUM))
                                 .padding([2, 8])
                                 .style(theme::badge_container(theme::ACCENT_GREEN)),
                         ]
@@ -404,20 +772,20 @@ fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
                         .align_y(Alignment::Center),
                         text(format!("{}  ·  {}", peer.device_id, peer.addr))
                             .size(12)
-                            .color(theme::TEXT_MUTED),
+                            .font(theme::FONT_MONO)
+                            .color(theme::TEXT_SECONDARY),
                     ]
                     .spacing(4),
                 )
                 .push(Space::new().width(Length::Fill))
                 .push(
-                    button(text("选中连接").size(13))
-                        .padding([7, 14])
-                        .style(theme::primary_button)
+                    button(text("连接").size(12.5).font(theme::FONT_MEDIUM))
+                        .padding([7, 16])
+                        .style(btn_style)
                         .on_press(Message::SelectDiscoveredPeer(peer.clone())),
-                )
-                .align_y(Alignment::Center),
+                ),
         )
-        .padding(12)
+        .padding([12, 14])
         .width(Length::Fill)
         .style(theme::item_container);
         list = list.push(card);
@@ -427,31 +795,58 @@ fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
 
 fn view_recent_list(app: &EntangleApp) -> Element<'_, Message> {
     if app.config.recent_peers.is_empty() {
-        return container(text("暂无历史连接记录").size(13).color(theme::TEXT_MUTED))
-            .padding(24)
-            .into();
+        return view_empty_state(
+            icons::CLOCK,
+            "暂无历史连接记录",
+            "成功发起过远程控制的目标设备将记录在这里，方便下次一键填入地址快速重连。",
+        );
     }
     let mut list = Column::new().spacing(10);
     for peer in &app.config.recent_peers {
+        let rel_time = format_relative_time(peer.last_connected_unix_secs);
+        let mut subtitle_row = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(
+                text(&peer.addr)
+                    .size(12)
+                    .font(theme::FONT_MONO)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        if !rel_time.is_empty() {
+            subtitle_row = subtitle_row
+                .push(text("·").size(12).color(theme::TEXT_MUTED))
+                .push(text(rel_time).size(12).color(theme::TEXT_MUTED));
+        }
         list = list.push(
             container(
                 row![
+                    os_avatar(peer.os),
                     column![
-                        text(&peer.name).size(14),
-                        text(format!("{} · {}", peer.addr, os_label(peer.os)))
-                            .size(12)
-                            .color(theme::TEXT_MUTED),
+                        row![
+                            text(&peer.name)
+                                .size(14.5)
+                                .font(theme::FONT_SEMIBOLD)
+                                .color(theme::TEXT_PRIMARY),
+                            container(text(os_label(peer.os)).size(11))
+                                .padding([2, 8])
+                                .style(theme::neutral_pill_container),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        subtitle_row,
                     ]
                     .spacing(4),
                     Space::new().width(Length::Fill),
-                    button(text("填入地址").size(12))
-                        .padding([6, 12])
+                    button(text("填入地址").size(12).font(theme::FONT_MEDIUM))
+                        .padding([7, 14])
                         .style(theme::secondary_button)
                         .on_press(Message::SelectRecentAddr(peer.addr.clone())),
                 ]
+                .spacing(12)
                 .align_y(Alignment::Center),
             )
-            .padding(12)
+            .padding([12, 14])
             .width(Length::Fill)
             .style(theme::item_container),
         );
@@ -461,40 +856,146 @@ fn view_recent_list(app: &EntangleApp) -> Element<'_, Message> {
 
 fn view_trusted_list(app: &EntangleApp) -> Element<'_, Message> {
     if app.config.trusted_devices.is_empty() {
-        return container(
-            text("暂无可信设备。首次认证时勾选「加入可信设备列表」即可免密连接。")
-                .size(13)
-                .color(theme::TEXT_MUTED),
-        )
-        .padding(24)
-        .into();
+        return view_empty_state(
+            icons::SHIELD_CHECK,
+            "暂无可信设备",
+            "首次连接并勾选「加入对方可信设备列表」后，该设备可通过 Ed25519 公钥直接免密认证连接。",
+        );
     }
     let mut list = Column::new().spacing(10);
     for dev in &app.config.trusted_devices {
         list = list.push(
             container(
                 row![
+                    os_avatar(dev.os),
                     column![
-                        text(&dev.name).size(14),
-                        text(format!("{} · {}", dev.device_id, os_label(dev.os)))
+                        row![
+                            text(&dev.name)
+                                .size(14.5)
+                                .font(theme::FONT_SEMIBOLD)
+                                .color(theme::TEXT_PRIMARY),
+                            container(text(os_label(dev.os)).size(11))
+                                .padding([2, 8])
+                                .style(theme::badge_container(theme::ACCENT_SKY)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(dev.device_id.as_str())
                             .size(12)
-                            .color(theme::TEXT_MUTED),
+                            .font(theme::FONT_MONO)
+                            .color(theme::TEXT_SECONDARY),
                     ]
                     .spacing(4),
                     Space::new().width(Length::Fill),
-                    button(text("移除信任").size(12))
-                        .padding([6, 12])
-                        .style(theme::danger_button)
-                        .on_press(Message::RevokeTrustedDevice(dev.device_id.clone())),
+                    button(
+                        row![
+                            icons::icon(
+                                icons::TRASH,
+                                13.0,
+                                Color::from_rgb(0.97, 0.48, 0.48)
+                            ),
+                            text("移除").size(12).font(theme::FONT_MEDIUM),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(theme::danger_ghost_button)
+                    .on_press(Message::RevokeTrustedDevice(dev.device_id.clone())),
                 ]
+                .spacing(12)
                 .align_y(Alignment::Center),
             )
-            .padding(12)
+            .padding([12, 14])
             .width(Length::Fill)
             .style(theme::item_container),
         );
     }
     list.into()
+}
+
+fn view_empty_state<'a>(
+    svg_bytes: &'static [u8],
+    title: &'static str,
+    subtitle: &'static str,
+) -> Element<'a, Message> {
+    container(
+        column![
+            container(icons::icon(svg_bytes, 22.0, theme::ACCENT_SKY))
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(48.0))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::empty_icon_container),
+            text(title)
+                .size(14.5)
+                .font(theme::FONT_SEMIBOLD)
+                .color(theme::TEXT_PRIMARY),
+            text(subtitle)
+                .size(12.5)
+                .color(theme::TEXT_MUTED)
+                .align_x(Alignment::Center),
+        ]
+        .spacing(10)
+        .max_width(420.0)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([48, 24])
+    .center_x(Length::Fill)
+    .into()
+}
+
+fn os_avatar<'a>(os: OsKind) -> Element<'a, Message> {
+    let (svg_bytes, color) = match os {
+        OsKind::MacOs => (icons::LAPTOP, theme::ACCENT_CYAN),
+        OsKind::Windows => (icons::MONITOR, theme::ACCENT_BLUE_LIGHT),
+        OsKind::Linux => (icons::TERMINAL, theme::ACCENT_INDIGO),
+        OsKind::Other => (icons::MONITOR, theme::TEXT_SECONDARY),
+    };
+    container(icons::icon(svg_bytes, 19.0, color))
+        .width(Length::Fixed(38.0))
+        .height(Length::Fixed(38.0))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(theme::os_avatar_container(color))
+        .into()
+}
+
+fn status_dot<'a>(color: Color, size: f32) -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(theme::status_dot_container(color))
+        .into()
+}
+
+fn format_pin_spaced(pin: &str) -> String {
+    if pin.len() == 6 && pin.is_ascii() {
+        format!("{}  {}", &pin[..3], &pin[3..])
+    } else {
+        pin.to_string()
+    }
+}
+
+fn format_relative_time(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let diff = now.saturating_sub(unix_secs);
+    if diff < 60 {
+        "刚刚".into()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} 小时前", diff / 3600)
+    } else {
+        format!("{} 天前", diff / 86_400)
+    }
 }
 
 pub fn os_label(os: OsKind) -> &'static str {

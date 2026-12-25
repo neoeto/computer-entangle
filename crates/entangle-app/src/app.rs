@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use entangle_core::{
     ActiveControllerInfo, ClientSessionHandle, ConnectRequest, HostEvent, HostServiceHandle,
@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::keymap::physical_to_canonical;
 use crate::message::{ConnectedSessionPayload, HomeTab, Message, next_quality_preset};
-use crate::ui::{files, home, session};
+use crate::ui::{files, home, session, theme};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 #[cfg(target_os = "macos")]
@@ -131,6 +131,8 @@ pub struct EntangleApp {
     pub connecting: bool,
     pub connect_error: Option<String>,
     pub status_banner: Option<String>,
+    pub status_banner_at: Option<Instant>,
+    pub copied_feedback: Option<(&'static str, Instant)>,
     pub selected_peer_id: Option<entangle_identity::DeviceId>,
 
     // Event receiver from HostService & File Transfers
@@ -184,8 +186,8 @@ impl EntangleApp {
         let (transfer_progress_tx, transfer_progress_rx) = mpsc::channel(128);
 
         let (_id, open_task) = window::open(window::Settings {
-            size: Size::new(1080.0, 680.0),
-            min_size: Some(Size::new(860.0, 540.0)),
+            size: Size::new(1140.0, 720.0),
+            min_size: Some(Size::new(900.0, 580.0)),
             icon: app_window_icon(),
             ..window::Settings::default()
         });
@@ -220,6 +222,8 @@ impl EntangleApp {
             connecting: false,
             connect_error: None,
             status_banner: None,
+            status_banner_at: None,
+            copied_feedback: None,
             selected_peer_id: None,
             host_events_rx,
             transfer_progress_tx,
@@ -246,7 +250,17 @@ impl EntangleApp {
     }
 
     pub fn theme(&self, _window_id: window::Id) -> Theme {
-        Theme::Dark
+        theme::entangle_theme()
+    }
+
+    pub fn is_copied(&self, tag: &str) -> bool {
+        self.copied_feedback
+            .is_some_and(|(t, at)| t == tag && at.elapsed() < Duration::from_secs(2))
+    }
+
+    fn set_status_banner(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some(msg.into());
+        self.status_banner_at = Some(Instant::now());
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -466,6 +480,18 @@ impl EntangleApp {
                 while let Ok((win_id, prog)) = self.transfer_progress_rx.try_recv() {
                     self.apply_transfer_progress(win_id, prog);
                 }
+                // Auto-dismiss transient UI feedback states
+                if let Some((_, at)) = self.copied_feedback
+                    && at.elapsed() >= Duration::from_secs(2)
+                {
+                    self.copied_feedback = None;
+                }
+                if let Some(at) = self.status_banner_at
+                    && at.elapsed() >= Duration::from_secs(4)
+                {
+                    self.status_banner = None;
+                    self.status_banner_at = None;
+                }
                 // Update last_frame_id on active session windows & auto-close disconnected ones
                 let mut dead_sessions = Vec::new();
                 for (wid, kind) in &mut self.windows {
@@ -511,12 +537,22 @@ impl EntangleApp {
             }
             Message::RotatePin => {
                 self.current_pin = self.host.rotate_pin();
-                self.status_banner = Some("已刷新 6 位临时连接码".into());
+                self.set_status_banner("已刷新 6 位临时连接码");
                 Task::none()
             }
-            Message::CopyText(text) => {
-                self.status_banner = Some(format!("已复制到剪贴板: {text}"));
-                iced::clipboard::write(text)
+            Message::CopyText { value, tag, label } => {
+                self.copied_feedback = Some((tag, Instant::now()));
+                self.set_status_banner(format!("已复制{label} {value}"));
+                iced::clipboard::write(value)
+            }
+            Message::DismissStatusBanner => {
+                self.status_banner = None;
+                self.status_banner_at = None;
+                Task::none()
+            }
+            Message::DismissConnectError => {
+                self.connect_error = None;
+                Task::none()
             }
             Message::KickActiveController => {
                 self.host.disconnect_active_controller("本机主动断开");
@@ -1056,15 +1092,15 @@ impl EntangleApp {
                         stun_servers: self.config.wan.stun_servers.clone(),
                     }) {
                         Ok(()) => {
-                            self.status_banner = Some("配置已保存，正在连接公网信令服务器...".into());
+                            self.set_status_banner("配置已保存，正在连接公网信令服务器...");
                         }
                         Err(e) => {
-                            self.status_banner = Some(format!("公网配置无效: {e}"));
+                            self.set_status_banner(format!("公网配置无效: {e}"));
                         }
                     }
                 } else {
                     self.transport.disable_wan();
-                    self.status_banner = Some("配置已保存".into());
+                    self.set_status_banner("配置已保存");
                 }
                 self.wan_status = self.transport.wan_status();
                 Task::none()
@@ -1073,7 +1109,7 @@ impl EntangleApp {
                 if self.config.revoke_trusted_device(&device_id) {
                     let _ = self.store.save(&self.config);
                     self.host.update_config(|c| *c = self.config.clone());
-                    self.status_banner = Some(format!("已移除可信设备 {device_id}"));
+                    self.set_status_banner(format!("已移除可信设备 {device_id}"));
                 }
                 Task::none()
             }
@@ -1097,10 +1133,10 @@ impl EntangleApp {
             }
             HostEvent::ControllerDisconnected { reason, .. } => {
                 self.active_controller = None;
-                self.status_banner = Some(format!("被控会话已结束: {reason}"));
+                self.set_status_banner(format!("被控会话已结束: {reason}"));
             }
             HostEvent::Error(e) => {
-                self.status_banner = Some(format!("被控服务告警: {e}"));
+                self.set_status_banner(format!("被控服务告警: {e}"));
             }
         }
     }
