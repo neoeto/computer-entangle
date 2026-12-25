@@ -10,9 +10,10 @@ use entangle_identity::{
 };
 use entangle_input::{ClipboardBridge, NativeInputInjector};
 use entangle_media::{
-    AbrController, DisplayModeManager, NativeScreenCapturer, ScreenCapturer, SystemAudioCapturer,
-    codec::lossless::LosslessRgbaEncoder, compute_viewport_target_dims, create_video_encoder,
-    frame_fingerprint, scale_rgba, scale_rgba_to_size, supported_video_codecs,
+    AbrController, CaptureStream, DisplayModeManager, NativeScreenCapturer, NextFrame,
+    ScreenCapturer, SystemAudioCapturer, codec::lossless::LosslessRgbaEncoder,
+    compute_viewport_target_dims, create_video_encoder, frame_fingerprint, scale_rgba_cow,
+    supported_video_codecs,
 };
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, HostCapabilities,
@@ -551,7 +552,22 @@ async fn handle_incoming_session(
         }
     });
 
-    // Spawn video capture -> adapt -> encode -> QUIC UniStream pipeline
+    // Stage 3-way pipelined video path:
+    //   [Hardware Capture Stream (DXGI / SCStream)]
+    //        -> [Dedicated Blocking Encode Thread (zero-copy + buffer pool reuse)]
+    //        -> [Async QUIC Sender Task (coalesced uni-stream writes)]
+    let (vid_tx, mut vid_rx) = mpsc::channel::<(VideoFrameHeader, Vec<u8>)>(3);
+    let send_session = session.clone();
+    let send_running = running.clone();
+    let video_send_task = tokio::spawn(async move {
+        while let Some((header, data)) = vid_rx.recv().await {
+            if send_session.send_video_frame(&header, &data).await.is_err() {
+                send_running.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+
     let vid_session = session.clone();
     let vid_running = running.clone();
     let vid_capturer = capturer.clone();
@@ -568,7 +584,7 @@ async fn handle_incoming_session(
     let vid_chroma_slot = chroma_mode_slot.clone();
     let vid_mode_mgr = display_mode_mgr.clone();
 
-    let video_task = tokio::spawn(async move {
+    let video_task = tokio::task::spawn_blocking(move || {
         let mut frame_id: u64 = 1;
         let started = Instant::now();
         let mut last_abr_tick = Instant::now();
@@ -576,11 +592,25 @@ async fn handle_incoming_session(
         let mut encoder: Option<Box<dyn entangle_media::VideoEncoder>> = None;
         let mut encoder_codec = *vid_codec_slot.read();
 
+        let mut active_stream: Option<Box<dyn CaptureStream>> = None;
+        let mut stream_fps_cap: u8 = 0;
+        let mut streaming_supported = true;
+
         let mut last_applied_display_match: Option<(u32, u32, u32)> = None;
+        let mut last_raw_frame: Option<(u32, u32, Vec<u8>)> = None;
+        let mut last_activity_at = Instant::now();
         let mut last_fp: u64 = 0;
         let mut last_dims: (u32, u32) = (0, 0);
-        let mut static_since: Option<Instant> = None;
         let mut still_refined = false;
+
+        let recycle_saved =
+            |stream: &Option<Box<dyn CaptureStream>>, slot: &mut Option<(u32, u32, Vec<u8>)>| {
+                if let Some((_, _, buf)) = slot.take()
+                    && let Some(s) = stream.as_ref()
+                {
+                    s.recycle_buffer(buf);
+                }
+            };
 
         while vid_running.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
@@ -603,8 +633,9 @@ async fn handle_incoming_session(
 
             let display_id = vid_display.load(Ordering::Relaxed);
             let vp = *vid_viewport_slot.read();
+            let fps = vid_fps.load(Ordering::Relaxed).clamp(5, 60);
 
-            // Stage 2: Optional host OS display resolution matching (debounced 400ms to avoid resize flicker)
+            // Optional host OS display resolution matching (debounced 400ms to avoid resize flicker)
             if vp.adapt_mode == ResolutionAdaptMode::MatchDisplay {
                 let settled = vp
                     .updated_at
@@ -612,80 +643,133 @@ async fn handle_incoming_session(
                 if settled && vp.physical_width >= 640 && vp.physical_height >= 400 {
                     let target_key = (display_id, vp.physical_width, vp.physical_height);
                     if last_applied_display_match != Some(target_key) {
-                        let mgr = vid_mode_mgr.clone();
-                        let cap_list = vid_capturer.clone();
-                        let switched = tokio::task::spawn_blocking(move || {
-                            let ok = mgr
-                                .lock()
-                                .match_viewport(
-                                    display_id,
-                                    vp.physical_width,
-                                    vp.physical_height,
-                                    vp.scale_factor,
-                                )
-                                .unwrap_or(false);
-                            if ok {
-                                (true, cap_list.list_displays().ok())
-                            } else {
-                                (false, None)
-                            }
-                        })
-                        .await;
+                        let switched = vid_mode_mgr
+                            .lock()
+                            .match_viewport(
+                                display_id,
+                                vp.physical_width,
+                                vp.physical_height,
+                                vp.scale_factor,
+                            )
+                            .unwrap_or(false);
                         last_applied_display_match = Some(target_key);
-                        if let Ok((true, Some(updated_displays))) = switched {
-                            *vid_displays.write() = updated_displays.clone();
-                            let _ = vid_ctrl_tx
-                                .try_send(ControlMessage::DisplayList(updated_displays));
+                        if switched {
+                            // Restart capture stream so DXGI/SCStream binds to the new monitor resolution
+                            recycle_saved(&active_stream, &mut last_raw_frame);
+                            active_stream = None;
+                            if let Ok(updated_displays) = vid_capturer.list_displays() {
+                                *vid_displays.write() = updated_displays.clone();
+                                let _ = vid_ctrl_tx
+                                    .try_send(ControlMessage::DisplayList(updated_displays));
+                            }
                             vid_force_kf.store(true, Ordering::Relaxed);
                         }
                     }
                 }
             } else if last_applied_display_match.take().is_some() {
-                let mgr = vid_mode_mgr.clone();
-                let cap_list = vid_capturer.clone();
-                let updated = tokio::task::spawn_blocking(move || {
-                    mgr.lock().restore_all();
-                    cap_list.list_displays().ok()
-                })
-                .await;
-                if let Ok(Some(updated_displays)) = updated {
+                vid_mode_mgr.lock().restore_all();
+                recycle_saved(&active_stream, &mut last_raw_frame);
+                active_stream = None;
+                if let Ok(updated_displays) = vid_capturer.list_displays() {
                     *vid_displays.write() = updated_displays.clone();
                     let _ = vid_ctrl_tx.try_send(ControlMessage::DisplayList(updated_displays));
-                    vid_force_kf.store(true, Ordering::Relaxed);
+                }
+                vid_force_kf.store(true, Ordering::Relaxed);
+            }
+
+            // Open or reopen persistent hardware capture stream when display or FPS cap changes
+            if streaming_supported {
+                let need_reopen = match active_stream.as_ref() {
+                    None => true,
+                    Some(s) => s.display_id() != display_id || stream_fps_cap != fps,
+                };
+                if need_reopen {
+                    recycle_saved(&active_stream, &mut last_raw_frame);
+                    active_stream = None;
+                    match vid_capturer.open_stream(display_id, fps) {
+                        Ok(Some(s)) => {
+                            active_stream = Some(s);
+                            stream_fps_cap = fps;
+                        }
+                        Ok(None) => {
+                            streaming_supported = false;
+                        }
+                        Err(e) => {
+                            tracing::warn!("hardware capture stream open failed, using fallback: {e}");
+                            streaming_supported = false;
+                        }
+                    }
                 }
             }
 
             let pts_us = started.elapsed().as_micros() as u64;
-            let cap_clone = vid_capturer.clone();
-            let captured =
-                tokio::task::spawn_blocking(move || cap_clone.capture_frame(display_id, pts_us))
-                    .await;
+            let chroma_mode = *vid_chroma_slot.read();
+            let quality = *vid_quality_slot.read();
+            let scale = vid_scale.load(Ordering::Relaxed);
+            let want_codec = *vid_codec_slot.read();
+            let refine_delay = if chroma_mode == ChromaMode::Yuv444 {
+                Duration::from_millis(140)
+            } else {
+                Duration::from_millis(280)
+            };
 
-            if let Ok(Ok(frame)) = captured {
-                let scale = vid_scale.load(Ordering::Relaxed);
-                let chroma_mode = *vid_chroma_slot.read();
-                let quality = *vid_quality_slot.read();
-                let want_codec = *vid_codec_slot.read();
+            let next_captured = if let Some(stream) = active_stream.as_mut() {
+                let wait = if !still_refined && last_raw_frame.is_some() {
+                    refine_delay
+                        .saturating_sub(last_activity_at.elapsed())
+                        .clamp(Duration::from_millis(10), Duration::from_millis(60))
+                } else {
+                    Duration::from_millis(50)
+                };
+                match stream.next_frame(wait, pts_us) {
+                    Ok(NextFrame::Frame(f)) => Some(f),
+                    Ok(NextFrame::Timeout) => None,
+                    Err(e) => {
+                        tracing::info!("capture stream ended ({e}); reopening");
+                        recycle_saved(&active_stream, &mut last_raw_frame);
+                        active_stream = None;
+                        std::thread::sleep(Duration::from_millis(30));
+                        continue;
+                    }
+                }
+            } else {
+                vid_capturer.capture_frame(display_id, pts_us).ok()
+            };
+
+            let is_streaming = active_stream.is_some();
+
+            if let Some(frame) = next_captured {
                 let force_kf = vid_force_kf.swap(false, Ordering::Relaxed) || frame_id == 1;
-
-                // Stage 2: High-quality host-side Area downscaling when ViewportScale is active
-                let (sw, sh, rgba) = match vp.adapt_mode {
+                let (tw, th) = match vp.adapt_mode {
                     ResolutionAdaptMode::ViewportScale
                         if vp.physical_width >= 64 && vp.physical_height >= 64 =>
                     {
-                        let (tw, th) = compute_viewport_target_dims(
+                        compute_viewport_target_dims(
                             frame.width,
                             frame.height,
                             vp.physical_width,
                             vp.physical_height,
                             scale,
-                        );
-                        scale_rgba_to_size(&frame.rgba, frame.width, frame.height, tw, th)
+                        )
                     }
-                    _ => scale_rgba(&frame.rgba, frame.width, frame.height, scale),
+                    _ => {
+                        let pct = scale.clamp(25, 100);
+                        if pct == 100 {
+                            (frame.width & !1, frame.height & !1)
+                        } else {
+                            (
+                                (((frame.width as u64 * pct as u64) / 100) as u32 & !1).max(64),
+                                (((frame.height as u64 * pct as u64) / 100) as u32 & !1).max(64),
+                            )
+                        }
+                    }
                 };
 
-                // Keep ABR bitrate budget proportional to actual encoded resolution (1080p vs 2K vs 4K)
+                // Zero-copy borrow when frame dimensions already match target!
+                let (sw, sh, rgba) =
+                    scale_rgba_cow(&frame.rgba, frame.width, frame.height, tw, th);
+
+                // Keep ABR bitrate budget proportional to actual encoded resolution
                 if let Some(t) = abr.set_source_dimensions(sw, sh) {
                     vid_bitrate.store(t.bitrate_kbps, Ordering::Relaxed);
                     vid_fps.store(t.max_fps, Ordering::Relaxed);
@@ -693,17 +777,23 @@ async fn handle_incoming_session(
                 }
 
                 let bitrate = vid_bitrate.load(Ordering::Relaxed);
-                let fps = vid_fps.load(Ordering::Relaxed).max(5);
 
-                // Stage 3: Fast stillness detection + lossless 4:4:4 still-frame text refinement
-                let fp = frame_fingerprint(&rgba, sw, sh);
-                let frame_changed =
-                    force_kf || fp != last_fp || (sw, sh) != last_dims || frame_id == 1;
+                // In hardware streaming mode (DXGI / SCStream), every delivered frame is an OS
+                // compositor update; skip expensive fingerprinting unless using polling fallback.
+                let frame_changed = if is_streaming {
+                    true
+                } else {
+                    let fp = frame_fingerprint(&rgba, sw, sh);
+                    let changed = force_kf || fp != last_fp || (sw, sh) != last_dims || frame_id == 1;
+                    if changed {
+                        last_fp = fp;
+                    }
+                    changed
+                };
 
                 if frame_changed {
-                    last_fp = fp;
                     last_dims = (sw, sh);
-                    static_since = None;
+                    last_activity_at = Instant::now();
                     still_refined = false;
 
                     if encoder.is_none() || encoder_codec != want_codec {
@@ -732,94 +822,146 @@ async fn handle_incoming_session(
                                 payload_len: pkt.data.len() as u32,
                             };
                             frame_id += 1;
-                            if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
+                            if vid_tx.blocking_send((header, pkt.data)).is_err() {
                                 break;
                             }
                         }
                     }
+
+                    // Keep the latest raw frame for zero-copy still-frame refinement by swapping
+                    // buffers and recycling the previous one back to the xcap FrameBufferPool!
+                    drop(rgba);
+                    if let Some((_, _, old_buf)) =
+                        last_raw_frame.replace((frame.width, frame.height, frame.rgba))
+                        && let Some(s) = active_stream.as_ref()
+                    {
+                        s.recycle_buffer(old_buf);
+                    }
                 } else {
-                    let idle_since = *static_since.get_or_insert_with(Instant::now);
-                    let refine_delay = if chroma_mode == ChromaMode::Yuv444 {
-                        Duration::from_millis(140)
-                    } else {
-                        Duration::from_millis(280)
-                    };
-
-                    if !still_refined && idle_since.elapsed() >= refine_delay {
-                        still_refined = true;
-                        let metrics = vid_session.metrics();
-                        let allow_lossless = want_codec != VideoCodecKind::RawRgba
-                            && want_codec != VideoCodecKind::LosslessRgba
-                            && (chroma_mode == ChromaMode::Yuv444
-                                || (quality != QualityPreset::LowLatency && metrics.rtt_ms < 60.0));
-
-                        let mut sent_refined = false;
-                        if allow_lossless {
-                            let max_bytes = if chroma_mode == ChromaMode::Yuv444 {
-                                3_500_000usize
-                            } else {
-                                1_500_000usize
-                            };
-                            let rgba_for_still = rgba.clone();
-                            let encoded_still = tokio::task::spawn_blocking(move || {
-                                LosslessRgbaEncoder::encode_frame(&rgba_for_still, sw, sh)
-                            })
-                            .await;
-                            if let Ok(Ok(pkt)) = encoded_still
-                                && pkt.data.len() <= max_bytes
-                            {
-                                let header = VideoFrameHeader {
-                                    display_id,
-                                    codec: VideoCodecKind::LosslessRgba,
-                                    frame_id,
-                                    pts_us,
-                                    width: pkt.width,
-                                    height: pkt.height,
-                                    is_keyframe: true,
-                                    payload_len: pkt.data.len() as u32,
-                                };
-                                frame_id += 1;
-                                if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
-                                    break;
-                                }
-                                sent_refined = true;
-                            }
-                        }
-
-                        // Fallback on slower WAN links: emit a clean IDR keyframe to sharpen P-frame residue
-                        if !sent_refined && let Some(enc) = encoder.as_mut() {
-                            if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true) {
-                                let header = VideoFrameHeader {
-                                    display_id,
-                                    codec: pkt.codec,
-                                    frame_id,
-                                    pts_us,
-                                    width: pkt.width,
-                                    height: pkt.height,
-                                    is_keyframe: pkt.is_keyframe,
-                                    payload_len: pkt.data.len() as u32,
-                                };
-                                frame_id += 1;
-                                if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    } else if still_refined {
-                        // Screen is static and already refined -> save CPU & bandwidth while staying responsive
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
+                    // Polling fallback received an unchanged frame: recycle buffer and check refinement
+                    if let Some(s) = active_stream.as_ref() {
+                        s.recycle_buffer(frame.rgba);
                     }
                 }
             }
 
-            let fps = vid_fps.load(Ordering::Relaxed).clamp(5, 60) as u64;
-            let frame_budget = Duration::from_micros(1_000_000 / fps);
-            let elapsed = frame_start.elapsed();
-            if elapsed < frame_budget {
-                tokio::time::sleep(frame_budget - elapsed).await;
+            // Static-screen lossless 4:4:4 refinement (runs once after `refine_delay` of stillness)
+            if !still_refined
+                && last_activity_at.elapsed() >= refine_delay
+                && let Some((rw, rh, ref raw_buf)) = last_raw_frame
+            {
+                still_refined = true;
+                let (tw, th) = match vp.adapt_mode {
+                    ResolutionAdaptMode::ViewportScale
+                        if vp.physical_width >= 64 && vp.physical_height >= 64 =>
+                    {
+                        compute_viewport_target_dims(rw, rh, vp.physical_width, vp.physical_height, scale)
+                    }
+                    _ => (rw & !1, rh & !1),
+                };
+                let (sw, sh, rgba) = scale_rgba_cow(raw_buf, rw, rh, tw, th);
+
+                let metrics = vid_session.metrics();
+                let allow_lossless = want_codec != VideoCodecKind::RawRgba
+                    && want_codec != VideoCodecKind::LosslessRgba
+                    && (chroma_mode == ChromaMode::Yuv444
+                        || (quality != QualityPreset::LowLatency && metrics.rtt_ms < 60.0));
+
+                let mut sent_refined = false;
+                if allow_lossless {
+                    let max_bytes = if chroma_mode == ChromaMode::Yuv444 {
+                        3_500_000usize
+                    } else {
+                        1_500_000usize
+                    };
+                    if let Ok(pkt) = LosslessRgbaEncoder::encode_frame(&rgba, sw, sh)
+                        && pkt.data.len() <= max_bytes
+                    {
+                        let header = VideoFrameHeader {
+                            display_id,
+                            codec: VideoCodecKind::LosslessRgba,
+                            frame_id,
+                            pts_us,
+                            width: pkt.width,
+                            height: pkt.height,
+                            is_keyframe: true,
+                            payload_len: pkt.data.len() as u32,
+                        };
+                        frame_id += 1;
+                        if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                            break;
+                        }
+                        sent_refined = true;
+                    }
+                }
+
+                if !sent_refined && let Some(enc) = encoder.as_mut() {
+                    if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true) {
+                        let header = VideoFrameHeader {
+                            display_id,
+                            codec: pkt.codec,
+                            frame_id,
+                            pts_us,
+                            width: pkt.width,
+                            height: pkt.height,
+                            is_keyframe: pkt.is_keyframe,
+                            payload_len: pkt.data.len() as u32,
+                        };
+                        frame_id += 1;
+                        if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // If controller explicitly requested a keyframe while screen is static, emit it right away
+            if vid_force_kf.load(Ordering::Relaxed)
+                && still_refined
+                && let Some((rw, rh, ref raw_buf)) = last_raw_frame
+            {
+                vid_force_kf.store(false, Ordering::Relaxed);
+                let (tw, th) = match vp.adapt_mode {
+                    ResolutionAdaptMode::ViewportScale
+                        if vp.physical_width >= 64 && vp.physical_height >= 64 =>
+                    {
+                        compute_viewport_target_dims(rw, rh, vp.physical_width, vp.physical_height, scale)
+                    }
+                    _ => (rw & !1, rh & !1),
+                };
+                let (sw, sh, rgba) = scale_rgba_cow(raw_buf, rw, rh, tw, th);
+                if let Some(enc) = encoder.as_mut()
+                    && let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true)
+                {
+                    let header = VideoFrameHeader {
+                        display_id,
+                        codec: pkt.codec,
+                        frame_id,
+                        pts_us,
+                        width: pkt.width,
+                        height: pkt.height,
+                        is_keyframe: pkt.is_keyframe,
+                        payload_len: pkt.data.len() as u32,
+                    };
+                    frame_id += 1;
+                    if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                        break;
+                    }
+                }
+            }
+
+            // Polling fallback needs manual pacing; hardware streams self-pace via DXGI / SCStream
+            if !is_streaming {
+                let frame_budget = Duration::from_micros(1_000_000 / fps as u64);
+                let elapsed = frame_start.elapsed();
+                if elapsed < frame_budget {
+                    std::thread::sleep(frame_budget - elapsed);
+                }
             }
         }
+
+        recycle_saved(&active_stream, &mut last_raw_frame);
+        drop(active_stream);
     });
 
     // Optional audio loopback streaming task
@@ -973,6 +1115,7 @@ async fn handle_incoming_session(
     if let Some(inj) = injector.as_mut() {
         inj.release_all();
     }
+    video_send_task.abort();
     video_task.abort();
     // Deterministically restore any temporarily switched host display mode immediately on disconnect
     display_mode_mgr.lock().restore_all();

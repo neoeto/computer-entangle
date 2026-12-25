@@ -325,22 +325,57 @@ impl ClientSessionHandle {
             r_running.store(false, Ordering::Relaxed);
         });
 
-        // 4. Video receiver + decoder task
+        // 4. Pipelined video receiver (async QUIC) -> dedicated blocking decode thread
+        let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<(
+            entangle_proto::VideoFrameHeader,
+            Vec<u8>,
+        )>(4);
+
         let v_session = session.clone();
         let v_running = running.clone();
-        let v_frames = frames.clone();
-        let v_telemetry = telemetry.clone();
-        let v_ctrl_tx = ctrl_tx.clone();
         tokio::spawn(async move {
+            while v_running.load(Ordering::Relaxed) {
+                let Ok((hdr, payload)) = v_session.accept_video_frame().await else {
+                    break;
+                };
+                if dec_tx.send((hdr, payload)).is_err() {
+                    break;
+                }
+            }
+            v_running.store(false, Ordering::Relaxed);
+        });
+
+        let d_session = session.clone();
+        let d_running = running.clone();
+        let d_frames = frames.clone();
+        let d_telemetry = telemetry.clone();
+        let d_ctrl_tx = ctrl_tx.clone();
+        tokio::task::spawn_blocking(move || {
             let mut decoder: Option<Box<dyn entangle_media::VideoDecoder>> = None;
             let mut current_codec: Option<VideoCodecKind> = None;
             let mut frames_in_window: u32 = 0;
             let mut bytes_in_window: u64 = 0;
             let mut window_start = Instant::now();
 
-            while v_running.load(Ordering::Relaxed) {
-                let Ok((hdr, payload)) = v_session.accept_video_frame().await else {
-                    break;
+            while d_running.load(Ordering::Relaxed) {
+                let (hdr, payload) = match dec_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(item) => item,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let elapsed = window_start.elapsed().as_secs_f32();
+                        if elapsed >= 1.0 {
+                            let metrics = d_session.metrics();
+                            let mut tel = d_telemetry.write();
+                            tel.rtt_ms = metrics.rtt_ms;
+                            tel.fps = frames_in_window as f32 / elapsed;
+                            tel.rx_mbps = (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+                            tel.route = metrics.route;
+                            frames_in_window = 0;
+                            bytes_in_window = 0;
+                            window_start = Instant::now();
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 bytes_in_window += payload.len() as u64;
 
@@ -359,7 +394,7 @@ impl ClientSessionHandle {
                         match create_video_decoder(hdr.codec) {
                             Ok(dec) => {
                                 current_codec = Some(hdr.codec);
-                                let mut tel = v_telemetry.write();
+                                let mut tel = d_telemetry.write();
                                 tel.codec_label = dec.backend_name().to_string();
                                 tel.is_hardware = dec.is_hardware();
                                 decoder = Some(dec);
@@ -372,14 +407,28 @@ impl ClientSessionHandle {
                     }
 
                     if let Some(dec) = decoder.as_mut() {
-                        let res = dec.decode(hdr.display_id, hdr.frame_id, hdr.width, hdr.height, &payload);
+                        let res = dec.decode(
+                            hdr.display_id,
+                            hdr.frame_id,
+                            hdr.width,
+                            hdr.height,
+                            &payload,
+                        );
                         // If hardware H.264 decoder fails (e.g. unsupported profile or sandboxed XPC),
                         // fall back transparently to OpenH264 software decoder.
                         if res.is_err() && hdr.codec == VideoCodecKind::H264 && dec.is_hardware() {
-                            if let Ok(mut sw) = entangle_media::codec::openh264_codec::OpenH264Decoder::new() {
-                                let sw_res = sw.decode(hdr.display_id, hdr.frame_id, hdr.width, hdr.height, &payload);
+                            if let Ok(mut sw) =
+                                entangle_media::codec::openh264_codec::OpenH264Decoder::new()
+                            {
+                                let sw_res = sw.decode(
+                                    hdr.display_id,
+                                    hdr.frame_id,
+                                    hdr.width,
+                                    hdr.height,
+                                    &payload,
+                                );
                                 {
-                                    let mut tel = v_telemetry.write();
+                                    let mut tel = d_telemetry.write();
                                     tel.codec_label = sw.backend_name().to_string();
                                     tel.is_hardware = false;
                                 }
@@ -404,19 +453,21 @@ impl ClientSessionHandle {
                             FramePixels::Rgba(_) | FramePixels::Yuv444 { .. }
                         );
                         {
-                            let mut tel = v_telemetry.write();
+                            let mut tel = d_telemetry.write();
                             tel.frame_width = decoded.width;
                             tel.frame_height = decoded.height;
                             tel.chroma_444 = is_444;
-                            if tel.codec_label.is_empty() && hdr.codec == VideoCodecKind::LosslessRgba {
+                            if tel.codec_label.is_empty()
+                                && hdr.codec == VideoCodecKind::LosslessRgba
+                            {
                                 tel.codec_label = "Lossless 4:4:4".into();
                             }
                         }
-                        v_frames.publish(decoded);
+                        d_frames.publish(decoded);
                     }
                     Ok(None) => {}
                     Err(_) => {
-                        let _ = v_ctrl_tx.try_send(ControlMessage::RequestKeyFrame {
+                        let _ = d_ctrl_tx.try_send(ControlMessage::RequestKeyFrame {
                             display_id: hdr.display_id,
                         });
                     }
@@ -424,8 +475,8 @@ impl ClientSessionHandle {
 
                 let elapsed = window_start.elapsed().as_secs_f32();
                 if elapsed >= 1.0 {
-                    let metrics = v_session.metrics();
-                    let mut tel = v_telemetry.write();
+                    let metrics = d_session.metrics();
+                    let mut tel = d_telemetry.write();
                     tel.rtt_ms = metrics.rtt_ms;
                     tel.fps = frames_in_window as f32 / elapsed;
                     tel.rx_mbps = (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
@@ -435,7 +486,7 @@ impl ClientSessionHandle {
                     window_start = Instant::now();
                 }
             }
-            v_running.store(false, Ordering::Relaxed);
+            d_running.store(false, Ordering::Relaxed);
         });
 
         // 5. Audio receiver + jitter-buffered player task

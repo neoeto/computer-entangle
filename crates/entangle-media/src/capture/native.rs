@@ -1,11 +1,18 @@
-//! Native cross-platform screen capture backed by `xcap`
-//! (macOS ScreenCaptureKit/CoreGraphics & Windows DXGI/WGC).
+//! Native cross-platform screen capture backed by `xcap`:
+//! - Persistent streaming mode (`open_stream`): Windows DXGI Desktop Duplication & macOS ScreenCaptureKit
+//!   with `FrameBufferPool` buffer reuse (1-3ms per frame, 60 FPS capable).
+//! - On-demand fallback (`capture_frame`): single-frame snapshot for initial static desktops.
+
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use entangle_proto::DisplayInfo;
 use xcap::Monitor;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use xcap::{FrameBufferPool, FrameReceiver, VideoRecorder, VideoRecorderOptions};
 
 use crate::MediaError;
-use crate::capture::{CapturedFrame, ScreenCapturer};
+use crate::capture::{CaptureStream, CapturedFrame, NextFrame, ScreenCapturer};
 
 pub struct NativeScreenCapturer;
 
@@ -19,6 +26,101 @@ impl Default for NativeScreenCapturer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct NativeCaptureStream {
+    display_id: u32,
+    recorder: VideoRecorder,
+    receiver: FrameReceiver,
+    pool: FrameBufferPool,
+    received_any: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl CaptureStream for NativeCaptureStream {
+    fn next_frame(&mut self, timeout: Duration, pts_us: u64) -> Result<NextFrame, MediaError> {
+        // On the very first frame (e.g. completely static Windows desktop under DXGI),
+        // wait briefly for a pushed frame and fall back to a one-shot snapshot so the
+        // controller displays the remote desktop immediately upon connecting.
+        let effective_timeout = if self.received_any {
+            timeout
+        } else {
+            timeout.min(Duration::from_millis(120))
+        };
+
+        match self.receiver.recv_timeout(effective_timeout) {
+            Ok(mut frame) => {
+                // Drain any newer frame that arrived while we were waking up so latency stays minimal
+                while let Ok(newer) = self.receiver.try_recv() {
+                    self.pool.recycle(frame.raw);
+                    frame = newer;
+                }
+                self.received_any = true;
+                Ok(NextFrame::Frame(CapturedFrame {
+                    display_id: self.display_id,
+                    width: frame.width,
+                    height: frame.height,
+                    pts_us,
+                    rgba: frame.raw,
+                }))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !self.received_any {
+                    if let Ok(initial) = capture_single_monitor(self.display_id, pts_us) {
+                        self.received_any = true;
+                        return Ok(NextFrame::Frame(initial));
+                    }
+                }
+                Ok(NextFrame::Timeout)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(MediaError::Capture(
+                "native video capture stream disconnected (e.g. display mode changed)".into(),
+            )),
+        }
+    }
+
+    fn recycle_buffer(&self, buf: Vec<u8>) {
+        self.pool.recycle(buf);
+    }
+
+    fn display_id(&self) -> u32 {
+        self.display_id
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for NativeCaptureStream {
+    fn drop(&mut self) {
+        let _ = self.recorder.stop();
+    }
+}
+
+fn capture_single_monitor(display_id: u32, pts_us: u64) -> Result<CapturedFrame, MediaError> {
+    let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
+    let monitor = monitors
+        .into_iter()
+        .find(|m| m.id().ok() == Some(display_id))
+        .ok_or(MediaError::DisplayNotFound(display_id))?;
+
+    let img = monitor.capture_image().map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_lowercase().contains("permission") {
+            MediaError::PermissionDenied(msg)
+        } else {
+            MediaError::Capture(msg)
+        }
+    })?;
+
+    let width = img.width();
+    let height = img.height();
+    Ok(CapturedFrame {
+        display_id,
+        width,
+        height,
+        pts_us,
+        rgba: img.into_raw(),
+    })
 }
 
 impl ScreenCapturer for NativeScreenCapturer {
@@ -54,13 +156,30 @@ impl ScreenCapturer for NativeScreenCapturer {
     }
 
     fn capture_frame(&self, display_id: u32, pts_us: u64) -> Result<CapturedFrame, MediaError> {
+        capture_single_monitor(display_id, pts_us)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn open_stream(
+        &self,
+        display_id: u32,
+        max_fps: u8,
+    ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
         let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
         let monitor = monitors
             .into_iter()
             .find(|m| m.id().ok() == Some(display_id))
             .ok_or(MediaError::DisplayNotFound(display_id))?;
 
-        let img = monitor.capture_image().map_err(|e| {
+        let pool = FrameBufferPool::new(3);
+        let options = VideoRecorderOptions::default()
+            .fps(max_fps.clamp(5, 120) as u32)
+            .captures_cursor(true)
+            .excludes_own_windows(false)
+            .channel_capacity(1)
+            .buffer_pool(pool.clone());
+
+        let (recorder, receiver) = monitor.video_recorder_with_options(options).map_err(|e| {
             let msg = e.to_string();
             if msg.to_lowercase().contains("permission") {
                 MediaError::PermissionDenied(msg)
@@ -69,14 +188,22 @@ impl ScreenCapturer for NativeScreenCapturer {
             }
         })?;
 
-        let width = img.width();
-        let height = img.height();
-        Ok(CapturedFrame {
+        recorder.start().map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_lowercase().contains("permission") {
+                MediaError::PermissionDenied(msg)
+            } else {
+                MediaError::Capture(msg)
+            }
+        })?;
+
+        tracing::info!("started native hardware capture stream for display {display_id} (cap {max_fps} fps)");
+        Ok(Some(Box::new(NativeCaptureStream {
             display_id,
-            width,
-            height,
-            pts_us,
-            rgba: img.into_raw(),
-        })
+            recorder,
+            receiver,
+            pool,
+            received_any: false,
+        })))
     }
 }

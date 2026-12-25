@@ -290,6 +290,7 @@ impl TransportSession {
     }
 
     /// Send one encoded video frame on its own unidirectional QUIC stream (avoids inter-frame HoL).
+    /// Coalesces kind byte + header + payload into a single QUIC write to minimize syscalls/framing.
     pub async fn send_video_frame(
         &self,
         header: &VideoFrameHeader,
@@ -298,9 +299,11 @@ impl TransportSession {
         let mut send = self.conn.open_uni().await?;
         let _ = send.set_priority(if header.is_keyframe { 80 } else { 50 });
         let header_bytes = encode_framed(header, 4096)?;
-        send.write_all(&[UniStreamKind::VideoFrame as u8]).await?;
-        send.write_all(&header_bytes).await?;
-        send.write_all(payload).await?;
+        let mut packet = Vec::with_capacity(1 + header_bytes.len() + payload.len());
+        packet.push(UniStreamKind::VideoFrame as u8);
+        packet.extend_from_slice(&header_bytes);
+        packet.extend_from_slice(payload);
+        send.write_all(&packet).await?;
         send.finish().map_err(|_| TransportError::EndpointClosed)?;
         Ok(())
     }

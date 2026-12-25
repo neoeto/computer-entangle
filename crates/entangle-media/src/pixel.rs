@@ -1,6 +1,8 @@
 //! Fast pixel format representations, high-quality separable downscaling,
 //! and BT.709 color conversions (RGBA8 <-> NV12 / I420 / YUV444).
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 
 /// Decoded or captured video frame payload ready for encoding or GPU upload.
@@ -373,6 +375,24 @@ fn normalize_fixed_weights(raw: &[(usize, f64)], total: f64) -> Vec<(usize, u32)
         }
     }
     weights
+}
+
+/// Zero-copy-when-unscaled wrapper around [`scale_rgba_to_size`].
+/// Borrows `rgba` directly when dimensions already match, eliminating 8-32 MB per-frame copies.
+pub fn scale_rgba_cow<'a>(
+    rgba: &'a [u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> (u32, u32, Cow<'a, [u8]>) {
+    let dw = (dst_w & !1).max(16);
+    let dh = (dst_h & !1).max(16);
+    if src_w == dw && src_h == dh && rgba.len() >= (dw as usize * dh as usize * 4) {
+        return (dw, dh, Cow::Borrowed(&rgba[..(dw as usize * dh as usize * 4)]));
+    }
+    let (w, h, buf) = scale_rgba_to_size(rgba, src_w, src_h, dw, dh);
+    (w, h, Cow::Owned(buf))
 }
 
 /// Downscale an RGBA8 frame using high-quality area averaging when `scale_percent < 100`.

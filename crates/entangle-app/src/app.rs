@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -288,14 +289,7 @@ impl EntangleApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        // 30ms tick keeps video frames smooth (~33–60fps driven by latest frame slot), polls mDNS,
-        // host events, and file transfer progress without busy spinning when idle.
-        let tick_ms = if self.has_active_session_window() {
-            16
-        } else {
-            250
-        };
-        Subscription::batch([
+        let mut subs = vec![
             window::close_events().map(Message::WindowClosed),
             iced::event::listen_with(|event, _status, id| match event {
                 Event::Keyboard(_)
@@ -307,14 +301,23 @@ impl EntangleApp {
                 }
                 _ => None,
             }),
-            iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
-        ])
-    }
+            // Background housekeeping tick (mDNS, host events, transfer progress, liveness)
+            iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
+        ];
 
-    fn has_active_session_window(&self) -> bool {
-        self.windows
-            .values()
-            .any(|w| matches!(w, WindowKind::Session(_)))
+        // Event-driven video frame wakeup: renders immediately when each decoded frame arrives
+        // with zero fixed-interval polling jitter and ~0% idle CPU when the desktop is static.
+        for kind in self.windows.values() {
+            if let WindowKind::Session(s) = kind {
+                let data = FrameWatchSubscription {
+                    session_key: s.session_key,
+                    rx: s.handle.frame_subscription(),
+                };
+                subs.push(Subscription::run_with(data, build_frame_watch_stream));
+            }
+        }
+
+        Subscription::batch(subs)
     }
 
     pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
@@ -538,6 +541,17 @@ impl EntangleApp {
                         );
                     }
                     _ => {}
+                }
+                Task::none()
+            }
+            Message::VideoFrameReady(_frame_id) => {
+                // Lightweight redraw trigger woken directly by decoded video frames
+                for kind in self.windows.values_mut() {
+                    if let WindowKind::Session(s) = kind
+                        && let Some(frame) = s.handle.latest_frame()
+                    {
+                        s.last_frame_id = frame.frame_id;
+                    }
                 }
                 Task::none()
             }
@@ -1286,6 +1300,28 @@ impl EntangleApp {
             }
         }
     }
+}
+
+struct FrameWatchSubscription {
+    session_key: u64,
+    rx: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Hash for FrameWatchSubscription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.session_key.hash(state);
+    }
+}
+
+fn build_frame_watch_stream(
+    sub: &FrameWatchSubscription,
+) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let rx = sub.rx.clone();
+    iced::futures::stream::unfold(rx, |mut rx| async move {
+        rx.changed().await.ok()?;
+        let frame_id = *rx.borrow_and_update();
+        Some((Message::VideoFrameReady(frame_id), rx))
+    })
 }
 
 fn parse_wan_device_id(input: &str) -> Option<entangle_identity::DeviceId> {

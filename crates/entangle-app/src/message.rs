@@ -36,6 +36,7 @@ pub enum Message {
 
     // Background polling / ticks
     Tick,
+    VideoFrameReady(u64),
 
     // Home / Dashboard controls
     SelectHomeTab(HomeTab),
