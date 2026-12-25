@@ -2,9 +2,10 @@ use entangle_proto::{ChromaMode, KeyMapMode, ResolutionAdaptMode, SpecialCombo};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
 use iced::widget::{
-    Row, Space, button, column, container, row, rule, shader, slider, stack, text, tooltip,
+    Row, Space, button, column, container, mouse_area, row, rule, shader, slider, stack, text,
+    tooltip,
 };
-use iced::{Alignment, Color, Element, Length, window};
+use iced::{Alignment, Color, Element, Length, mouse, window};
 
 use crate::app::SessionWindowState;
 use crate::message::Message;
@@ -488,7 +489,7 @@ pub fn view_session<'a>(
         .padding([6, 12])
         .style(theme::floating_pill_container);
 
-        let overlay = container(floating_pill)
+        let overlay = container(mouse_area(floating_pill).interaction(mouse::Interaction::Idle))
             .width(Length::Fill)
             .padding([10, 0])
             .center_x(Length::Fill);

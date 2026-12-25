@@ -137,9 +137,11 @@ impl ScreenCapturer for NativeScreenCapturer {
             let is_primary = m.is_primary().unwrap_or(idx == 0);
             let origin_x = m.x().unwrap_or(0);
             let origin_y = m.y().unwrap_or(0);
-            let width = m.width().unwrap_or(1920);
-            let height = m.height().unwrap_or(1080);
+            let raw_width = m.width().unwrap_or(1920);
+            let raw_height = m.height().unwrap_or(1080);
             let scale_factor = m.scale_factor().unwrap_or(1.0);
+            let (width, height) =
+                normalize_monitor_physical_size(raw_width, raw_height, scale_factor);
 
             out.push(DisplayInfo {
                 id,
@@ -205,5 +207,47 @@ impl ScreenCapturer for NativeScreenCapturer {
             pool,
             received_any: false,
         })))
+    }
+}
+
+/// Convert `xcap::Monitor::width()/height()` into physical pixel dimensions required by `DisplayInfo`.
+///
+/// - On macOS, `xcap` reads `CGDisplayBounds`, which returns logical points rather than physical pixels.
+/// - On Windows/Linux, `xcap` already reports physical pixel dimensions (`DEVMODEW.dmPelsWidth/Height`).
+fn normalize_monitor_physical_size(
+    raw_width: u32,
+    raw_height: u32,
+    scale_factor: f32,
+) -> (u32, u32) {
+    #[cfg(target_os = "macos")]
+    {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.1 {
+            scale_factor
+        } else {
+            1.0
+        };
+        (
+            (raw_width as f32 * scale).round().max(1.0) as u32,
+            (raw_height as f32 * scale).round().max(1.0) as u32,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = scale_factor;
+        (raw_width, raw_height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_physical_size_normalizes_macos_logical_points() {
+        let (w, h) = normalize_monitor_physical_size(1512, 982, 2.0);
+        #[cfg(target_os = "macos")]
+        assert_eq!((w, h), (3024, 1964));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!((w, h), (1512, 982));
     }
 }

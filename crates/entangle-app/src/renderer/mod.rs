@@ -71,6 +71,35 @@ impl VideoCanvasProgram {
         Some((nx, ny))
     }
 
+    fn cursor_over_video_quad(&self, bounds: Rectangle, cursor: Cursor) -> bool {
+        let Some(frame) = &self.frame else {
+            return false;
+        };
+        let Some(pos) = cursor.position_in(bounds) else {
+            return false;
+        };
+        let sf = self.scale_factor.max(0.5);
+        let phys_canvas_w = (bounds.width * sf).round().max(1.0);
+        let phys_canvas_h = (bounds.height * sf).round().max(1.0);
+        let layout = compute_video_layout(
+            phys_canvas_w,
+            phys_canvas_h,
+            frame.width as f32,
+            frame.height as f32,
+            self.scale_mode,
+            self.pan,
+        );
+        if layout.dst_w <= 1.0 || layout.dst_h <= 1.0 {
+            return false;
+        }
+        let phys_x = pos.x * sf;
+        let phys_y = pos.y * sf;
+        phys_x >= layout.pad_x
+            && phys_x <= layout.pad_x + layout.dst_w
+            && phys_y >= layout.pad_y
+            && phys_y <= layout.pad_y + layout.dst_h
+    }
+
     /// In 1:1 Original mode when remote frame exceeds local canvas, gently pan when cursor moves
     /// into the outer 10% edge zone so the user can reach corners without switching modes.
     fn compute_edge_pan(&self, bounds: Rectangle, cursor: Cursor) -> Option<(f32, f32)> {
@@ -261,6 +290,24 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 )
             }
             _ => None,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> mouse::Interaction {
+        if state.panning_origin.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        // Remote host captures its cursor into the video stream; hide the local cursor over
+        // the active video quad so the user only sees the real remote pointer (and its shape).
+        if self.cursor_over_video_quad(bounds, cursor) {
+            mouse::Interaction::Hidden
+        } else {
+            mouse::Interaction::default()
         }
     }
 }
