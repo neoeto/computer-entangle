@@ -104,8 +104,10 @@ pub enum Message {
     SettingSelectCodec(VideoCodecKind),
     SettingToggleDefaultAudio(bool),
     SettingToggleDefaultClipboard(bool),
+    SettingToggleWanEnabled(bool),
     SettingWanSignalingChanged(String),
-    SettingWanRelayChanged(String),
+    SettingWanAuthTokenChanged(String),
+    SettingWanStunChanged(String),
     SettingSave,
     RevokeTrustedDevice(DeviceId),
 }

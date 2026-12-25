@@ -17,7 +17,8 @@ use entangle_proto::{
     TransferDirection,
 };
 use entangle_transport::{
-    DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, local_lan_ipv4_addrs,
+    DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
+    local_lan_ipv4_addrs,
 };
 use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
 use tokio::sync::mpsc;
@@ -91,6 +92,8 @@ pub struct EntangleApp {
     pub active_controller: Option<ActiveControllerInfo>,
     pub pending_approval: Option<PendingApprovalInfo>,
     pub permissions: PermissionStatus,
+    pub wan_status: WanSignalingStatus,
+    pub wan_stun_input: String,
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub connect_addr: String,
     pub connect_pin: String,
@@ -119,6 +122,16 @@ impl EntangleApp {
         let transport = QuicTransport::bind(identity.clone(), config.listen_port)
             .expect("failed to bind QUIC UDP socket");
         let actual_port = transport.local_addr().port();
+
+        if config.wan.enabled && !config.wan.signaling_url.trim().is_empty() {
+            let _ = transport.enable_wan(WanSettings {
+                signaling_url: config.wan.signaling_url.clone(),
+                auth_token: config.wan.auth_token.clone(),
+                stun_servers: config.wan.stun_servers.clone(),
+            });
+        }
+        let wan_status = transport.wan_status();
+        let wan_stun_input = config.wan.stun_servers.join(", ");
 
         let discovery = LanDiscovery::start(
             identity.device_id().clone(),
@@ -167,6 +180,8 @@ impl EntangleApp {
             active_controller: None,
             pending_approval: None,
             permissions: check_permissions(),
+            wan_status,
+            wan_stun_input,
             discovered_peers: Vec::new(),
             connect_addr: String::new(),
             connect_pin: String::new(),
@@ -405,10 +420,11 @@ impl EntangleApp {
                 Task::none()
             }
             Message::Tick => {
-                // Poll mDNS discovered peers
+                // Poll mDNS discovered peers & WAN signaling status
                 if let Some(disc) = &self.discovery {
                     self.discovered_peers = disc.snapshot();
                 }
+                self.wan_status = self.transport.wan_status();
                 // Drain HostService events
                 while let Ok(ev) = self.host_events_rx.try_recv() {
                     self.handle_host_event(ev);
@@ -524,20 +540,50 @@ impl EntangleApp {
                 }
                 let raw = self.connect_addr.trim().to_string();
                 if raw.is_empty() {
-                    self.connect_error = Some("请输入目标局域网 IP:端口".into());
+                    self.connect_error =
+                        Some("请输入目标局域网 IP:端口 或公网设备码 (ENT-XXX-XXX-XXX)".into());
                     return Task::none();
                 }
-                let normalized = if raw.contains(':') {
-                    raw.clone()
-                } else {
-                    format!("{raw}:{}", entangle_proto::DEFAULT_PORT)
-                };
-                let addr: SocketAddr = match normalized.parse() {
-                    Ok(a) => a,
-                    Err(_) => {
-                        self.connect_error = Some(format!("无效的地址格式: {normalized}"));
+
+                let (locator, display_target) = if let Some(dev_id) = parse_wan_device_id(&raw) {
+                    if !self.config.wan.enabled || self.config.wan.signaling_url.trim().is_empty() {
+                        self.connect_error = Some(
+                            "通过设备码跨公网连接前，请先在「设置与安全」启用并配置 Cloudflare 信令服务器".into(),
+                        );
                         return Task::none();
                     }
+                    let target_str = dev_id.as_str().to_string();
+                    (
+                        EndpointLocator::WanPeer {
+                            device_id: dev_id,
+                            signaling_url: self.config.wan.signaling_url.clone(),
+                            ice_servers: self.config.wan.stun_servers.clone(),
+                            relay_fallback: None,
+                        },
+                        target_str,
+                    )
+                } else {
+                    let normalized = if raw.contains(':') {
+                        raw.clone()
+                    } else {
+                        format!("{raw}:{}", entangle_proto::DEFAULT_PORT)
+                    };
+                    let addr: SocketAddr = match normalized.parse() {
+                        Ok(a) => a,
+                        Err(_) => {
+                            self.connect_error = Some(format!(
+                                "无效的地址或设备码: {normalized}（示例: 192.168.1.20:29480 或 ENT-123-456-789）"
+                            ));
+                            return Task::none();
+                        }
+                    };
+                    (
+                        EndpointLocator::LanDirect {
+                            addr,
+                            expected_device_id: self.selected_peer_id.clone(),
+                        },
+                        normalized,
+                    )
                 };
 
                 self.connecting = true;
@@ -546,10 +592,7 @@ impl EntangleApp {
                 let transport = self.transport.clone();
                 let identity = self.identity.clone();
                 let req = ConnectRequest {
-                    locator: EndpointLocator::LanDirect {
-                        addr,
-                        expected_device_id: self.selected_peer_id.clone(),
-                    },
+                    locator,
                     pin_or_password: if self.connect_pin.trim().is_empty() {
                         None
                     } else {
@@ -570,7 +613,7 @@ impl EntangleApp {
                             .map_err(|e| e.to_string())
                     },
                     move |result| Message::ConnectFinished {
-                        target_addr: normalized,
+                        target_addr: display_target,
                         result,
                     },
                 )
@@ -947,18 +990,48 @@ impl EntangleApp {
                 self.config.clipboard_sync_enabled = v;
                 Task::none()
             }
+            Message::SettingToggleWanEnabled(v) => {
+                self.config.wan.enabled = v;
+                Task::none()
+            }
             Message::SettingWanSignalingChanged(v) => {
                 self.config.wan.signaling_url = v;
                 Task::none()
             }
-            Message::SettingWanRelayChanged(v) => {
-                self.config.wan.relay_url = v;
+            Message::SettingWanAuthTokenChanged(v) => {
+                self.config.wan.auth_token = v;
+                Task::none()
+            }
+            Message::SettingWanStunChanged(v) => {
+                self.wan_stun_input = v.clone();
+                self.config.wan.stun_servers = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 Task::none()
             }
             Message::SettingSave => {
                 let _ = self.store.save(&self.config);
                 self.host.update_config(|c| *c = self.config.clone());
-                self.status_banner = Some("配置已保存".into());
+                if self.config.wan.enabled && !self.config.wan.signaling_url.trim().is_empty() {
+                    match self.transport.enable_wan(WanSettings {
+                        signaling_url: self.config.wan.signaling_url.clone(),
+                        auth_token: self.config.wan.auth_token.clone(),
+                        stun_servers: self.config.wan.stun_servers.clone(),
+                    }) {
+                        Ok(()) => {
+                            self.status_banner = Some("配置已保存，正在连接公网信令服务器...".into());
+                        }
+                        Err(e) => {
+                            self.status_banner = Some(format!("公网配置无效: {e}"));
+                        }
+                    }
+                } else {
+                    self.transport.disable_wan();
+                    self.status_banner = Some("配置已保存".into());
+                }
+                self.wan_status = self.transport.wan_status();
                 Task::none()
             }
             Message::RevokeTrustedDevice(device_id) => {
@@ -1038,6 +1111,19 @@ impl EntangleApp {
                 f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
             }
         }
+    }
+}
+
+fn parse_wan_device_id(input: &str) -> Option<entangle_identity::DeviceId> {
+    let upper = input.trim().to_ascii_uppercase();
+    let parts: Vec<&str> = upper.split('-').collect();
+    if parts.len() == 4
+        && parts[0] == "ENT"
+        && parts[1..].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some(entangle_identity::DeviceId(upper))
+    } else {
+        None
     }
 }
 

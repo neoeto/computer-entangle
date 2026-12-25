@@ -12,19 +12,23 @@ use entangle_proto::{
     AudioDatagram, BiStreamKind, MAX_VIDEO_FRAME_BYTES, UniStreamKind, VideoFrameHeader,
     encode_framed, read_framed,
 };
+use parking_lot::RwLock;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig, VarInt};
 use rustls_pki_types::CertificateDer;
 
+use crate::wan::{MagicRouter, MagicUdpSocket, WanAgent, WanSettings, WanSignalingStatus};
 use crate::{
     ConnectionMetrics, EndpointLocator, TransportConnector, TransportError, TransportRouteKind,
 };
 
-/// Dual-role QUIC endpoint (simultaneously listens for incoming Host connections and initiates
-/// outbound Controller connections over the same UDP socket).
+/// Dual-role QUIC endpoint backed by `MagicUdpSocket`:
+/// simultaneously handles LAN direct UDP, WAN STUN/UDP hole-punching, and Cloudflare WSS Relay!
 #[derive(Clone)]
 pub struct QuicTransport {
     endpoint: Endpoint,
+    router: Arc<MagicRouter>,
+    wan_agent: Arc<RwLock<Option<Arc<WanAgent>>>>,
     identity: DeviceIdentity,
     local_addr: SocketAddr,
 }
@@ -37,30 +41,74 @@ impl QuicTransport {
         Self::bind_addr(identity, bind_addr)
     }
 
-    /// Bind a dual-role QUIC endpoint on a specific local socket address.
-    pub fn bind_addr(identity: DeviceIdentity, bind_addr: SocketAddr) -> Result<Self, TransportError> {
+    /// Bind a dual-role QUIC endpoint on a specific local socket address via `MagicUdpSocket`.
+    pub fn bind_addr(
+        identity: DeviceIdentity,
+        bind_addr: SocketAddr,
+    ) -> Result<Self, TransportError> {
         let server_tls = build_server_tls_config(&identity)?;
-        let quic_server = QuicServerConfig::try_from(server_tls)
-            .map_err(|e| TransportError::Identity(entangle_identity::IdentityError::Tls(e.to_string())))?;
+        let quic_server = QuicServerConfig::try_from(server_tls).map_err(|e| {
+            TransportError::Identity(entangle_identity::IdentityError::Tls(e.to_string()))
+        })?;
 
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
         server_config.transport_config(Arc::new(build_low_latency_transport_config()));
 
-        let endpoint = match Endpoint::server(server_config.clone(), bind_addr) {
-            Ok(ep) => ep,
+        let router = match MagicRouter::bind(bind_addr) {
+            Ok(r) => r,
             Err(_) if bind_addr.port() != 0 => {
                 let fallback = SocketAddr::new(bind_addr.ip(), 0);
-                Endpoint::server(server_config, fallback)?
+                MagicRouter::bind(fallback)?
             }
             Err(e) => return Err(TransportError::Io(e)),
         };
 
-        let local_addr = endpoint.local_addr()?;
+        let local_addr = router.local_addr();
+        let socket = MagicUdpSocket::new(router.clone());
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| TransportError::Io(std::io::Error::other("no tokio runtime active")))?;
+
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            runtime,
+        )?;
+
         Ok(Self {
             endpoint,
+            router,
+            wan_agent: Arc::new(RwLock::new(None)),
             identity,
             local_addr,
         })
+    }
+
+    /// Enable (or reconfigure) Cloudflare Workers WAN signaling & encrypted relay support.
+    pub fn enable_wan(&self, settings: WanSettings) -> Result<(), TransportError> {
+        self.disable_wan();
+        let agent = WanAgent::start(
+            self.identity.device_id().clone(),
+            self.router.clone(),
+            settings,
+        )?;
+        *self.wan_agent.write() = Some(agent);
+        Ok(())
+    }
+
+    /// Disconnect from the Cloudflare signaling server and disable WAN mode.
+    pub fn disable_wan(&self) {
+        if let Some(prev) = self.wan_agent.write().take() {
+            prev.stop();
+        }
+    }
+
+    pub fn wan_status(&self) -> WanSignalingStatus {
+        self.wan_agent
+            .read()
+            .as_ref()
+            .map(|a| a.status())
+            .unwrap_or(WanSignalingStatus::Disabled)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -71,7 +119,7 @@ impl QuicTransport {
         &self.identity
     }
 
-    /// Accept the next incoming QUIC connection on this host endpoint.
+    /// Accept the next incoming QUIC connection (either LAN direct or WAN via MagicUdpSocket).
     pub async fn accept(&self) -> Result<TransportSession, TransportError> {
         let incoming = self
             .endpoint
@@ -81,12 +129,13 @@ impl QuicTransport {
         let conn = incoming.await?;
         Ok(TransportSession {
             conn,
-            route: TransportRouteKind::LanDirect,
+            router: self.router.clone(),
         })
     }
 
-    /// Gracefully close the endpoint and all active connections.
+    /// Gracefully close the endpoint, WAN signaling agent, and all active connections.
     pub fn close(&self) {
+        self.disable_wan();
         self.endpoint.close(VarInt::from_u32(0), b"shutdown");
     }
 
@@ -95,8 +144,9 @@ impl QuicTransport {
         expected_device_id: Option<DeviceId>,
     ) -> Result<quinn::ClientConfig, TransportError> {
         let client_tls = build_client_tls_config(&self.identity, expected_device_id)?;
-        let quic_client = QuicClientConfig::try_from(client_tls)
-            .map_err(|e| TransportError::Identity(entangle_identity::IdentityError::Tls(e.to_string())))?;
+        let quic_client = QuicClientConfig::try_from(client_tls).map_err(|e| {
+            TransportError::Identity(entangle_identity::IdentityError::Tls(e.to_string()))
+        })?;
         let mut cfg = quinn::ClientConfig::new(Arc::new(quic_client));
         cfg.transport_config(Arc::new(build_low_latency_transport_config()));
         Ok(cfg)
@@ -119,14 +169,33 @@ impl TransportConnector for QuicTransport {
                 let conn = self.endpoint.connect_with(cfg, *addr, &server_name)?.await?;
                 Ok(TransportSession {
                     conn,
-                    route: TransportRouteKind::LanDirect,
+                    router: self.router.clone(),
                 })
             }
-            EndpointLocator::WanPeer { device_id, .. } => Err(TransportError::WanNotConfigured(
-                format!(
-                    "WAN peer {device_id} requires Phase-2 Signaling/ICE/Relay connector"
-                ),
-            )),
+            EndpointLocator::WanPeer { device_id, .. } => {
+                let agent = self
+                    .wan_agent
+                    .read()
+                    .clone()
+                    .ok_or_else(|| {
+                        TransportError::WanNotConfigured(
+                            "请先在「设置与安全」启用公网模式并配置 Cloudflare 信令服务器地址"
+                                .into(),
+                        )
+                    })?;
+
+                let virtual_addr = agent.prepare_outbound_wan_peer(device_id).await?;
+                let cfg = self.client_config(Some(device_id.clone()))?;
+                let server_name = format!("{}.entangle.local", device_id.as_str().to_lowercase());
+                let conn = self
+                    .endpoint
+                    .connect_with(cfg, virtual_addr, &server_name)?
+                    .await?;
+                Ok(TransportSession {
+                    conn,
+                    router: self.router.clone(),
+                })
+            }
         }
     }
 }
@@ -139,7 +208,7 @@ fn build_low_latency_transport_config() -> TransportConfig {
             .try_into()
             .expect("valid idle timeout"),
     ));
-    tc.initial_rtt(Duration::from_millis(5));
+    tc.initial_rtt(Duration::from_millis(20));
     tc.datagram_receive_buffer_size(Some(256 * 1024));
     tc.datagram_send_buffer_size(256 * 1024);
     tc.max_concurrent_uni_streams(VarInt::from_u32(256));
@@ -155,7 +224,7 @@ fn build_low_latency_transport_config() -> TransportConfig {
 #[derive(Clone)]
 pub struct TransportSession {
     conn: Connection,
-    route: TransportRouteKind,
+    router: Arc<MagicRouter>,
 }
 
 impl TransportSession {
@@ -163,8 +232,9 @@ impl TransportSession {
         self.conn.remote_address()
     }
 
+    /// Dynamically reports whether this session is currently using `LanDirect`, `WanP2pDirect`, or `WanRelayed`.
     pub fn route_kind(&self) -> TransportRouteKind {
-        self.route
+        self.router.route_kind_for(self.conn.remote_address())
     }
 
     /// Extract the verified Ed25519 public key from the peer's mTLS certificate.
@@ -226,7 +296,6 @@ impl TransportSession {
         payload: &[u8],
     ) -> Result<(), TransportError> {
         let mut send = self.conn.open_uni().await?;
-        // Keyframes get higher transmission priority than delta frames.
         let _ = send.set_priority(if header.is_keyframe { 80 } else { 50 });
         let header_bytes = encode_framed(header, 4096)?;
         send.write_all(&[UniStreamKind::VideoFrame as u8]).await?;
@@ -282,13 +351,12 @@ impl TransportSession {
             cwnd_bytes: stats.path.cwnd,
             sent_bytes: stats.udp_tx.bytes,
             recv_bytes: stats.udp_rx.bytes,
-            route: Some(self.route),
+            route: Some(self.route_kind()),
         }
     }
 
     pub fn close(&self, reason: &str) {
-        self.conn
-            .close(VarInt::from_u32(0), reason.as_bytes());
+        self.conn.close(VarInt::from_u32(0), reason.as_bytes());
     }
 
     pub async fn closed(&self) {
@@ -333,7 +401,7 @@ mod tests {
             .unwrap();
         let host_sess = accept_task.await.unwrap();
 
-        // Verify mTLS peer keys & identical TLS exporter secret
+        assert_eq!(client_sess.route_kind(), TransportRouteKind::LanDirect);
         assert_eq!(
             client_sess.peer_public_key().unwrap(),
             host_id.public_key_bytes()

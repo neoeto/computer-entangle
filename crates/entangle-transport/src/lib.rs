@@ -1,22 +1,25 @@
 //! Transport abstraction layer for Computer Entangle.
 //!
-//! Phase 1 implements direct LAN connectivity over QUIC (TLS 1.3 mTLS) and mDNS peer discovery.
-//! Phase 2 public-internet (WAN) extensibility is designed in via `EndpointLocator`,
-//! `TransportConnector`, and `wan_ext` (Signaling + ICE/STUN + Relay underneath `quinn`).
+//! Supports:
+//! - Direct LAN connectivity over QUIC (TLS 1.3 mTLS) + mDNS discovery
+//! - Public-internet (WAN) connectivity via Cloudflare Workers + Durable Objects signaling,
+//!   RFC 5389 STUN + UDP NAT hole-punching (`MagicUdpSocket`), and encrypted WSS Relay fallback.
 
 pub mod discovery;
 pub mod locator;
 pub mod quic;
+pub mod wan;
 pub mod wan_ext;
 
 pub use discovery::*;
 pub use locator::*;
 pub use quic::*;
+pub use wan::*;
 pub use wan_ext::*;
 
 use async_trait::async_trait;
 
-/// Abstract connector supporting LAN direct connections (v1) and pluggable WAN/ICE/Relay paths (v2).
+/// Abstract connector supporting LAN direct connections and WAN (Cloudflare Signaling + P2P/Relay).
 #[async_trait]
 pub trait TransportConnector: Send + Sync {
     async fn connect(&self, target: &EndpointLocator) -> Result<TransportSession, TransportError>;
@@ -42,7 +45,7 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("mDNS discovery error: {0}")]
     Discovery(String),
-    #[error("WAN transport not yet configured: {0}")]
+    #[error("WAN transport error: {0}")]
     WanNotConfigured(String),
     #[error("invalid peer certificate: {0}")]
     InvalidPeerCert(String),

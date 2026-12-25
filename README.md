@@ -21,18 +21,37 @@
 - **安全与发现**：
   - mDNS (`_entangle._udp.local.`) 局域网自动发现 + 手动 `IP:Port` 直连
   - Ed25519 设备身份 + 自签名 X.509 mTLS (TLS 1.3) + 绑定 TLS Exporter 的 Argon2id 6 位动态连接码/固定密码认证 + 可信设备免密直连与人工确认开关
-- **公网扩展预留（v2 Ready）**：
-  - `entangle-transport` 抽象了 `EndpointLocator::WanPeer`、`SignalingClient` 与 `RelayClient`，未来只需在 `quinn::Endpoint::new_with_abstract_socket` 底层接入 ICE/STUN 打洞与中继封装，上层音视频、控制、文件与端到端加密零改动。
+- **公网远程控制（Cloudflare Workers 信令 + P2P 打洞 + 加密中继）**：
+  - `server/cloudflare-signaling`：基于 Cloudflare Workers + Durable Objects（WebSocket Hibernation API）的信令与 443 端口 WSS 加密中继服务器
+  - `entangle-transport::wan`：纯 Rust RFC 5389 STUN 客户端 + `MagicUdpSocket`（`quinn::AsyncUdpSocket`），在公网下并发尝试 UDP NAT 打洞（`ENTP`/`ENTA`）与 Cloudflare WSS 加密中继，打洞成功后会话内无感切换为 `公网 P2P` 直连，端到端 TLS 1.3 始终终止在两端电脑之间。
 
 ## 快速运行
 
 ```bash
-# 运行全部测试
+# 运行全部 Rust 测试
 cargo test --workspace
 
 # 启动应用（Release 模式推荐获得最佳编解码帧率）
 cargo run -p entangle-app --release
 ```
+
+### 部署公网信令与中继服务器（Cloudflare Workers）
+
+```bash
+cd server/cloudflare-signaling
+pnpm install
+
+# 设置私有访问令牌与中继签名密钥（推荐）
+npx wrangler secret put SIGNALING_TOKEN
+npx wrangler secret put RELAY_HMAC_SECRET
+
+# 一键部署到 Cloudflare
+pnpm run deploy
+```
+
+部署完成后：
+1. 在被控端和主控端的「设置与安全 → 公网远程控制」中打开开关，填入 Worker 域名（如 `https://computer-entangle-signaling.<account>.workers.dev`）和 `SIGNALING_TOKEN`，点击「保存配置」；
+2. 看到左上角徽章变为 **「LAN + 公网在线」** 后，在主控端首页直接输入对方设备码（如 `ENT-482-917-305`）和 6 位连接码即可跨公网发起远程控制。
 
 ### 单机双开回环测试（支持 `--profile` 与 `--port`）
 

@@ -4,3 +4,6 @@
 .DS_Store
 *.entangle.part
 .env
+node_modules/
+.wrangler/
+.dev.vars

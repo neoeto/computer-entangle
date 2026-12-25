@@ -1,4 +1,5 @@
 use entangle_proto::VideoCodecKind;
+use entangle_transport::WanSignalingStatus;
 use iced::widget::{Space, button, column, container, row, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 
@@ -88,34 +89,66 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
         .padding(14)
         .width(Length::Fill)
         .style(theme::item_container),
-        // Phase-2 WAN Extensibility Card
+        // Public Internet (WAN) via Cloudflare Workers Signaling + P2P Hole-Punch + WSS Relay
         container(
             column![
                 row![
-                    text("公网远程控制扩展（v2 预留）").size(15),
+                    text("公网远程控制（Cloudflare Workers 信令 + P2P/中继）").size(15),
                     Space::new().width(Length::Fill),
-                    container(text("即将支持").size(11))
-                        .padding([2, 8])
-                        .style(theme::badge_container(theme::ACCENT_AMBER)),
+                    {
+                        let (label, color) = match &app.wan_status {
+                            WanSignalingStatus::Connected => ("信令已连接", theme::ACCENT_GREEN),
+                            WanSignalingStatus::Connecting => ("连接中...", theme::ACCENT_AMBER),
+                            WanSignalingStatus::Disconnected(_) => ("已断开(重连中)", theme::ACCENT_RED),
+                            WanSignalingStatus::Disabled => ("未启用", theme::TEXT_MUTED),
+                        };
+                        container(text(label).size(11))
+                            .padding([2, 8])
+                            .style(theme::badge_container(color))
+                    },
                 ]
                 .align_y(Alignment::Center),
-                text("传输层已基于 QUIC 可插拔 AsyncUdpSocket 预留信令、ICE/STUN NAT 穿透与加密中继接口。")
+                row![
+                    text("启用公网远程控制").size(13),
+                    Space::new().width(Length::Fill),
+                    toggler(app.config.wan.enabled).on_toggle(Message::SettingToggleWanEnabled),
+                ]
+                .align_y(Alignment::Center),
+                text("部署仓库中 server/cloudflare-signaling 后，填入 Worker 域名即可通过设备码跨公网控制。端到端 TLS 1.3 加密终止在两端电脑，中继节点无法解密任何内容。")
                     .size(12)
                     .color(theme::TEXT_MUTED),
                 row![
-                    text("信令服务器 URL").size(13).width(Length::Fixed(140.0)),
-                    text_input("wss://signal.example.com", &app.config.wan.signaling_url)
-                        .on_input(Message::SettingWanSignalingChanged)
-                        .padding(8)
-                        .width(Length::Fill),
+                    text("Cloudflare Worker URL").size(13).width(Length::Fixed(155.0)),
+                    text_input(
+                        "https://computer-entangle-signaling.<account>.workers.dev",
+                        &app.config.wan.signaling_url
+                    )
+                    .on_input(Message::SettingWanSignalingChanged)
+                    .padding(8)
+                    .width(Length::Fill),
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text("中继服务器 URL").size(13).width(Length::Fixed(140.0)),
-                    text_input("https://relay.example.com", &app.config.wan.relay_url)
-                        .on_input(Message::SettingWanRelayChanged)
-                        .padding(8)
-                        .width(Length::Fill),
+                    text("访问令牌 (可选)").size(13).width(Length::Fixed(155.0)),
+                    text_input(
+                        "与 wrangler secret put SIGNALING_TOKEN 一致",
+                        &app.config.wan.auth_token
+                    )
+                    .on_input(Message::SettingWanAuthTokenChanged)
+                    .secure(true)
+                    .padding(8)
+                    .width(Length::Fill),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("STUN 服务器列表").size(13).width(Length::Fixed(155.0)),
+                    text_input(
+                        "stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478",
+                        &app.wan_stun_input
+                    )
+                    .on_input(Message::SettingWanStunChanged)
+                    .padding(8)
+                    .width(Length::Fill),
                 ]
                 .align_y(Alignment::Center),
             ]

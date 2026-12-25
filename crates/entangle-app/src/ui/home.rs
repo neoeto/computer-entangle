@@ -1,4 +1,5 @@
 use entangle_proto::OsKind;
+use entangle_transport::WanSignalingStatus;
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, row, scrollable, text, text_input,
     toggler,
@@ -44,13 +45,20 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
         "• • • • • •".to_string()
     };
 
+    let (mode_badge_text, mode_badge_color) = match &app.wan_status {
+        WanSignalingStatus::Connected => ("LAN + 公网在线", theme::ACCENT_GREEN),
+        WanSignalingStatus::Connecting => ("公网连接中", theme::ACCENT_AMBER),
+        WanSignalingStatus::Disconnected(_) => ("公网重连中", theme::ACCENT_RED),
+        WanSignalingStatus::Disabled => ("局域网模式", theme::ACCENT_BLUE),
+    };
+
     let mut col = column![
         row![
             text("Computer Entangle").size(20).color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
-            container(text("LAN v1").size(11))
+            container(text(mode_badge_text).size(11))
                 .padding([3, 8])
-                .style(theme::badge_container(theme::ACCENT_BLUE)),
+                .style(theme::badge_container(mode_badge_color)),
         ]
         .align_y(Alignment::Center),
         text("本机被控信息").size(13).color(theme::TEXT_MUTED),
@@ -254,13 +262,16 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
 
     let connect_card = container(
         column![
-            text("发起远程控制（局域网直连）").size(15),
+            text("发起远程控制（局域网 IP 或 公网设备码）").size(15),
             row![
-                text_input("目标地址，例如 192.168.1.20:29480", &app.connect_addr)
-                    .on_input(Message::ConnectAddrChanged)
-                    .on_submit(Message::ConnectSubmitted)
-                    .padding(10)
-                    .width(Length::FillPortion(3)),
+                text_input(
+                    "输入 192.168.1.20:29480 或公网设备码 ENT-123-456-789",
+                    &app.connect_addr
+                )
+                .on_input(Message::ConnectAddrChanged)
+                .on_submit(Message::ConnectSubmitted)
+                .padding(10)
+                .width(Length::FillPortion(3)),
                 text_input("6 位连接码或密码（已信任设备可留空）", &app.connect_pin)
                     .on_input(Message::ConnectPinChanged)
                     .on_submit(Message::ConnectSubmitted)
@@ -276,7 +287,7 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
                     .label("认证后加入对方可信设备列表（下次免密直连）")
                     .on_toggle(Message::ToggleRememberTrust),
                 Space::new().width(Length::Fill),
-                text("公网模式将在 v2 通过信令/ICE/中继扩展")
+                text("公网连接自动并发尝试 P2P UDP 打洞 + Cloudflare WSS 加密中继")
                     .size(12)
                     .color(theme::TEXT_MUTED),
             ]

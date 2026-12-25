@@ -34,11 +34,13 @@ pub struct RecentPeer {
     pub last_connected_unix_secs: u64,
 }
 
-/// Placeholder configuration for Phase-2 WAN (public internet) connectivity.
+/// Configuration for public-internet (WAN) connectivity via Cloudflare Workers signaling + relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WanConfig {
     pub enabled: bool,
     pub signaling_url: String,
+    #[serde(default)]
+    pub auth_token: String,
     pub stun_servers: Vec<String>,
     pub relay_url: String,
 }
@@ -189,7 +191,11 @@ impl ConfigStore {
             wan: WanConfig {
                 enabled: false,
                 signaling_url: String::new(),
-                stun_servers: vec!["stun:stun.l.google.com:19302".into()],
+                auth_token: String::new(),
+                stun_servers: vec![
+                    "stun:stun.l.google.com:19302".into(),
+                    "stun:stun.cloudflare.com:3478".into(),
+                ],
                 relay_url: String::new(),
             },
         };

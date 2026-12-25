@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "computer-entangle-signaling",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DEVICE_PRESENCE",
+        "class_name": "DevicePresenceDO"
+      },
+      {
+        "name": "RELAY_ROOM",
+        "class_name": "RelayRoomDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DevicePresenceDO", "RelayRoomDO"]
+    }
+  ],
+  "vars": {
+    "STUN_SERVERS": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478"
+  }
+}
