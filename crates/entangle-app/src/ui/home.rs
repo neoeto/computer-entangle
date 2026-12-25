@@ -1,8 +1,8 @@
 use entangle_proto::OsKind;
 use entangle_transport::WanSignalingStatus;
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, row, scrollable, text, text_input,
-    toggler,
+    Column, Row, Space, button, checkbox, column, container, row, scrollable, svg, text,
+    text_input, toggler,
 };
 use iced::{Alignment, Element, Length};
 
@@ -10,6 +10,8 @@ use crate::app::EntangleApp;
 use crate::message::{HomeTab, Message};
 use crate::ui::settings::view_settings;
 use crate::ui::theme;
+
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../../assets/icon.svg");
 
 pub fn view_home(app: &EntangleApp) -> Element<'_, Message> {
     let left_panel = view_local_host_panel(app);
@@ -52,14 +54,20 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
         WanSignalingStatus::Disabled => ("局域网模式", theme::ACCENT_BLUE),
     };
 
+    let logo = svg(svg::Handle::from_memory(APP_ICON_SVG))
+        .width(Length::Fixed(28.0))
+        .height(Length::Fixed(28.0));
+
     let mut col = column![
         row![
-            text("Computer Entangle").size(20).color(theme::TEXT_PRIMARY),
+            logo,
+            text("Entangle").size(19).color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
             container(text(mode_badge_text).size(11))
                 .padding([3, 8])
                 .style(theme::badge_container(mode_badge_color)),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
         text("本机被控信息").size(13).color(theme::TEXT_MUTED),
         // Device ID card

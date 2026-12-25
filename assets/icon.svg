@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Deep flat midnight-slate squircle gradient -->
+    <linearGradient id="bg-grad" x1="120" y1="88" x2="904" y2="936" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#192744"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+
+    <!-- Top-right Remote Host screen: crisp vibrant azure -->
+    <linearGradient id="host-grad" x1="432" y1="204" x2="824" y2="516" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+
+    <!-- Bottom-left Controller screen: crisp flat ice-white -->
+    <linearGradient id="client-grad" x1="200" y1="508" x2="592" y2="820" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBE7F6"/>
+    </linearGradient>
+
+    <!-- Luminous cyan-to-sky entanglement wave -->
+    <linearGradient id="wave-grad" x1="356" y1="664" x2="668" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#93C5FD"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Standard macOS / Windows squircle container -->
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#bg-grad)"/>
+  <rect x="66" y="66" width="892" height="892" rx="206" stroke="#283A5E" stroke-width="4"/>
+
+  <!-- Top-Right Screen (Remote Host) -->
+  <rect x="444" y="216" width="372" height="276" rx="58" fill="url(#host-grad)"/>
+  <rect x="486" y="258" width="288" height="192" rx="26" fill="#0F1A30"/>
+
+  <!-- Bottom-Left Screen (Local Controller) with clean flat separation halo over Host -->
+  <rect x="192" y="516" width="404" height="308" rx="70" fill="#0E1729"/>
+  <rect x="208" y="532" width="372" height="276" rx="58" fill="url(#client-grad)"/>
+  <rect x="250" y="574" width="288" height="192" rx="26" fill="#0F1A30"/>
+
+  <!-- Clean Diagonal Entanglement Link (passes cleanly through the overlapping center gap) -->
+  <!-- Secondary symmetrical orbital arc (subtle depth, pure flat) -->
+  <path
+    d="M 358 670 C 482 698, 542 326, 666 354"
+    stroke="#0E1729"
+    stroke-width="46"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 358 670 C 482 698, 542 326, 666 354"
+    stroke="#38BDF8"
+    stroke-opacity="0.34"
+    stroke-width="22"
+    stroke-linecap="round"
+  />
+
+  <!-- Primary bold quantum entanglement S-curve with clean dark knockout -->
+  <path
+    d="M 358 670 C 378 494, 646 530, 666 354"
+    stroke="#0E1729"
+    stroke-width="64"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 358 670 C 378 494, 646 530, 666 354"
+    stroke="url(#wave-grad)"
+    stroke-width="36"
+    stroke-linecap="round"
+  />
+
+  <!-- Entangled Core Nodes (clean concentric flat circles inside each screen) -->
+  <!-- Bottom-left node -->
+  <circle cx="358" cy="670" r="50" fill="#0F1A30"/>
+  <circle cx="358" cy="670" r="34" fill="#22D3EE"/>
+  <circle cx="358" cy="670" r="14" fill="#FFFFFF"/>
+
+  <!-- Top-right node -->
+  <circle cx="666" cy="354" r="50" fill="#0F1A30"/>
+  <circle cx="666" cy="354" r="34" fill="#3B82F6"/>
+  <circle cx="666" cy="354" r="14" fill="#FFFFFF"/>
+</svg>

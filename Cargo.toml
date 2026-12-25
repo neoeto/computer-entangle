@@ -16,6 +16,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
 [workspace.dependencies]
 entangle-proto = { path = "crates/entangle-proto" }
 entangle-identity = { path = "crates/entangle-identity" }

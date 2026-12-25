@@ -27,6 +27,36 @@ use crate::keymap::physical_to_canonical;
 use crate::message::{ConnectedSessionPayload, HomeTab, Message, next_quality_preset};
 use crate::ui::{files, home, session};
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+#[cfg(target_os = "macos")]
+const APP_ICON_DOCK_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
+fn app_window_icon() -> Option<window::Icon> {
+    window::icon::from_file_data(APP_ICON_PNG, None).ok()
+}
+
+/// On macOS, `winit` ignores per-window icons; when running a bare binary via `cargo run`
+/// (outside an `.app` bundle), we must explicitly set the AppKit Dock & Cmd+Tab icon.
+#[cfg(target_os = "macos")]
+fn apply_macos_dock_icon() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(APP_ICON_DOCK_PNG);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                app.setApplicationIconImage(Some(&image));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_macos_dock_icon() {}
+
 #[derive(Debug, Clone)]
 pub struct LaunchArgs {
     pub profile: Option<String>,
@@ -156,6 +186,7 @@ impl EntangleApp {
         let (_id, open_task) = window::open(window::Settings {
             size: Size::new(1080.0, 680.0),
             min_size: Some(Size::new(860.0, 540.0)),
+            icon: app_window_icon(),
             ..window::Settings::default()
         });
 
@@ -195,6 +226,7 @@ impl EntangleApp {
             transfer_progress_rx,
         };
 
+        apply_macos_dock_icon();
         (app, open_task.map(Message::MainWindowOpened))
     }
 
@@ -255,6 +287,7 @@ impl EntangleApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::MainWindowOpened(id) => {
+                apply_macos_dock_icon();
                 self.main_window = Some(id);
                 self.windows.insert(id, WindowKind::Main);
                 Task::none()
@@ -642,6 +675,7 @@ impl EntangleApp {
                         let (_id, open_task) = window::open(window::Settings {
                             size: Size::new(1280.0, 780.0),
                             min_size: Some(Size::new(640.0, 420.0)),
+                            icon: app_window_icon(),
                             ..window::Settings::default()
                         });
                         open_task.map(move |window_id| Message::SessionWindowOpened {
@@ -755,6 +789,7 @@ impl EntangleApp {
                 let (_id, open_task) = window::open(window::Settings {
                     size: Size::new(980.0, 620.0),
                     min_size: Some(Size::new(720.0, 480.0)),
+                    icon: app_window_icon(),
                     ..window::Settings::default()
                 });
                 open_task.map(move |window_id| Message::FilesWindowOpened {
