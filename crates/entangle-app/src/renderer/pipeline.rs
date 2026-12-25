@@ -6,18 +6,142 @@ use entangle_media::{DecodedFrame, FramePixels};
 use iced::widget::shader::{self, Viewport};
 use iced::{Rectangle, wgpu};
 
+/// How the remote desktop frame is mapped onto the local viewer canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewScaleMode {
+    /// Aspect-ratio-preserving fit, snapped to integer physical pixels with bicubic/supersampled filtering.
+    #[default]
+    Fit,
+    /// Exact 1:1 physical pixel mapping (zero resampling blur); pans smoothly when remote frame > canvas.
+    Original,
+    /// Stretch to fill the entire canvas.
+    Stretch,
+}
+
+impl ViewScaleMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "等比",
+            Self::Original => "1:1",
+            Self::Stretch => "铺满",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Original,
+            Self::Original => Self::Stretch,
+            Self::Stretch => Self::Fit,
+        }
+    }
+}
+
+/// Geometry of the rendered video quad inside the canvas, shared between the GPU shader and mouse mapper.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoViewportLayout {
+    /// Quad top-left X in physical pixels relative to canvas origin.
+    pub pad_x: f32,
+    /// Quad top-left Y in physical pixels relative to canvas origin.
+    pub pad_y: f32,
+    /// Quad width in physical pixels (integer-snapped).
+    pub dst_w: f32,
+    /// Quad height in physical pixels (integer-snapped).
+    pub dst_h: f32,
+    /// Visible normalized UV crop rectangle `(u_min, v_min, u_max, v_max)`.
+    pub uv_rect: [f32; 4],
+    /// NDC scale `(scale_x, scale_y)`.
+    pub ndc_scale: (f32, f32),
+    /// NDC center offset `(offset_x, offset_y)`.
+    pub ndc_offset: (f32, f32),
+}
+
+/// Compute exact integer-physical-pixel quad layout and UV crop rectangle for any view mode & pan.
+/// `pan` is in `[0.0..=1.0]` along each axis (0.5 = centered) and only applies when the source
+/// frame exceeds the canvas in `Original` mode.
+pub fn compute_video_layout(
+    phys_canvas_w: f32,
+    phys_canvas_h: f32,
+    video_w: f32,
+    video_h: f32,
+    scale_mode: ViewScaleMode,
+    pan: (f32, f32),
+) -> VideoViewportLayout {
+    let cw = phys_canvas_w.round().max(1.0);
+    let ch = phys_canvas_h.round().max(1.0);
+    let vw = video_w.max(1.0);
+    let vh = video_h.max(1.0);
+
+    let (dst_w, dst_h, uv_rect) = match scale_mode {
+        ViewScaleMode::Stretch => (cw, ch, [0.0, 0.0, 1.0, 1.0]),
+        ViewScaleMode::Fit => {
+            let (sx, sy) = compute_fit_scales(cw, ch, vw, vh);
+            // Snap destination size to exact integer physical pixels to eliminate half-pixel blur
+            let dw = (cw * sx).round().clamp(1.0, cw);
+            let dh = (ch * sy).round().clamp(1.0, ch);
+            (dw, dh, [0.0, 0.0, 1.0, 1.0])
+        }
+        ViewScaleMode::Original => {
+            // Exact 1:1 physical pixel mapping!
+            let dw = vw.min(cw).round().max(1.0);
+            let dh = vh.min(ch).round().max(1.0);
+
+            let vis_u = (dw / vw).clamp(0.0, 1.0);
+            let vis_v = (dh / vh).clamp(0.0, 1.0);
+
+            // Snap source scroll offset to exact integer source texels for zero subpixel shimmer!
+            let max_scroll_x = (vw - dw).max(0.0);
+            let max_scroll_y = (vh - dh).max(0.0);
+            let scroll_x = (max_scroll_x * pan.0.clamp(0.0, 1.0)).round();
+            let scroll_y = (max_scroll_y * pan.1.clamp(0.0, 1.0)).round();
+
+            let u0 = (scroll_x / vw).clamp(0.0, 1.0 - vis_u);
+            let v0 = (scroll_y / vh).clamp(0.0, 1.0 - vis_v);
+            (dw, dh, [u0, v0, u0 + vis_u, v0 + vis_v])
+        }
+    };
+
+    // Snap quad origin to exact integer physical pixels
+    let pad_x = ((cw - dst_w) * 0.5).floor().max(0.0);
+    let pad_y = ((ch - dst_h) * 0.5).floor().max(0.0);
+
+    let ndc_scale_x = dst_w / cw;
+    let ndc_scale_y = dst_h / ch;
+    let center_x = pad_x + dst_w * 0.5;
+    let center_y = pad_y + dst_h * 0.5;
+    let ndc_offset_x = (center_x / cw) * 2.0 - 1.0;
+    let ndc_offset_y = 1.0 - (center_y / ch) * 2.0;
+
+    VideoViewportLayout {
+        pad_x,
+        pad_y,
+        dst_w,
+        dst_h,
+        uv_rect,
+        ndc_scale: (ndc_scale_x, ndc_scale_y),
+        ndc_offset: (ndc_offset_x, ndc_offset_y),
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ShaderUniforms {
     scale_x: f32,
     scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+    tex_size: [f32; 2],
+    dst_size: [f32; 2],
+    uv_rect: [f32; 4],
     mode: u32,
+    filter_mode: u32,
+    sharpen_strength: f32,
     _pad: u32,
 }
 
 struct SessionGpuResources {
     width: u32,
     height: u32,
+    uv_full_res: bool,
     last_frame_id: u64,
     tex_y: wgpu::Texture,
     tex_uv: wgpu::Texture,
@@ -159,12 +283,13 @@ impl VideoCanvasPipeline {
         session_key: u64,
         width: u32,
         height: u32,
+        uv_full_res: bool,
     ) -> &mut SessionGpuResources {
         let w = width.max(2) & !1;
         let h = height.max(2) & !1;
 
         let needs_create = match self.sessions.get(&session_key) {
-            Some(res) => res.width != w || res.height != h,
+            Some(res) => res.width != w || res.height != h || res.uv_full_res != uv_full_res,
             None => true,
         };
 
@@ -184,11 +309,16 @@ impl VideoCanvasPipeline {
                 view_formats: &[],
             });
 
+            let (uv_w, uv_h) = if uv_full_res {
+                (w, h)
+            } else {
+                ((w / 2).max(1), (h / 2).max(1))
+            };
             let tex_uv = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("entangle-uv-plane"),
                 size: wgpu::Extent3d {
-                    width: (w / 2).max(1),
-                    height: (h / 2).max(1),
+                    width: uv_w,
+                    height: uv_h,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -257,6 +387,7 @@ impl VideoCanvasPipeline {
                 SessionGpuResources {
                     width: w,
                     height: h,
+                    uv_full_res,
                     last_frame_id: 0,
                     tex_y,
                     tex_uv,
@@ -290,7 +421,9 @@ pub fn compute_fit_scales(canvas_w: f32, canvas_h: f32, video_w: f32, video_h: f
 pub struct VideoFramePrimitive {
     pub session_key: u64,
     pub frame: Option<Arc<DecodedFrame>>,
-    pub stretch_fill: bool,
+    pub scale_mode: ViewScaleMode,
+    pub pan: (f32, f32),
+    pub sharpen_enabled: bool,
 }
 
 impl shader::Primitive for VideoFramePrimitive {
@@ -302,14 +435,21 @@ impl shader::Primitive for VideoFramePrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _viewport: &Viewport,
+        viewport: &Viewport,
     ) {
         let Some(frame) = &self.frame else {
-            let res = pipeline.ensure_session_resources(device, self.session_key, 2, 2);
+            let res = pipeline.ensure_session_resources(device, self.session_key, 2, 2, false);
             let uniforms = ShaderUniforms {
                 scale_x: 1.0,
                 scale_y: 1.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                tex_size: [2.0, 2.0],
+                dst_size: [2.0, 2.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
                 mode: 2,
+                filter_mode: 0,
+                sharpen_strength: 0.0,
                 _pad: 0,
             };
             queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -318,7 +458,8 @@ impl shader::Primitive for VideoFramePrimitive {
 
         let w = frame.width.max(2) & !1;
         let h = frame.height.max(2) & !1;
-        let res = pipeline.ensure_session_resources(device, self.session_key, w, h);
+        let uv_full_res = matches!(frame.pixels, FramePixels::Yuv444 { .. });
+        let res = pipeline.ensure_session_resources(device, self.session_key, w, h, uv_full_res);
 
         let mode = match &frame.pixels {
             FramePixels::Nv12 { y, uv } => {
@@ -371,6 +512,54 @@ impl shader::Primitive for VideoFramePrimitive {
                 }
                 0u32
             }
+            FramePixels::Yuv444 { y, uv } => {
+                if res.last_frame_id != frame.frame_id {
+                    if y.len() >= (w * h) as usize {
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &res.tex_y,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &y[..(w * h) as usize],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(w),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                    if uv.len() >= (w * h * 2) as usize {
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &res.tex_uv,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &uv[..(w * h * 2) as usize],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(w * 2),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                    res.last_frame_id = frame.frame_id;
+                }
+                3u32
+            }
             FramePixels::Rgba(rgba) => {
                 if res.last_frame_id != frame.frame_id && rgba.len() >= (w * h * 4) as usize {
                     queue.write_texture(
@@ -398,16 +587,54 @@ impl shader::Primitive for VideoFramePrimitive {
             }
         };
 
-        let (scale_x, scale_y) = if self.stretch_fill {
-            (1.0, 1.0)
+        let sf = viewport.scale_factor().max(0.5);
+        let phys_canvas_w = (bounds.width * sf).round().max(1.0);
+        let phys_canvas_h = (bounds.height * sf).round().max(1.0);
+
+        let layout = compute_video_layout(
+            phys_canvas_w,
+            phys_canvas_h,
+            w as f32,
+            h as f32,
+            self.scale_mode,
+            self.pan,
+        );
+
+        // Select optimal resampling filter automatically based on source-to-destination ratio
+        let vis_src_w = (layout.uv_rect[2] - layout.uv_rect[0]) * w as f32;
+        let vis_src_h = (layout.uv_rect[3] - layout.uv_rect[1]) * h as f32;
+        let is_exact_1to1 =
+            (layout.dst_w - vis_src_w).abs() < 0.75 && (layout.dst_h - vis_src_h).abs() < 0.75;
+        let min_ratio = (layout.dst_w / vis_src_w.max(1.0)).min(layout.dst_h / vis_src_h.max(1.0));
+
+        let filter_mode = if is_exact_1to1 {
+            0u32 // Direct 1:1 exact pixel sampling (zero blur)
+        } else if min_ratio < 0.65 {
+            2u32 // 4x4 supersampled anti-aliased downscaling
         } else {
-            compute_fit_scales(bounds.width, bounds.height, w as f32, h as f32)
+            1u32 // 9-tap exact Catmull-Rom bicubic
+        };
+
+        // Apply stronger CAS when resampled or 4:2:0 compressed; keep subtle/off on lossless 1:1 RGBA
+        let sharpen_strength = if !self.sharpen_enabled {
+            0.0
+        } else if is_exact_1to1 {
+            if mode == 1 { 0.0 } else { 0.20 }
+        } else {
+            0.50
         };
 
         let uniforms = ShaderUniforms {
-            scale_x,
-            scale_y,
+            scale_x: layout.ndc_scale.0,
+            scale_y: layout.ndc_scale.1,
+            offset_x: layout.ndc_offset.0,
+            offset_y: layout.ndc_offset.1,
+            tex_size: [w as f32, h as f32],
+            dst_size: [layout.dst_w, layout.dst_h],
+            uv_rect: layout.uv_rect,
             mode,
+            filter_mode,
+            sharpen_strength,
             _pad: 0,
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -456,5 +683,38 @@ impl shader::Primitive for VideoFramePrimitive {
         pass.set_pipeline(&pipeline.render_pipeline);
         pass.set_bind_group(0, &res.bind_group, &[]);
         pass.draw(0..6, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_mode_snaps_to_exact_integer_physical_pixels() {
+        // 1920x1080 remote on 2560x1440 canvas (Retina logical 1280x720 @ 2x)
+        let layout = compute_video_layout(2560.0, 1440.0, 1920.0, 1080.0, ViewScaleMode::Fit, (0.5, 0.5));
+        assert_eq!(layout.dst_w.fract(), 0.0);
+        assert_eq!(layout.dst_h.fract(), 0.0);
+        assert_eq!(layout.pad_x.fract(), 0.0);
+        assert_eq!(layout.pad_y.fract(), 0.0);
+        assert_eq!((layout.dst_w, layout.dst_h), (2560.0, 1440.0));
+    }
+
+    #[test]
+    fn original_1to1_mode_crops_and_pans_at_exact_texels() {
+        // 3840x2160 remote inside 1920x1080 canvas -> visible UV span is exactly 0.5 x 0.5
+        let centered = compute_video_layout(1920.0, 1080.0, 3840.0, 2160.0, ViewScaleMode::Original, (0.5, 0.5));
+        assert_eq!((centered.dst_w, centered.dst_h), (1920.0, 1080.0));
+        assert!((centered.uv_rect[0] - 0.25).abs() < 1e-5);
+        assert!((centered.uv_rect[2] - 0.75).abs() < 1e-5);
+        assert!((centered.uv_rect[1] - 0.25).abs() < 1e-5);
+        assert!((centered.uv_rect[3] - 0.75).abs() < 1e-5);
+
+        let top_left = compute_video_layout(1920.0, 1080.0, 3840.0, 2160.0, ViewScaleMode::Original, (0.0, 0.0));
+        assert_eq!(top_left.uv_rect, [0.0, 0.0, 0.5, 0.5]);
+
+        let bottom_right = compute_video_layout(1920.0, 1080.0, 3840.0, 2160.0, ViewScaleMode::Original, (1.0, 1.0));
+        assert_eq!(bottom_right.uv_rect, [0.5, 0.5, 1.0, 1.0]);
     }
 }

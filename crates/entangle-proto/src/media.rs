@@ -7,6 +7,9 @@ pub enum VideoCodecKind {
     H264,
     /// Uncompressed RGBA / BGRA tile fallback for debugging or zero-codec environments.
     RawRgba,
+    /// Fast Sub-filtered zlib lossless RGBA (full 4:4:4 RGB) used for still-frame text refinement
+    /// and ultra-crisp LAN 4:4:4 mode.
+    LosslessRgba,
 }
 
 impl VideoCodecKind {
@@ -15,6 +18,7 @@ impl VideoCodecKind {
             Self::H265 => "H.265/HEVC",
             Self::H264 => "H.264/AVC",
             Self::RawRgba => "Raw RGBA",
+            Self::LosslessRgba => "无损 4:4:4",
         }
     }
 }
@@ -36,6 +40,64 @@ impl QualityPreset {
             Self::Ultra => "超清原画",
             Self::Balanced => "流畅均衡",
             Self::LowLatency => "极速低延迟",
+        }
+    }
+}
+
+/// Strategy for handling resolution mismatch between host monitor and controller viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ResolutionAdaptMode {
+    /// Keep host native resolution unchanged and stream full native pixels.
+    Native,
+    /// Non-invasive: downscale on the host using high-quality Area filtering to match the
+    /// controller's physical viewport when host resolution exceeds controller viewport.
+    #[default]
+    ViewportScale,
+    /// Temporarily switch host OS display mode to best match the controller's physical viewport
+    /// for true 1:1 pixel-for-pixel clarity; automatically restored on disconnect.
+    MatchDisplay,
+}
+
+impl ResolutionAdaptMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Native => "远端原画",
+            Self::ViewportScale => "视口适配",
+            Self::MatchDisplay => "匹配分辨率",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::ViewportScale => Self::MatchDisplay,
+            Self::MatchDisplay => Self::Native,
+            Self::Native => Self::ViewportScale,
+        }
+    }
+}
+
+/// Chroma precision mode for remote desktop text clarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ChromaMode {
+    /// Standard YUV 4:2:0 video streaming (with automatic still-frame refinement on clean links).
+    #[default]
+    Yuv420,
+    /// Full-chroma 4:4:4 crisp text mode (aggressive lossless 4:4:4 refinement + full-res chroma).
+    Yuv444,
+}
+
+impl ChromaMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Yuv420 => "4:2:0",
+            Self::Yuv444 => "4:4:4",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Yuv420 => Self::Yuv444,
+            Self::Yuv444 => Self::Yuv420,
         }
     }
 }

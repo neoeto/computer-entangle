@@ -1,8 +1,10 @@
 //! Cross-platform screen capture abstraction + native OS and Mock implementations.
 
+pub mod display_mode;
 pub mod mock;
 pub mod native;
 
+pub use display_mode::{DisplayModeCandidate, DisplayModeManager, select_best_display_mode};
 pub use mock::MockScreenCapturer;
 pub use native::NativeScreenCapturer;
 

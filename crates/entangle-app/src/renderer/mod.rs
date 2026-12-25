@@ -6,18 +6,27 @@ use entangle_media::DecodedFrame;
 use entangle_proto::{InputEvent, MouseButton};
 use iced::mouse::{self, Cursor, ScrollDelta};
 use iced::widget::shader::{self, Action};
-use iced::{Event, Rectangle, window};
+use iced::{Event, Point, Rectangle, window};
 
 use crate::message::Message;
-use crate::renderer::pipeline::{VideoFramePrimitive, compute_fit_scales};
+use crate::renderer::pipeline::{VideoFramePrimitive, ViewScaleMode, compute_video_layout};
 
-/// Interactive GPU video canvas widget capturing pointer events directly in aspect-fitted space.
+/// Interactive GPU video canvas widget capturing pointer events directly in aspect-fitted or 1:1 panned space.
 pub struct VideoCanvasProgram {
     pub window_id: window::Id,
     pub session_key: u64,
     pub display_id: u32,
     pub frame: Option<Arc<DecodedFrame>>,
-    pub stretch_fill: bool,
+    pub scale_mode: ViewScaleMode,
+    pub pan: (f32, f32),
+    pub scale_factor: f32,
+    pub sharpen_enabled: bool,
+}
+
+#[derive(Default)]
+pub struct CanvasState {
+    /// Active middle-mouse drag panning state in `Original` (1:1) mode.
+    panning_origin: Option<(Point, (f32, f32))>,
 }
 
 impl VideoCanvasProgram {
@@ -27,34 +36,95 @@ impl VideoCanvasProgram {
         cursor: Cursor,
     ) -> Option<(f32, f32)> {
         let pos = cursor.position_in(bounds)?;
+        let sf = self.scale_factor.max(0.5);
+        let phys_canvas_w = (bounds.width * sf).round().max(1.0);
+        let phys_canvas_h = (bounds.height * sf).round().max(1.0);
+
         let (vw, vh) = self
             .frame
             .as_ref()
             .map(|f| (f.width as f32, f.height as f32))
-            .unwrap_or((bounds.width, bounds.height));
+            .unwrap_or((phys_canvas_w, phys_canvas_h));
 
-        let (sx, sy) = if self.stretch_fill {
-            (1.0, 1.0)
-        } else {
-            compute_fit_scales(bounds.width, bounds.height, vw, vh)
-        };
+        let layout = compute_video_layout(
+            phys_canvas_w,
+            phys_canvas_h,
+            vw,
+            vh,
+            self.scale_mode,
+            self.pan,
+        );
 
-        let video_w = bounds.width * sx;
-        let video_h = bounds.height * sy;
-        let pad_x = (bounds.width - video_w) * 0.5;
-        let pad_y = (bounds.height - video_h) * 0.5;
-
-        if video_w <= 1.0 || video_h <= 1.0 {
+        if layout.dst_w <= 1.0 || layout.dst_h <= 1.0 {
             return None;
         }
-        let nx = ((pos.x - pad_x) / video_w).clamp(0.0, 1.0);
-        let ny = ((pos.y - pad_y) / video_h).clamp(0.0, 1.0);
+
+        let phys_x = pos.x * sf;
+        let phys_y = pos.y * sf;
+        let local_u = ((phys_x - layout.pad_x) / layout.dst_w).clamp(0.0, 1.0);
+        let local_v = ((phys_y - layout.pad_y) / layout.dst_h).clamp(0.0, 1.0);
+
+        let nx = (layout.uv_rect[0] + local_u * (layout.uv_rect[2] - layout.uv_rect[0]))
+            .clamp(0.0, 1.0);
+        let ny = (layout.uv_rect[1] + local_v * (layout.uv_rect[3] - layout.uv_rect[1]))
+            .clamp(0.0, 1.0);
         Some((nx, ny))
+    }
+
+    /// In 1:1 Original mode when remote frame exceeds local canvas, gently pan when cursor moves
+    /// into the outer 10% edge zone so the user can reach corners without switching modes.
+    fn compute_edge_pan(&self, bounds: Rectangle, cursor: Cursor) -> Option<(f32, f32)> {
+        if self.scale_mode != ViewScaleMode::Original {
+            return None;
+        }
+        let frame = self.frame.as_ref()?;
+        let sf = self.scale_factor.max(0.5);
+        let phys_w = bounds.width * sf;
+        let phys_h = bounds.height * sf;
+        if frame.width as f32 <= phys_w + 1.0 && frame.height as f32 <= phys_h + 1.0 {
+            return None;
+        }
+        let pos = cursor.position_in(bounds)?;
+        let rx = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
+        let ry = (pos.y / bounds.height.max(1.0)).clamp(0.0, 1.0);
+
+        let margin = 0.08;
+        let mut px = self.pan.0;
+        let mut py = self.pan.1;
+        let mut changed = false;
+
+        if frame.width as f32 > phys_w + 1.0 {
+            if rx < margin {
+                let t = (margin - rx) / margin;
+                px = (px - 0.04 * t).clamp(0.0, 1.0);
+                changed = true;
+            } else if rx > 1.0 - margin {
+                let t = (rx - (1.0 - margin)) / margin;
+                px = (px + 0.04 * t).clamp(0.0, 1.0);
+                changed = true;
+            }
+        }
+        if frame.height as f32 > phys_h + 1.0 {
+            if ry < margin {
+                let t = (margin - ry) / margin;
+                py = (py - 0.04 * t).clamp(0.0, 1.0);
+                changed = true;
+            } else if ry > 1.0 - margin {
+                let t = (ry - (1.0 - margin)) / margin;
+                py = (py + 0.04 * t).clamp(0.0, 1.0);
+                changed = true;
+            }
+        }
+        if changed && ((px - self.pan.0).abs() > 1e-4 || (py - self.pan.1).abs() > 1e-4) {
+            Some((px, py))
+        } else {
+            None
+        }
     }
 }
 
 impl shader::Program<Message> for VideoCanvasProgram {
-    type State = ();
+    type State = CanvasState;
     type Primitive = VideoFramePrimitive;
 
     fn draw(
@@ -66,13 +136,15 @@ impl shader::Program<Message> for VideoCanvasProgram {
         VideoFramePrimitive {
             session_key: self.session_key,
             frame: self.frame.clone(),
-            stretch_fill: self.stretch_fill,
+            scale_mode: self.scale_mode,
+            pan: self.pan,
+            sharpen_enabled: self.sharpen_enabled,
         }
     }
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: Cursor,
@@ -83,6 +155,33 @@ impl shader::Program<Message> for VideoCanvasProgram {
 
         match mouse_event {
             mouse::Event::CursorMoved { .. } => {
+                // Active middle-button drag panning in 1:1 Original mode
+                if let Some((origin, start_pan)) = state.panning_origin
+                    && let Some(pos) = cursor.position_in(bounds)
+                    && let Some(frame) = &self.frame
+                {
+                    let sf = self.scale_factor.max(0.5);
+                    let excess_x = (frame.width as f32 - bounds.width * sf).max(1.0);
+                    let excess_y = (frame.height as f32 - bounds.height * sf).max(1.0);
+                    let dx = (origin.x - pos.x) * sf / excess_x;
+                    let dy = (origin.y - pos.y) * sf / excess_y;
+                    let new_pan = (
+                        (start_pan.0 + dx).clamp(0.0, 1.0),
+                        (start_pan.1 + dy).clamp(0.0, 1.0),
+                    );
+                    return Some(
+                        Action::publish(Message::SessionSetPan(self.window_id, new_pan))
+                            .and_capture(),
+                    );
+                }
+
+                if let Some(new_pan) = self.compute_edge_pan(bounds, cursor) {
+                    return Some(Action::publish(Message::SessionSetPan(
+                        self.window_id,
+                        new_pan,
+                    )));
+                }
+
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
                 Some(
                     Action::publish(Message::SessionInput(
@@ -95,6 +194,21 @@ impl shader::Program<Message> for VideoCanvasProgram {
                     ))
                     .and_capture(),
                 )
+            }
+            mouse::Event::ButtonPressed(mouse::Button::Middle)
+                if self.scale_mode == ViewScaleMode::Original =>
+            {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    state.panning_origin = Some((pos, self.pan));
+                    return Some(Action::capture());
+                }
+                None
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Middle)
+                if state.panning_origin.is_some() =>
+            {
+                state.panning_origin = None;
+                Some(Action::capture())
             }
             mouse::Event::ButtonPressed(btn) => {
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;

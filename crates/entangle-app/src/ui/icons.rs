@@ -86,6 +86,10 @@ pub const POWER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 pub const VIDEO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><polygon points="22 8 16 12 22 16 22 8"/></svg>"#;
 
+pub const SPARKLES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>"#;
+
+pub const RESOLUTION: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h4v4"/><path d="M18 16h-4v-4"/></svg>"#;
+
 /// Render an embedded monochrome SVG icon tinted to the requested color.
 pub fn icon<'a>(svg_bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Message> {
     svg(svg::Handle::from_memory(svg_bytes))

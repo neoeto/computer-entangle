@@ -1,4 +1,4 @@
-use entangle_proto::{KeyMapMode, SpecialCombo};
+use entangle_proto::{ChromaMode, KeyMapMode, ResolutionAdaptMode, SpecialCombo};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
 use iced::widget::{
@@ -9,6 +9,7 @@ use iced::{Alignment, Color, Element, Length, window};
 use crate::app::SessionWindowState;
 use crate::message::Message;
 use crate::renderer::VideoCanvasProgram;
+use crate::renderer::pipeline::ViewScaleMode;
 use crate::ui::{icons, theme};
 
 pub fn view_session<'a>(
@@ -29,8 +30,14 @@ pub fn view_session<'a>(
     };
     let codec_short = compact_codec_label(&telemetry.codec_label, telemetry.is_hardware);
     let stats_color = telemetry_color(telemetry.rtt_ms, telemetry.fps);
+    let res_prefix = if telemetry.frame_width > 0 && telemetry.frame_height > 0 {
+        format!("{}x{} · ", telemetry.frame_width, telemetry.frame_height)
+    } else {
+        String::new()
+    };
+    let chroma_suffix = if telemetry.chroma_444 { "·444" } else { "" };
     let ascii_metrics = format!(
-        "{:.1}ms · {:.0}fps · {:.1}M · {codec_short}",
+        "{res_prefix}{:.1}ms · {:.0}fps · {:.1}M · {codec_short}{chroma_suffix}",
         telemetry.rtt_ms, telemetry.fps, telemetry.rx_mbps
     );
 
@@ -39,7 +46,10 @@ pub fn view_session<'a>(
         session_key: state.session_key,
         display_id: state.active_display_id,
         frame,
-        stretch_fill: state.stretch_fill,
+        scale_mode: state.scale_mode,
+        pan: state.pan,
+        scale_factor: state.scale_factor,
+        sharpen_enabled: state.sharpen_enabled,
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -126,19 +136,20 @@ pub fn view_session<'a>(
             "切换画质与码率档位（自动 / 超清 / 均衡 / 低延迟）",
         ));
 
+        let scale_active = state.scale_mode != ViewScaleMode::Fit;
         bar = bar.push(with_tooltip(
             button(
                 row![
                     icons::icon(
                         icons::FIT_SCREEN,
                         13.0,
-                        if state.stretch_fill {
+                        if scale_active {
                             theme::ACCENT_SKY
                         } else {
                             theme::TEXT_SECONDARY
                         }
                     ),
-                    text(if state.stretch_fill { "铺满" } else { "等比" })
+                    text(state.scale_mode.label())
                         .size(12)
                         .wrapping(Wrapping::None),
                 ]
@@ -146,9 +157,74 @@ pub fn view_session<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([5, 8])
-            .style(theme::toolbar_button(state.stretch_fill))
-            .on_press(Message::SessionToggleStretch(window_id)),
-            "切换保持比例 / 拉伸铺满",
+            .style(theme::toolbar_button(scale_active))
+            .on_press(Message::SessionCycleScaleMode(window_id)),
+            "切换视图模式：等比 / 1:1 原寸（中键拖拽或边缘平移）/ 拉伸铺满",
+        ));
+
+        let adapt_active = state.adapt_mode != ResolutionAdaptMode::Native;
+        bar = bar.push(with_tooltip(
+            button(
+                row![
+                    icons::icon(
+                        icons::RESOLUTION,
+                        13.0,
+                        if state.adapt_mode == ResolutionAdaptMode::MatchDisplay {
+                            theme::ACCENT_GREEN
+                        } else if adapt_active {
+                            theme::ACCENT_SKY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text(state.adapt_mode.label())
+                        .size(12)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 8])
+            .style(theme::toolbar_button(adapt_active))
+            .on_press(Message::SessionCycleAdaptMode(window_id)),
+            "分辨率适配：视口适配（被控端高质量预缩放）/ 匹配分辨率（临时切换被控端分辨率，断开自动恢复）/ 远端原画",
+        ));
+
+        bar = bar.push(with_tooltip(
+            button(
+                row![
+                    icons::icon(
+                        icons::SPARKLES,
+                        12.5,
+                        if state.sharpen_enabled {
+                            theme::ACCENT_SKY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text("锐化").size(12).wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 7])
+            .style(theme::toolbar_button(state.sharpen_enabled))
+            .on_press(Message::SessionToggleSharpen(window_id)),
+            "开启/关闭 GPU 自适应锐化（CAS，提升跨分辨率细小文字清晰度）",
+        ));
+
+        let is_444 = state.chroma_mode == ChromaMode::Yuv444;
+        bar = bar.push(with_tooltip(
+            button(
+                text(state.chroma_mode.label())
+                    .size(11.5)
+                    .font(theme::FONT_MONO)
+                    .wrapping(Wrapping::None),
+            )
+            .padding([5, 7])
+            .style(theme::toolbar_button(is_444))
+            .on_press(Message::SessionToggleChromaMode(window_id)),
+            "色度模式：4:2:0 标准 / 4:4:4 锐彩（静止快速无损补帧，消除暗黑界面彩色字体发糊）",
         ));
 
         bar = bar.push(with_tooltip(
@@ -436,6 +512,8 @@ fn compact_codec_label(raw: &str, is_hardware: bool) -> String {
         } else {
             "H264 HW".into()
         }
+    } else if lower.contains("lossless") {
+        "444".into()
     } else if lower.contains("openh264") {
         "H264 SW".into()
     } else if lower.contains("raw") {

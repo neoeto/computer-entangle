@@ -10,11 +10,15 @@ use entangle_identity::{
     DeviceId, DeviceIdentity, compute_pin_proof, sign_session_challenge,
 };
 use entangle_input::ClipboardBridge;
-use entangle_media::{AudioPlayer, DecodedFrame, create_video_decoder};
+use entangle_media::{
+    AudioPlayer, DecodedFrame, FramePixels, VideoDecoder, codec::lossless::LosslessRgbaDecoder,
+    create_video_decoder, supported_video_codecs,
+};
 use entangle_proto::{
-    AuthMethod, BiStreamKind, ControlMessage, DisplayInfo, FileControlRequest, FileControlResponse,
-    HostCapabilities, InputEvent, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset,
-    VideoCodecKind, read_framed, write_framed,
+    AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, FileControlRequest,
+    FileControlResponse, HostCapabilities, InputEvent, MAX_CONTROL_FRAME_BYTES, OsKind,
+    PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, VideoCodecKind, read_framed,
+    write_framed,
 };
 use entangle_transport::{
     EndpointLocator, QuicTransport, TransportConnector, TransportRouteKind, TransportSession,
@@ -33,6 +37,9 @@ pub struct SessionTelemetry {
     pub codec_label: String,
     pub is_hardware: bool,
     pub route: Option<TransportRouteKind>,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub chroma_444: bool,
 }
 
 /// Shared double-buffer slot storing the latest decoded video frame for zero-stall GPU rendering.
@@ -216,9 +223,18 @@ impl ClientSessionHandle {
             .or_else(|| displays.first())
             .map(|d| d.id)
             .unwrap_or(1);
+        let local_codecs = supported_video_codecs();
         let chosen_codec = req
             .preferred_codec
-            .filter(|c| capabilities.supported_video_codecs.contains(c))
+            .filter(|c| {
+                capabilities.supported_video_codecs.contains(c) && local_codecs.contains(c)
+            })
+            .or_else(|| {
+                local_codecs
+                    .iter()
+                    .copied()
+                    .find(|c| capabilities.supported_video_codecs.contains(c))
+            })
             .unwrap_or(VideoCodecKind::H264);
         let _ = ctrl_tx
             .send(ControlMessage::SelectDisplay {
@@ -328,34 +344,81 @@ impl ClientSessionHandle {
                 };
                 bytes_in_window += payload.len() as u64;
 
-                if current_codec != Some(hdr.codec) {
-                    match create_video_decoder(hdr.codec) {
-                        Ok(dec) => {
-                            current_codec = Some(hdr.codec);
-                            let mut tel = v_telemetry.write();
-                            tel.codec_label = dec.backend_name().to_string();
-                            tel.is_hardware = dec.is_hardware();
-                            decoder = Some(dec);
-                        }
-                        Err(e) => {
-                            tracing::warn!("decoder init failed for {:?}: {e}", hdr.codec);
-                            continue;
+                let decoded_result = if hdr.codec == VideoCodecKind::LosslessRgba {
+                    // Decode interleaved 4:4:4 still-frame refinement without resetting primary H.264/H.265 decoder
+                    LosslessRgbaDecoder::decode_frame(
+                        hdr.display_id,
+                        hdr.frame_id,
+                        hdr.width,
+                        hdr.height,
+                        &payload,
+                    )
+                    .map(Some)
+                } else {
+                    if current_codec != Some(hdr.codec) {
+                        match create_video_decoder(hdr.codec) {
+                            Ok(dec) => {
+                                current_codec = Some(hdr.codec);
+                                let mut tel = v_telemetry.write();
+                                tel.codec_label = dec.backend_name().to_string();
+                                tel.is_hardware = dec.is_hardware();
+                                decoder = Some(dec);
+                            }
+                            Err(e) => {
+                                tracing::warn!("decoder init failed for {:?}: {e}", hdr.codec);
+                                continue;
+                            }
                         }
                     }
-                }
 
-                if let Some(dec) = decoder.as_mut() {
-                    match dec.decode(hdr.display_id, hdr.frame_id, hdr.width, hdr.height, &payload) {
-                        Ok(Some(decoded)) => {
-                            frames_in_window += 1;
-                            v_frames.publish(decoded);
+                    if let Some(dec) = decoder.as_mut() {
+                        let res = dec.decode(hdr.display_id, hdr.frame_id, hdr.width, hdr.height, &payload);
+                        // If hardware H.264 decoder fails (e.g. unsupported profile or sandboxed XPC),
+                        // fall back transparently to OpenH264 software decoder.
+                        if res.is_err() && hdr.codec == VideoCodecKind::H264 && dec.is_hardware() {
+                            if let Ok(mut sw) = entangle_media::codec::openh264_codec::OpenH264Decoder::new() {
+                                let sw_res = sw.decode(hdr.display_id, hdr.frame_id, hdr.width, hdr.height, &payload);
+                                {
+                                    let mut tel = v_telemetry.write();
+                                    tel.codec_label = sw.backend_name().to_string();
+                                    tel.is_hardware = false;
+                                }
+                                decoder = Some(Box::new(sw));
+                                sw_res
+                            } else {
+                                res
+                            }
+                        } else {
+                            res
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            let _ = v_ctrl_tx.try_send(ControlMessage::RequestKeyFrame {
-                                display_id: hdr.display_id,
-                            });
+                    } else {
+                        Ok(None)
+                    }
+                };
+
+                match decoded_result {
+                    Ok(Some(decoded)) => {
+                        frames_in_window += 1;
+                        let is_444 = matches!(
+                            decoded.pixels,
+                            FramePixels::Rgba(_) | FramePixels::Yuv444 { .. }
+                        );
+                        {
+                            let mut tel = v_telemetry.write();
+                            tel.frame_width = decoded.width;
+                            tel.frame_height = decoded.height;
+                            tel.chroma_444 = is_444;
+                            if tel.codec_label.is_empty() && hdr.codec == VideoCodecKind::LosslessRgba {
+                                tel.codec_label = "Lossless 4:4:4".into();
+                            }
                         }
+                        v_frames.publish(decoded);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = v_ctrl_tx.try_send(ControlMessage::RequestKeyFrame {
+                            display_id: hdr.display_id,
+                        });
                     }
                 }
 
@@ -461,6 +524,27 @@ impl ClientSessionHandle {
         let _ = self
             .ctrl_tx
             .try_send(ControlMessage::RequestKeyFrame { display_id });
+    }
+
+    pub fn update_viewport(
+        &self,
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+        adapt_mode: ResolutionAdaptMode,
+    ) {
+        let _ = self.ctrl_tx.try_send(ControlMessage::ViewportUpdate {
+            physical_width,
+            physical_height,
+            scale_factor,
+            adapt_mode,
+        });
+    }
+
+    pub fn set_chroma_mode(&self, mode: ChromaMode) {
+        let _ = self
+            .ctrl_tx
+            .try_send(ControlMessage::ChromaModeUpdate { mode });
     }
 
     pub fn set_audio_muted(&self, muted: bool) {

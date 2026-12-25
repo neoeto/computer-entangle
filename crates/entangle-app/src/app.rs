@@ -13,8 +13,8 @@ use entangle_core::{
 use entangle_files::{TransferProgress, default_home_dir, list_dir, list_roots};
 use entangle_identity::{AppConfig, ConfigStore, DeviceIdentity};
 use entangle_proto::{
-    FileControlRequest, FileControlResponse, FileEntry, InputEvent, KeyMapMode, QualityPreset,
-    TransferDirection,
+    ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent, KeyMapMode,
+    QualityPreset, ResolutionAdaptMode, TransferDirection,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::keymap::physical_to_canonical;
 use crate::message::{ConnectedSessionPayload, HomeTab, Message, next_quality_preset};
+use crate::renderer::pipeline::ViewScaleMode;
 use crate::ui::{files, home, session, theme};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -69,12 +70,20 @@ pub enum WindowKind {
     Files(FilesWindowState),
 }
 
+const TOOLBAR_LOGICAL_HEIGHT: f32 = 42.0;
+
 pub struct SessionWindowState {
     pub session_key: u64,
     pub handle: ClientSessionHandle,
     pub active_display_id: u32,
     pub quality: QualityPreset,
-    pub stretch_fill: bool,
+    pub scale_mode: ViewScaleMode,
+    pub pan: (f32, f32),
+    pub adapt_mode: ResolutionAdaptMode,
+    pub chroma_mode: ChromaMode,
+    pub sharpen_enabled: bool,
+    pub logical_size: Size,
+    pub scale_factor: f32,
     pub fullscreen: bool,
     pub audio_muted: bool,
     pub audio_volume: f32,
@@ -82,6 +91,21 @@ pub struct SessionWindowState {
     pub keymap_mode: KeyMapMode,
     pub toolbar_visible: bool,
     pub last_frame_id: u64,
+}
+
+impl SessionWindowState {
+    fn sync_viewport_to_host(&self) {
+        let sf = self.scale_factor.max(0.5);
+        let canvas_h = if self.toolbar_visible {
+            (self.logical_size.height - TOOLBAR_LOGICAL_HEIGHT).max(200.0)
+        } else {
+            self.logical_size.height.max(200.0)
+        };
+        let phys_w = ((self.logical_size.width * sf).round() as u32 & !1).max(320);
+        let phys_h = ((canvas_h * sf).round() as u32 & !1).max(200);
+        self.handle
+            .update_viewport(phys_w, phys_h, sf, self.adapt_mode);
+    }
 }
 
 pub struct FilesWindowState {
@@ -274,7 +298,11 @@ impl EntangleApp {
         Subscription::batch([
             window::close_events().map(Message::WindowClosed),
             iced::event::listen_with(|event, _status, id| match event {
-                Event::Keyboard(_) | Event::Window(window::Event::FileDropped(_)) | Event::Window(window::Event::Unfocused) => {
+                Event::Keyboard(_)
+                | Event::Window(window::Event::FileDropped(_))
+                | Event::Window(window::Event::Unfocused)
+                | Event::Window(window::Event::Resized(_))
+                | Event::Window(window::Event::Rescaled(_)) => {
                     Some(Message::SystemEvent(id, event))
                 }
                 _ => None,
@@ -318,12 +346,19 @@ impl EntangleApp {
                         .or_else(|| displays.first())
                         .map(|d| d.id)
                         .unwrap_or(1);
+                    let default_sf = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
                     let state = SessionWindowState {
                         session_key,
                         handle,
                         active_display_id,
                         quality: QualityPreset::Auto,
-                        stretch_fill: false,
+                        scale_mode: ViewScaleMode::Fit,
+                        pan: (0.5, 0.5),
+                        adapt_mode: ResolutionAdaptMode::ViewportScale,
+                        chroma_mode: ChromaMode::Yuv420,
+                        sharpen_enabled: true,
+                        logical_size: Size::new(1280.0, 780.0),
+                        scale_factor: default_sf,
                         fullscreen: false,
                         audio_muted: !self.config.audio_enabled,
                         audio_volume: 1.0,
@@ -332,7 +367,39 @@ impl EntangleApp {
                         toolbar_visible: true,
                         last_frame_id: 0,
                     };
+                    state.sync_viewport_to_host();
                     self.windows.insert(window_id, WindowKind::Session(state));
+
+                    return Task::batch([
+                        window::size(window_id).map(move |sz| Message::SessionWindowGeometry {
+                            window_id,
+                            size: Some(sz),
+                            scale_factor: None,
+                        }),
+                        window::scale_factor(window_id).map(move |sf| {
+                            Message::SessionWindowGeometry {
+                                window_id,
+                                size: None,
+                                scale_factor: Some(sf),
+                            }
+                        }),
+                    ]);
+                }
+                Task::none()
+            }
+            Message::SessionWindowGeometry {
+                window_id,
+                size,
+                scale_factor,
+            } => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) {
+                    if let Some(sz) = size {
+                        s.logical_size = sz;
+                    }
+                    if let Some(sf) = scale_factor {
+                        s.scale_factor = sf.max(0.5);
+                    }
+                    s.sync_viewport_to_host();
                 }
                 Task::none()
             }
@@ -404,10 +471,18 @@ impl EntangleApp {
                 }
             }
             Message::SystemEvent(window_id, event) => {
-                let Some(WindowKind::Session(sess)) = self.windows.get(&window_id) else {
+                let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
                 match event {
+                    Event::Window(window::Event::Resized(new_size)) => {
+                        sess.logical_size = new_size;
+                        sess.sync_viewport_to_host();
+                    }
+                    Event::Window(window::Event::Rescaled(new_sf)) => {
+                        sess.scale_factor = new_sf.max(0.5);
+                        sess.sync_viewport_to_host();
+                    }
                     Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
                         if let Some(key) = physical_to_canonical(physical_key) {
                             sess.handle.send_input(InputEvent::Key {
@@ -755,9 +830,36 @@ impl EntangleApp {
                 }
                 Task::none()
             }
-            Message::SessionToggleStretch(win_id) => {
+            Message::SessionCycleScaleMode(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.stretch_fill = !s.stretch_fill;
+                    s.scale_mode = s.scale_mode.next();
+                    s.pan = (0.5, 0.5);
+                }
+                Task::none()
+            }
+            Message::SessionSetPan(win_id, pan) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.pan = (pan.0.clamp(0.0, 1.0), pan.1.clamp(0.0, 1.0));
+                }
+                Task::none()
+            }
+            Message::SessionCycleAdaptMode(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.adapt_mode = s.adapt_mode.next();
+                    s.sync_viewport_to_host();
+                }
+                Task::none()
+            }
+            Message::SessionToggleSharpen(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.sharpen_enabled = !s.sharpen_enabled;
+                }
+                Task::none()
+            }
+            Message::SessionToggleChromaMode(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.chroma_mode = s.chroma_mode.toggle();
+                    s.handle.set_chroma_mode(s.chroma_mode);
                 }
                 Task::none()
             }
@@ -812,6 +914,7 @@ impl EntangleApp {
             Message::SessionToggleToolbar(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.toolbar_visible = !s.toolbar_visible;
+                    s.sync_viewport_to_host();
                 }
                 Task::none()
             }

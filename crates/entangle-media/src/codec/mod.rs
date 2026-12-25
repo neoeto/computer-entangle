@@ -3,6 +3,7 @@
 //! - Windows: OpenH264 H.264 (with Media Foundation hardware extension point)
 //! - Universal: RawRgba lossless fallback for debugging / zero-latency LAN testing
 
+pub mod lossless;
 pub mod openh264_codec;
 pub mod raw;
 #[cfg(target_os = "macos")]
@@ -65,6 +66,7 @@ pub fn create_video_encoder(
 ) -> Result<Box<dyn VideoEncoder>, MediaError> {
     match preferred {
         VideoCodecKind::RawRgba => Ok(Box::new(raw::RawRgbaEncoder)),
+        VideoCodecKind::LosslessRgba => Ok(Box::new(lossless::LosslessRgbaEncoder)),
         VideoCodecKind::H265 => {
             #[cfg(target_os = "macos")]
             {
@@ -104,7 +106,14 @@ pub fn create_video_encoder(
 pub fn create_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecoder>, MediaError> {
     match codec {
         VideoCodecKind::RawRgba => Ok(Box::new(raw::RawRgbaDecoder)),
+        VideoCodecKind::LosslessRgba => Ok(Box::new(lossless::LosslessRgbaDecoder)),
         VideoCodecKind::H264 => {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(vt) = videotoolbox::VideoToolboxDecoder::new(VideoCodecKind::H264) {
+                    return Ok(Box::new(vt));
+                }
+            }
             let sw = openh264_codec::OpenH264Decoder::new()?;
             Ok(Box::new(sw))
         }
@@ -127,13 +136,18 @@ pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
     #[cfg(target_os = "macos")]
     {
         vec![
-            VideoCodecKind::H264,
             VideoCodecKind::H265,
+            VideoCodecKind::H264,
+            VideoCodecKind::LosslessRgba,
             VideoCodecKind::RawRgba,
         ]
     }
     #[cfg(not(target_os = "macos"))]
     {
-        vec![VideoCodecKind::H264, VideoCodecKind::RawRgba]
+        vec![
+            VideoCodecKind::H264,
+            VideoCodecKind::LosslessRgba,
+            VideoCodecKind::RawRgba,
+        ]
     }
 }

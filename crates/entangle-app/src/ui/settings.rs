@@ -78,8 +78,9 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                     .width(Length::Fixed(LABEL_WIDTH)),
                 container(
                     row![
-                        codec_btn(VideoCodecKind::H264),
                         codec_btn(VideoCodecKind::H265),
+                        codec_btn(VideoCodecKind::H264),
+                        codec_btn(VideoCodecKind::LosslessRgba),
                         codec_btn(VideoCodecKind::RawRgba),
                     ]
                     .spacing(4)

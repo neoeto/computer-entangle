@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{InputEvent, OsKind, QualityPreset, VideoCodecKind};
+use crate::{ChromaMode, InputEvent, OsKind, QualityPreset, ResolutionAdaptMode, VideoCodecKind};
 
 /// Information about a physical or virtual display on the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,5 +143,20 @@ pub enum ControlMessage {
     },
     Disconnect {
         reason: String,
+    },
+
+    // --- Viewport & Sharpness Negotiation ---
+    ViewportUpdate {
+        /// Controller video canvas width in physical pixels.
+        physical_width: u32,
+        /// Controller video canvas height in physical pixels.
+        physical_height: u32,
+        /// Controller display DPI scale factor (e.g., 2.0 on Retina).
+        scale_factor: f32,
+        /// Desired host resolution adaptation strategy.
+        adapt_mode: ResolutionAdaptMode,
+    },
+    ChromaModeUpdate {
+        mode: ChromaMode,
     },
 }

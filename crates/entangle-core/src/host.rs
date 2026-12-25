@@ -10,13 +10,14 @@ use entangle_identity::{
 };
 use entangle_input::{ClipboardBridge, NativeInputInjector};
 use entangle_media::{
-    AbrController, NativeScreenCapturer, ScreenCapturer, SystemAudioCapturer,
-    create_video_encoder, scale_rgba, supported_video_codecs,
+    AbrController, DisplayModeManager, NativeScreenCapturer, ScreenCapturer, SystemAudioCapturer,
+    codec::lossless::LosslessRgbaEncoder, compute_viewport_target_dims, create_video_encoder,
+    frame_fingerprint, scale_rgba, scale_rgba_to_size, supported_video_codecs,
 };
 use entangle_proto::{
-    AuthMethod, BiStreamKind, ControlMessage, DisplayInfo, HostCapabilities,
-    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset,
-    VideoFrameHeader, read_framed, write_framed,
+    AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, HostCapabilities,
+    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode,
+    VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
 };
 use entangle_transport::{QuicTransport, TransportSession};
 use parking_lot::RwLock;
@@ -479,6 +480,16 @@ async fn handle_incoming_session(
     let _ = events_tx.send(HostEvent::ControllerConnected(ctrl_info.clone()));
 
     // Shared streaming parameters updated dynamically by control commands & ABR
+    #[derive(Debug, Clone, Copy)]
+    struct ControllerViewport {
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+        adapt_mode: ResolutionAdaptMode,
+        updated_at: Option<Instant>,
+    }
+
+    let displays_shared = Arc::new(RwLock::new(displays.clone()));
     let active_display_id = Arc::new(AtomicU32::new(
         displays
             .iter()
@@ -487,13 +498,22 @@ async fn handle_incoming_session(
             .map(|d| d.id)
             .unwrap_or(1),
     ));
-    let target_bitrate_kbps = Arc::new(AtomicU32::new(10_000));
-    let max_fps = Arc::new(AtomicU8::new(30));
+    let target_bitrate_kbps = Arc::new(AtomicU32::new(12_000));
+    let max_fps = Arc::new(AtomicU8::new(60));
     let scale_percent = Arc::new(AtomicU8::new(100));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let audio_streaming_enabled = Arc::new(AtomicBool::new(audio_allowed));
     let preferred_codec_slot = Arc::new(RwLock::new(preferred_codec));
     let quality_preset_slot = Arc::new(RwLock::new(QualityPreset::Auto));
+    let viewport_slot = Arc::new(RwLock::new(ControllerViewport {
+        physical_width: 0,
+        physical_height: 0,
+        scale_factor: 1.0,
+        adapt_mode: ResolutionAdaptMode::ViewportScale,
+        updated_at: None,
+    }));
+    let chroma_mode_slot = Arc::new(RwLock::new(ChromaMode::Yuv420));
+    let display_mode_mgr = Arc::new(parking_lot::Mutex::new(DisplayModeManager::new()));
     let running = Arc::new(AtomicBool::new(true));
 
     // Control outbound channel (for Pong, ClipboardSync, DisplayList)
@@ -531,10 +551,12 @@ async fn handle_incoming_session(
         }
     });
 
-    // Spawn video capture -> encode -> QUIC UniStream pipeline
+    // Spawn video capture -> adapt -> encode -> QUIC UniStream pipeline
     let vid_session = session.clone();
     let vid_running = running.clone();
     let vid_capturer = capturer.clone();
+    let vid_displays = displays_shared.clone();
+    let vid_ctrl_tx = ctrl_out_tx.clone();
     let vid_display = active_display_id.clone();
     let vid_bitrate = target_bitrate_kbps.clone();
     let vid_fps = max_fps.clone();
@@ -542,6 +564,9 @@ async fn handle_incoming_session(
     let vid_force_kf = force_keyframe.clone();
     let vid_codec_slot = preferred_codec_slot.clone();
     let vid_quality_slot = quality_preset_slot.clone();
+    let vid_viewport_slot = viewport_slot.clone();
+    let vid_chroma_slot = chroma_mode_slot.clone();
+    let vid_mode_mgr = display_mode_mgr.clone();
 
     let video_task = tokio::spawn(async move {
         let mut frame_id: u64 = 1;
@@ -550,6 +575,12 @@ async fn handle_incoming_session(
         let mut abr = AbrController::new(*vid_quality_slot.read());
         let mut encoder: Option<Box<dyn entangle_media::VideoEncoder>> = None;
         let mut encoder_codec = *vid_codec_slot.read();
+
+        let mut last_applied_display_match: Option<(u32, u32, u32)> = None;
+        let mut last_fp: u64 = 0;
+        let mut last_dims: (u32, u32) = (0, 0);
+        let mut static_since: Option<Instant> = None;
+        let mut still_refined = false;
 
         while vid_running.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
@@ -571,6 +602,59 @@ async fn handle_incoming_session(
             }
 
             let display_id = vid_display.load(Ordering::Relaxed);
+            let vp = *vid_viewport_slot.read();
+
+            // Stage 2: Optional host OS display resolution matching (debounced 400ms to avoid resize flicker)
+            if vp.adapt_mode == ResolutionAdaptMode::MatchDisplay {
+                let settled = vp
+                    .updated_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(400));
+                if settled && vp.physical_width >= 640 && vp.physical_height >= 400 {
+                    let target_key = (display_id, vp.physical_width, vp.physical_height);
+                    if last_applied_display_match != Some(target_key) {
+                        let mgr = vid_mode_mgr.clone();
+                        let cap_list = vid_capturer.clone();
+                        let switched = tokio::task::spawn_blocking(move || {
+                            let ok = mgr
+                                .lock()
+                                .match_viewport(
+                                    display_id,
+                                    vp.physical_width,
+                                    vp.physical_height,
+                                    vp.scale_factor,
+                                )
+                                .unwrap_or(false);
+                            if ok {
+                                (true, cap_list.list_displays().ok())
+                            } else {
+                                (false, None)
+                            }
+                        })
+                        .await;
+                        last_applied_display_match = Some(target_key);
+                        if let Ok((true, Some(updated_displays))) = switched {
+                            *vid_displays.write() = updated_displays.clone();
+                            let _ = vid_ctrl_tx
+                                .try_send(ControlMessage::DisplayList(updated_displays));
+                            vid_force_kf.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else if last_applied_display_match.take().is_some() {
+                let mgr = vid_mode_mgr.clone();
+                let cap_list = vid_capturer.clone();
+                let updated = tokio::task::spawn_blocking(move || {
+                    mgr.lock().restore_all();
+                    cap_list.list_displays().ok()
+                })
+                .await;
+                if let Ok(Some(updated_displays)) = updated {
+                    *vid_displays.write() = updated_displays.clone();
+                    let _ = vid_ctrl_tx.try_send(ControlMessage::DisplayList(updated_displays));
+                    vid_force_kf.store(true, Ordering::Relaxed);
+                }
+            }
+
             let pts_us = started.elapsed().as_micros() as u64;
             let cap_clone = vid_capturer.clone();
             let captured =
@@ -579,42 +663,152 @@ async fn handle_incoming_session(
 
             if let Ok(Ok(frame)) = captured {
                 let scale = vid_scale.load(Ordering::Relaxed);
-                let bitrate = vid_bitrate.load(Ordering::Relaxed);
-                let fps = vid_fps.load(Ordering::Relaxed).max(5);
+                let chroma_mode = *vid_chroma_slot.read();
+                let quality = *vid_quality_slot.read();
                 let want_codec = *vid_codec_slot.read();
                 let force_kf = vid_force_kf.swap(false, Ordering::Relaxed) || frame_id == 1;
 
-                let (sw, sh, rgba) = scale_rgba(&frame.rgba, frame.width, frame.height, scale);
-
-                if encoder.is_none() || encoder_codec != want_codec {
-                    match create_video_encoder(want_codec, sw, sh, bitrate, fps) {
-                        Ok(enc) => {
-                            encoder_codec = want_codec;
-                            encoder = Some(enc);
-                        }
-                        Err(e) => {
-                            tracing::warn!("video encoder init failed: {e}");
-                        }
+                // Stage 2: High-quality host-side Area downscaling when ViewportScale is active
+                let (sw, sh, rgba) = match vp.adapt_mode {
+                    ResolutionAdaptMode::ViewportScale
+                        if vp.physical_width >= 64 && vp.physical_height >= 64 =>
+                    {
+                        let (tw, th) = compute_viewport_target_dims(
+                            frame.width,
+                            frame.height,
+                            vp.physical_width,
+                            vp.physical_height,
+                            scale,
+                        );
+                        scale_rgba_to_size(&frame.rgba, frame.width, frame.height, tw, th)
                     }
+                    _ => scale_rgba(&frame.rgba, frame.width, frame.height, scale),
+                };
+
+                // Keep ABR bitrate budget proportional to actual encoded resolution (1080p vs 2K vs 4K)
+                if let Some(t) = abr.set_source_dimensions(sw, sh) {
+                    vid_bitrate.store(t.bitrate_kbps, Ordering::Relaxed);
+                    vid_fps.store(t.max_fps, Ordering::Relaxed);
+                    vid_scale.store(t.scale_percent, Ordering::Relaxed);
                 }
 
-                if let Some(enc) = encoder.as_mut() {
-                    enc.set_bitrate_kbps(bitrate);
-                    if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, force_kf) {
-                        let header = VideoFrameHeader {
-                            display_id,
-                            codec: pkt.codec,
-                            frame_id,
-                            pts_us,
-                            width: pkt.width,
-                            height: pkt.height,
-                            is_keyframe: pkt.is_keyframe,
-                            payload_len: pkt.data.len() as u32,
-                        };
-                        frame_id += 1;
-                        if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
-                            break;
+                let bitrate = vid_bitrate.load(Ordering::Relaxed);
+                let fps = vid_fps.load(Ordering::Relaxed).max(5);
+
+                // Stage 3: Fast stillness detection + lossless 4:4:4 still-frame text refinement
+                let fp = frame_fingerprint(&rgba, sw, sh);
+                let frame_changed =
+                    force_kf || fp != last_fp || (sw, sh) != last_dims || frame_id == 1;
+
+                if frame_changed {
+                    last_fp = fp;
+                    last_dims = (sw, sh);
+                    static_since = None;
+                    still_refined = false;
+
+                    if encoder.is_none() || encoder_codec != want_codec {
+                        match create_video_encoder(want_codec, sw, sh, bitrate, fps) {
+                            Ok(enc) => {
+                                encoder_codec = want_codec;
+                                encoder = Some(enc);
+                            }
+                            Err(e) => {
+                                tracing::warn!("video encoder init failed: {e}");
+                            }
                         }
+                    }
+
+                    if let Some(enc) = encoder.as_mut() {
+                        enc.set_bitrate_kbps(bitrate);
+                        if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, force_kf) {
+                            let header = VideoFrameHeader {
+                                display_id,
+                                codec: pkt.codec,
+                                frame_id,
+                                pts_us,
+                                width: pkt.width,
+                                height: pkt.height,
+                                is_keyframe: pkt.is_keyframe,
+                                payload_len: pkt.data.len() as u32,
+                            };
+                            frame_id += 1;
+                            if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let idle_since = *static_since.get_or_insert_with(Instant::now);
+                    let refine_delay = if chroma_mode == ChromaMode::Yuv444 {
+                        Duration::from_millis(140)
+                    } else {
+                        Duration::from_millis(280)
+                    };
+
+                    if !still_refined && idle_since.elapsed() >= refine_delay {
+                        still_refined = true;
+                        let metrics = vid_session.metrics();
+                        let allow_lossless = want_codec != VideoCodecKind::RawRgba
+                            && want_codec != VideoCodecKind::LosslessRgba
+                            && (chroma_mode == ChromaMode::Yuv444
+                                || (quality != QualityPreset::LowLatency && metrics.rtt_ms < 60.0));
+
+                        let mut sent_refined = false;
+                        if allow_lossless {
+                            let max_bytes = if chroma_mode == ChromaMode::Yuv444 {
+                                3_500_000usize
+                            } else {
+                                1_500_000usize
+                            };
+                            let rgba_for_still = rgba.clone();
+                            let encoded_still = tokio::task::spawn_blocking(move || {
+                                LosslessRgbaEncoder::encode_frame(&rgba_for_still, sw, sh)
+                            })
+                            .await;
+                            if let Ok(Ok(pkt)) = encoded_still
+                                && pkt.data.len() <= max_bytes
+                            {
+                                let header = VideoFrameHeader {
+                                    display_id,
+                                    codec: VideoCodecKind::LosslessRgba,
+                                    frame_id,
+                                    pts_us,
+                                    width: pkt.width,
+                                    height: pkt.height,
+                                    is_keyframe: true,
+                                    payload_len: pkt.data.len() as u32,
+                                };
+                                frame_id += 1;
+                                if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
+                                    break;
+                                }
+                                sent_refined = true;
+                            }
+                        }
+
+                        // Fallback on slower WAN links: emit a clean IDR keyframe to sharpen P-frame residue
+                        if !sent_refined && let Some(enc) = encoder.as_mut() {
+                            if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true) {
+                                let header = VideoFrameHeader {
+                                    display_id,
+                                    codec: pkt.codec,
+                                    frame_id,
+                                    pts_us,
+                                    width: pkt.width,
+                                    height: pkt.height,
+                                    is_keyframe: pkt.is_keyframe,
+                                    payload_len: pkt.data.len() as u32,
+                                };
+                                frame_id += 1;
+                                if vid_session.send_video_frame(&header, &pkt.data).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if still_refined {
+                        // Screen is static and already refined -> save CPU & bandwidth while staying responsive
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
                     }
                 }
             }
@@ -730,8 +924,28 @@ async fn handle_incoming_session(
             }
             ControlMessage::Input(ev) => {
                 if let Some(inj) = injector.as_mut() {
-                    let _ = inj.inject(&ev, &displays);
+                    let current_displays = displays_shared.read().clone();
+                    let _ = inj.inject(&ev, &current_displays);
                 }
+            }
+            ControlMessage::ViewportUpdate {
+                physical_width,
+                physical_height,
+                scale_factor,
+                adapt_mode,
+            } => {
+                *viewport_slot.write() = ControllerViewport {
+                    physical_width,
+                    physical_height,
+                    scale_factor,
+                    adapt_mode,
+                    updated_at: Some(Instant::now()),
+                };
+                force_keyframe.store(true, Ordering::Relaxed);
+            }
+            ControlMessage::ChromaModeUpdate { mode } => {
+                *chroma_mode_slot.write() = mode;
+                force_keyframe.store(true, Ordering::Relaxed);
             }
             ControlMessage::ClipboardSync {
                 content_hash,
@@ -760,6 +974,8 @@ async fn handle_incoming_session(
         inj.release_all();
     }
     video_task.abort();
+    // Deterministically restore any temporarily switched host display mode immediately on disconnect
+    display_mode_mgr.lock().restore_all();
     audio_task.abort();
     file_task.abort();
     clipboard_task.abort();
