@@ -500,7 +500,10 @@ mod tests {
         assert_eq!((dw, dh), (50, 50));
         // Column 33 maps into destination column 16 (covers src [32, 34)) with ~50% brightness
         let sample = out[(25 * 50 + 16) * 4];
-        assert!(sample >= 120 && sample <= 135, "expected ~128, got {sample}");
+        assert!(
+            (120..=135).contains(&sample),
+            "expected ~128, got {sample}"
+        );
     }
 
     #[test]

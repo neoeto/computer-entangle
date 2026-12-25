@@ -3,11 +3,15 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $RootDir
 
-$CargoToml = Get-Content -Path "Cargo.toml" -Raw
-if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
-    $Version = $Matches[1]
+if ($env:VERSION -and $env:VERSION.Trim().Length -gt 0) {
+    $Version = $env:VERSION.Trim() -replace '^v', ''
 } else {
-    $Version = "0.1.0"
+    $CargoToml = Get-Content -Path "Cargo.toml" -Raw
+    if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        $Version = "0.1.0"
+    }
 }
 
 $Arch = if ([Environment]::Is64BitOperatingSystem) { "x86_64" } else { "x86" }

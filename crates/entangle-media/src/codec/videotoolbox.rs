@@ -1159,7 +1159,7 @@ impl VideoDecoder for VideoToolboxDecoder {
             let is_param_set = match self.codec {
                 VideoCodecKind::H265 => {
                     let ntype = (nal[0] >> 1) & 0x3F;
-                    matches!(ntype, 32 | 33 | 34)
+                    matches!(ntype, 32..=34)
                 }
                 _ => {
                     let ntype = nal[0] & 0x1F;

@@ -895,22 +895,23 @@ async fn handle_incoming_session(
                     }
                 }
 
-                if !sent_refined && let Some(enc) = encoder.as_mut() {
-                    if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true) {
-                        let header = VideoFrameHeader {
-                            display_id,
-                            codec: pkt.codec,
-                            frame_id,
-                            pts_us,
-                            width: pkt.width,
-                            height: pkt.height,
-                            is_keyframe: pkt.is_keyframe,
-                            payload_len: pkt.data.len() as u32,
-                        };
-                        frame_id += 1;
-                        if vid_tx.blocking_send((header, pkt.data)).is_err() {
-                            break;
-                        }
+                if !sent_refined
+                    && let Some(enc) = encoder.as_mut()
+                    && let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true)
+                {
+                    let header = VideoFrameHeader {
+                        display_id,
+                        codec: pkt.codec,
+                        frame_id,
+                        pts_us,
+                        width: pkt.width,
+                        height: pkt.height,
+                        is_keyframe: pkt.is_keyframe,
+                        payload_len: pkt.data.len() as u32,
+                    };
+                    frame_id += 1;
+                    if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                        break;
                     }
                 }
             }

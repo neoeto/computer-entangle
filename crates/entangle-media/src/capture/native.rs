@@ -66,11 +66,11 @@ impl CaptureStream for NativeCaptureStream {
                 }))
             }
             Err(RecvTimeoutError::Timeout) => {
-                if !self.received_any {
-                    if let Ok(initial) = capture_single_monitor(self.display_id, pts_us) {
-                        self.received_any = true;
-                        return Ok(NextFrame::Frame(initial));
-                    }
+                if !self.received_any
+                    && let Ok(initial) = capture_single_monitor(self.display_id, pts_us)
+                {
+                    self.received_any = true;
+                    return Ok(NextFrame::Frame(initial));
                 }
                 Ok(NextFrame::Timeout)
             }
