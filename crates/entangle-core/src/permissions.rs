@@ -13,21 +13,93 @@ impl PermissionStatus {
 }
 
 #[cfg(target_os = "macos")]
-pub fn check_permissions() -> PermissionStatus {
+mod macos {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        #[cfg(test)]
+        static kCFBooleanFalse: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
-    }
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
     }
 
-    let screen_recording = unsafe { CGPreflightScreenCaptureAccess() };
-    let accessibility = unsafe { AXIsProcessTrusted() };
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+
+    pub fn preflight_screen_recording() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    pub fn request_screen_recording() -> bool {
+        unsafe { CGRequestScreenCaptureAccess() }
+    }
+
+    pub fn is_accessibility_trusted() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    /// Ask macOS TCC to register the current executable in Accessibility and show the system prompt.
+    pub fn request_accessibility(prompt: bool) -> bool {
+        unsafe {
+            let prompt_val = if prompt {
+                kCFBooleanTrue
+            } else {
+                #[cfg(test)]
+                {
+                    kCFBooleanFalse
+                }
+                #[cfg(not(test))]
+                {
+                    return AXIsProcessTrusted();
+                }
+            };
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [prompt_val];
+            let options = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+            );
+            if options.is_null() {
+                return AXIsProcessTrusted();
+            }
+            let trusted = AXIsProcessTrustedWithOptions(options);
+            CFRelease(options);
+            trusted
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_permissions() -> PermissionStatus {
     PermissionStatus {
-        screen_recording,
-        accessibility,
+        screen_recording: macos::preflight_screen_recording(),
+        accessibility: macos::is_accessibility_trusted(),
     }
 }
 
@@ -43,25 +115,32 @@ pub fn check_permissions() -> PermissionStatus {
 pub fn open_screen_recording_settings() {
     #[cfg(target_os = "macos")]
     {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            fn CGRequestScreenCaptureAccess() -> bool;
-        }
-        unsafe {
-            let _ = CGRequestScreenCaptureAccess();
-        }
+        let _ = macos::request_screen_recording();
         let _ = std::process::Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
             .spawn();
     }
 }
 
-/// Open macOS Accessibility Privacy settings pane so the user can allow remote mouse/keyboard control.
+/// Request macOS Accessibility permission (registering the current binary with TCC) and open the Privacy pane.
 pub fn open_accessibility_settings() {
     #[cfg(target_os = "macos")]
     {
+        let _ = macos::request_accessibility(true);
         let _ = std::process::Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .spawn();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessibility_options_ffi_matches_preflight() {
+        let direct = macos::is_accessibility_trusted();
+        let with_opts = macos::request_accessibility(false);
+        assert_eq!(direct, with_opts);
     }
 }

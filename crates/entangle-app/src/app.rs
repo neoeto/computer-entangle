@@ -147,6 +147,7 @@ pub struct EntangleApp {
     pub active_controller: Option<ActiveControllerInfo>,
     pub pending_approval: Option<PendingApprovalInfo>,
     pub permissions: PermissionStatus,
+    last_permission_check: Instant,
     pub wan_status: WanSignalingStatus,
     pub wan_stun_input: String,
     pub discovered_peers: Vec<DiscoveredPeer>,
@@ -238,6 +239,7 @@ impl EntangleApp {
             active_controller: None,
             pending_approval: None,
             permissions: check_permissions(),
+            last_permission_check: Instant::now(),
             wan_status,
             wan_stun_input,
             discovered_peers: Vec::new(),
@@ -294,6 +296,7 @@ impl EntangleApp {
             iced::event::listen_with(|event, _status, id| match event {
                 Event::Keyboard(_)
                 | Event::Window(window::Event::FileDropped(_))
+                | Event::Window(window::Event::Focused)
                 | Event::Window(window::Event::Unfocused)
                 | Event::Window(window::Event::Resized(_))
                 | Event::Window(window::Event::Rescaled(_)) => {
@@ -474,6 +477,12 @@ impl EntangleApp {
                 }
             }
             Message::SystemEvent(window_id, event) => {
+                if matches!(event, Event::Window(window::Event::Focused))
+                    && !self.permissions.all_granted()
+                {
+                    self.permissions = check_permissions();
+                    self.last_permission_check = Instant::now();
+                }
                 let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
@@ -556,6 +565,12 @@ impl EntangleApp {
                 Task::none()
             }
             Message::Tick => {
+                if !self.permissions.all_granted()
+                    && self.last_permission_check.elapsed() >= Duration::from_secs(1)
+                {
+                    self.permissions = check_permissions();
+                    self.last_permission_check = Instant::now();
+                }
                 // Poll mDNS discovered peers & WAN signaling status
                 if let Some(disc) = &self.discovery {
                     self.discovered_peers = disc.snapshot();
@@ -655,14 +670,24 @@ impl EntangleApp {
             }
             Message::RefreshPermissions => {
                 self.permissions = check_permissions();
+                self.last_permission_check = Instant::now();
+                if self.permissions.all_granted() {
+                    self.set_status_banner("系统权限检查已全部通过");
+                } else {
+                    self.set_status_banner("权限仍未生效：若开关已开启请移除旧项后重新添加并重启应用");
+                }
                 Task::none()
             }
             Message::OpenScreenRecordingSettings => {
                 open_screen_recording_settings();
+                self.permissions = check_permissions();
+                self.last_permission_check = Instant::now();
                 Task::none()
             }
             Message::OpenAccessibilitySettings => {
                 open_accessibility_settings();
+                self.permissions = check_permissions();
+                self.last_permission_check = Instant::now();
                 Task::none()
             }
             Message::ConnectAddrChanged(v) => {

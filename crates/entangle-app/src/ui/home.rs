@@ -506,6 +506,15 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
             );
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            perm_col = perm_col.push(
+                text("更新版本后若已开启仍提示未授权，请在系统设置中点「-」移除旧项后重新添加并重启。")
+                    .size(11)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        }
+
         col = col.push(
             container(perm_col)
                 .padding(13)
