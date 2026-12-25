@@ -19,15 +19,14 @@ DMG_STAGING="$DIST_DIR/dmg-staging"
 DMG_NAME="Computer-Entangle-${VERSION}-macos-${TARGET_ARCH}.dmg"
 DMG_PATH="$DIST_DIR/${DMG_NAME}"
 
-CARGO_EXTRA_ARGS=()
-if [[ "${OFFLINE:-0}" == "1" ]]; then
-  CARGO_EXTRA_ARGS+=(--offline)
-fi
-
 build_target() {
   local rust_target="$1"
   echo "==> Building ${APP_NAME} v${VERSION} (${rust_target}, macOS >= ${MACOSX_DEPLOYMENT_TARGET}) in release mode..."
-  cargo build -p entangle-app --release --target "$rust_target" "${CARGO_EXTRA_ARGS[@]}"
+  if [[ "${OFFLINE:-0}" == "1" ]]; then
+    cargo build -p entangle-app --release --target "$rust_target" --offline
+  else
+    cargo build -p entangle-app --release --target "$rust_target"
+  fi
 }
 
 BIN_PATH=""
