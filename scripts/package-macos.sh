@@ -9,28 +9,68 @@ BUNDLE_ID="io.entangle.computer-entangle"
 BIN_NAME="entangle-app"
 RAW_VERSION="${VERSION:-$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)}"
 VERSION="${RAW_VERSION#v}"
-ARCH="$(uname -m)"
+TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
 DMG_STAGING="$DIST_DIR/dmg-staging"
-DMG_NAME="Computer-Entangle-${VERSION}-macos-${ARCH}.dmg"
+DMG_NAME="Computer-Entangle-${VERSION}-macos-${TARGET_ARCH}.dmg"
 DMG_PATH="$DIST_DIR/${DMG_NAME}"
 
-echo "==> Building ${APP_NAME} v${VERSION} (${ARCH}) in release mode..."
+CARGO_EXTRA_ARGS=()
 if [[ "${OFFLINE:-0}" == "1" ]]; then
-  cargo build -p entangle-app --release --offline
-else
-  cargo build -p entangle-app --release
+  CARGO_EXTRA_ARGS+=(--offline)
 fi
 
-echo "==> Assembling macOS .app bundle..."
+build_target() {
+  local rust_target="$1"
+  echo "==> Building ${APP_NAME} v${VERSION} (${rust_target}, macOS >= ${MACOSX_DEPLOYMENT_TARGET}) in release mode..."
+  cargo build -p entangle-app --release --target "$rust_target" "${CARGO_EXTRA_ARGS[@]}"
+}
+
+BIN_PATH=""
+case "$TARGET_ARCH" in
+  arm64|aarch64)
+    TARGET_ARCH="arm64"
+    DMG_NAME="Computer-Entangle-${VERSION}-macos-${TARGET_ARCH}.dmg"
+    DMG_PATH="$DIST_DIR/${DMG_NAME}"
+    build_target "aarch64-apple-darwin"
+    BIN_PATH="target/aarch64-apple-darwin/release/${BIN_NAME}"
+    ;;
+  x86_64|amd64|intel)
+    TARGET_ARCH="x86_64"
+    DMG_NAME="Computer-Entangle-${VERSION}-macos-${TARGET_ARCH}.dmg"
+    DMG_PATH="$DIST_DIR/${DMG_NAME}"
+    build_target "x86_64-apple-darwin"
+    BIN_PATH="target/x86_64-apple-darwin/release/${BIN_NAME}"
+    ;;
+  universal)
+    build_target "aarch64-apple-darwin"
+    build_target "x86_64-apple-darwin"
+    mkdir -p "$DIST_DIR"
+    BIN_PATH="$DIST_DIR/${BIN_NAME}-universal"
+    lipo -create \
+      "target/aarch64-apple-darwin/release/${BIN_NAME}" \
+      "target/x86_64-apple-darwin/release/${BIN_NAME}" \
+      -output "$BIN_PATH"
+    ;;
+  *)
+    echo "Unsupported TARGET_ARCH: ${TARGET_ARCH} (expected arm64, x86_64, or universal)" >&2
+    exit 1
+    ;;
+esac
+
+echo "==> Assembling macOS .app bundle (${TARGET_ARCH})..."
 rm -rf "$APP_DIR" "$DMG_STAGING" "$DMG_PATH"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "target/release/${BIN_NAME}" "$APP_DIR/Contents/MacOS/${BIN_NAME}"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/${BIN_NAME}"
 chmod +x "$APP_DIR/Contents/MacOS/${BIN_NAME}"
+if [[ "$TARGET_ARCH" == "universal" ]]; then
+  rm -f "$BIN_PATH"
+fi
 cp "assets/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -59,7 +99,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>${MACOSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>

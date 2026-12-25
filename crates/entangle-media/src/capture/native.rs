@@ -96,7 +96,7 @@ impl Drop for NativeCaptureStream {
     }
 }
 
-fn capture_single_monitor(display_id: u32, pts_us: u64) -> Result<CapturedFrame, MediaError> {
+pub(crate) fn capture_single_monitor(display_id: u32, pts_us: u64) -> Result<CapturedFrame, MediaError> {
     let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
     let monitor = monitors
         .into_iter()
@@ -172,6 +172,18 @@ impl ScreenCapturer for NativeScreenCapturer {
             .into_iter()
             .find(|m| m.id().ok() == Some(display_id))
             .ok_or(MediaError::DisplayNotFound(display_id))?;
+
+        // On macOS < 12.3 (e.g. macOS 11.7.11 Big Sur), ScreenCaptureKit does not exist.
+        // Use CGDisplayStream + IOSurface for full-speed GPU-backed capture with cursor,
+        // while keeping ScreenCaptureKit untouched on macOS 12.3+ (zero regression).
+        #[cfg(target_os = "macos")]
+        if !crate::macos_compat::supports_screencapturekit() {
+            let raw_w = monitor.width().unwrap_or(1920);
+            let raw_h = monitor.height().unwrap_or(1080);
+            let sf = monitor.scale_factor().unwrap_or(1.0);
+            let (phys_w, phys_h) = normalize_monitor_physical_size(raw_w, raw_h, sf);
+            return super::macos_legacy::open_cg_display_stream(display_id, phys_w, phys_h, max_fps);
+        }
 
         let pool = FrameBufferPool::new(3);
         let options = VideoRecorderOptions::default()

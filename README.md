@@ -66,8 +66,12 @@ cargo run -p entangle-app --release -- --profile client --port 29481
 ### 打包发行版（macOS `.app`/`.dmg` & Windows `.zip`/`.exe`）
 
 ```bash
-# macOS：在 dist/ 下生成带图标与签名的 Computer Entangle.app 和 .dmg 安装镜像
+# macOS（默认按当前架构打包，兼容 macOS 11.0+）：
 ./scripts/package-macos.sh
+
+# 指定架构打包（arm64 / x86_64 Intel / universal 通用包）：
+TARGET_ARCH=x86_64 ./scripts/package-macos.sh
+TARGET_ARCH=universal ./scripts/package-macos.sh
 ```
 
 ```powershell
@@ -75,6 +79,6 @@ cargo run -p entangle-app --release -- --profile client --port 29481
 .\scripts\package-windows.ps1
 ```
 
-> 推送版本标签（如 `git tag v0.1.0 && git push --tags`）后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动构建并发布 macOS `.dmg` 与 Windows `.zip` 发行包。
+> 推送版本标签（如 `git tag v0.1.0 && git push --tags`）后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动构建并发布 macOS（Apple Silicon `arm64` + Intel `x86_64`，最低支持 macOS 11.0）`.dmg` 与 Windows `.zip` 发行包。
 
-> **macOS 提示**：作为被控端使用时，请在「系统设置 → 隐私与安全性」中授予应用 **屏幕录制** 与 **辅助功能** 权限（应用左侧面板提供状态检测与一键跳转按钮）。
+> **macOS 提示**：作为被控端使用时，请在「系统设置 → 隐私与安全性」中授予应用 **屏幕录制** 与 **辅助功能** 权限（应用左侧面板提供状态检测与一键跳转按钮）。macOS 12.3+ 自动使用 `ScreenCaptureKit` 流式采集，macOS 11.x～12.2 自动回退至 `CGDisplayStream` 硬件流式采集（系统内录音频需 macOS 14.2+）。

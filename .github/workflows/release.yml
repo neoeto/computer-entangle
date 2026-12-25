@@ -13,22 +13,36 @@ env:
 
 jobs:
   build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Sync version from tag & package macOS .app and .dmg
+        with:
+          key: macos-${{ matrix.arch }}
+      - name: Sync version from tag & package macOS .app and .dmg (${{ matrix.arch }})
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          echo "Using release version: ${TAG_VERSION}"
+          echo "Using release version: ${TAG_VERSION} (${{ matrix.arch }})"
           sed -i '' -E "s/^version = \"[^\"]+\"/version = \"${TAG_VERSION}\"/" Cargo.toml
           chmod +x scripts/package-macos.sh
-          VERSION="${TAG_VERSION}" ./scripts/package-macos.sh
-      - name: Upload macOS DMG artifact
+          VERSION="${TAG_VERSION}" TARGET_ARCH="${{ matrix.arch }}" ./scripts/package-macos.sh
+      - name: Upload macOS DMG artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: macos-release
+          name: macos-release-${{ matrix.arch }}
           path: dist/*.dmg
 
   build-windows:

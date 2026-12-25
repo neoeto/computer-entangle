@@ -1,6 +1,8 @@
 //! Cross-platform screen capture abstraction + native OS and Mock implementations.
 
 pub mod display_mode;
+#[cfg(target_os = "macos")]
+mod macos_legacy;
 pub mod mock;
 pub mod native;
 

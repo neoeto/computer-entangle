@@ -92,6 +92,14 @@ impl SystemAudioCapturer {
     /// Start capturing system audio loopback (WASAPI loopback on Windows, CoreAudio loopback on macOS)
     /// and send Opus-encoded datagrams into `tx`.
     pub fn start(tx: mpsc::Sender<AudioDatagram>) -> Result<Self, MediaError> {
+        #[cfg(target_os = "macos")]
+        if !crate::macos_compat::supports_coreaudio_process_tap() {
+            let (maj, min, patch) = crate::macos_compat::macos_product_version();
+            return Err(MediaError::Audio(format!(
+                "macOS system audio loopback requires macOS 14.2+ (current: {maj}.{min}.{patch})"
+            )));
+        }
+
         let host = cpal::default_host();
         let device = host
             .default_output_device()
