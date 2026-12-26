@@ -222,11 +222,13 @@ impl FileActionDialog {
 pub struct FilesWindowState {
     pub handle: ClientSessionHandle,
     pub local_dir: PathBuf,
+    pub local_path_input: String,
     pub local_roots: Vec<FileEntry>,
     pub local_entries: Vec<FileEntry>,
     pub local_error: Option<String>,
     pub selected_local: BTreeSet<PathBuf>,
     pub remote_dir: String,
+    pub remote_path_input: String,
     pub remote_roots: Vec<FileEntry>,
     pub remote_entries: Vec<FileEntry>,
     pub remote_error: Option<String>,
@@ -609,16 +611,19 @@ impl EntangleApp {
             } => {
                 if let Some(handle) = self.pending_files.remove(&session_key) {
                     let local_dir = default_home_dir();
+                    let local_path_input = local_dir.to_string_lossy().into_owned();
                     let local_entries = list_dir(&local_dir).unwrap_or_default();
                     let local_roots = list_roots();
                     let state = FilesWindowState {
                         handle: handle.clone(),
                         local_dir,
+                        local_path_input,
                         local_roots,
                         local_entries,
                         local_error: None,
                         selected_local: BTreeSet::new(),
                         remote_dir: String::new(),
+                        remote_path_input: String::new(),
                         remote_roots: Vec::new(),
                         remote_entries: Vec::new(),
                         remote_error: None,
@@ -1631,34 +1636,95 @@ impl EntangleApp {
             // --- File Manager Window ---
             Message::FilesClose(win_id) => window::close(win_id),
             Message::FilesLocalNavigate(win_id, path) => {
-                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id)
-                    && let Ok(entries) = list_dir(&path)
-                {
-                    f.local_dir = path;
-                    f.local_entries = entries;
-                    f.selected_local.clear();
-                    f.local_error = None;
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    match list_dir(&path) {
+                        Ok(entries) => {
+                            f.local_path_input = path.to_string_lossy().into_owned();
+                            f.local_dir = path;
+                            f.local_entries = entries;
+                            f.selected_local.clear();
+                            f.local_error = None;
+                        }
+                        Err(e) => {
+                            f.local_error =
+                                Some(format!("无法打开目录 \"{}\": {e}", path.display()));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesLocalPathInputChanged(win_id, val) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    f.local_path_input = val;
+                }
+                Task::none()
+            }
+            Message::FilesLocalPathSubmit(win_id) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    let raw = f
+                        .local_path_input
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .trim();
+                    if raw.is_empty() {
+                        f.local_path_input = f.local_dir.to_string_lossy().into_owned();
+                        return Task::none();
+                    }
+                    let target = expand_local_path(raw);
+                    match list_dir(&target) {
+                        Ok(entries) => {
+                            f.local_path_input = target.to_string_lossy().into_owned();
+                            f.local_dir = target;
+                            f.local_entries = entries;
+                            f.selected_local.clear();
+                            f.local_error = None;
+                        }
+                        Err(e) => {
+                            f.local_error =
+                                Some(format!("无法打开路径 \"{}\": {e}", target.display()));
+                        }
+                    }
                 }
                 Task::none()
             }
             Message::FilesLocalUp(win_id) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id)
                     && let Some(parent) = f.local_dir.parent().map(|p| p.to_path_buf())
-                    && let Ok(entries) = list_dir(&parent)
                 {
-                    f.local_dir = parent;
-                    f.local_entries = entries;
-                    f.selected_local.clear();
-                    f.local_error = None;
+                    match list_dir(&parent) {
+                        Ok(entries) => {
+                            f.local_path_input = parent.to_string_lossy().into_owned();
+                            f.local_dir = parent;
+                            f.local_entries = entries;
+                            f.selected_local.clear();
+                            f.local_error = None;
+                        }
+                        Err(e) => {
+                            f.local_error =
+                                Some(format!("无法打开上级目录 \"{}\": {e}", parent.display()));
+                        }
+                    }
                 }
                 Task::none()
             }
             Message::FilesLocalRefresh(win_id) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
-                    f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
-                    f.selected_local
-                        .retain(|p| f.local_entries.iter().any(|e| std::path::Path::new(&e.path) == p.as_path()));
-                    f.local_error = None;
+                    f.local_path_input = f.local_dir.to_string_lossy().into_owned();
+                    match list_dir(&f.local_dir) {
+                        Ok(entries) => {
+                            f.local_entries = entries;
+                            f.selected_local.retain(|p| {
+                                f.local_entries
+                                    .iter()
+                                    .any(|e| std::path::Path::new(&e.path) == p.as_path())
+                            });
+                            f.local_error = None;
+                        }
+                        Err(e) => {
+                            f.local_error = Some(format!("刷新目录失败: {e}"));
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -1683,6 +1749,36 @@ impl EntangleApp {
                 Task::none()
             }
             Message::FilesRemoteNavigate(win_id, path) => self.load_remote_dir(win_id, path),
+            Message::FilesRemotePathInputChanged(win_id, val) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    f.remote_path_input = val;
+                }
+                Task::none()
+            }
+            Message::FilesRemotePathSubmit(win_id) => {
+                let target = if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    let raw = f
+                        .remote_path_input
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .trim()
+                        .to_string();
+                    if raw.is_empty() {
+                        f.remote_path_input = f.remote_dir.clone();
+                        None
+                    } else {
+                        Some(raw)
+                    }
+                } else {
+                    None
+                };
+                if let Some(path) = target {
+                    self.load_remote_dir(win_id, path)
+                } else {
+                    Task::none()
+                }
+            }
             Message::FilesRemoteUp(win_id) => {
                 let parent = self.windows.get(&win_id).and_then(|w| match w {
                     WindowKind::Files(f) => parent_remote_path(&f.remote_dir),
@@ -1713,6 +1809,7 @@ impl EntangleApp {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
                     match result {
                         Ok(entries) => {
+                            f.remote_path_input = path.clone();
                             f.remote_dir = path;
                             f.remote_entries = entries;
                             f.selected_remote.clear();
@@ -3390,4 +3487,14 @@ fn parent_remote_path(dir: &str) -> Option<String> {
         return Some(parent.to_string());
     }
     None
+}
+
+fn expand_local_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return default_home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return default_home_dir().join(rest);
+    }
+    PathBuf::from(raw)
 }

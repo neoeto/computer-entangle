@@ -126,9 +126,13 @@ pub enum Message {
     // File Transfer Window controls
     FilesClose(window::Id),
     FilesLocalNavigate(window::Id, PathBuf),
+    FilesLocalPathInputChanged(window::Id, String),
+    FilesLocalPathSubmit(window::Id),
     FilesLocalUp(window::Id),
     FilesLocalRefresh(window::Id),
     FilesRemoteNavigate(window::Id, String),
+    FilesRemotePathInputChanged(window::Id, String),
+    FilesRemotePathSubmit(window::Id),
     FilesRemoteUp(window::Id),
     FilesRemoteRefresh(window::Id),
     FilesRemoteLoaded {

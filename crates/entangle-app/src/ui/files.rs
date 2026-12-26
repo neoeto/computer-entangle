@@ -2,15 +2,20 @@ use std::path::PathBuf;
 
 use entangle_files::TransferStatus;
 use entangle_proto::TransferDirection;
+use iced::widget::text::{Shaping, Wrapping};
+use iced::widget::tooltip::Position;
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, progress_bar, row, rule, scrollable,
-    text, text_input,
+    Column, Row, Space, button, checkbox, column, container, mouse_area, progress_bar, row, rule,
+    scrollable, text, text_input, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, window};
+use iced::{Alignment, Color, Element, Length, mouse, window};
 
 use crate::app::{FileActionDialog, FilesWindowState};
 use crate::message::Message;
 use crate::ui::{icons, theme};
+
+const SIZE_COL_WIDTH: f32 = 72.0;
+const ACTION_COL_WIDTH: f32 = 86.0;
 
 pub fn view_files<'a>(
     window_id: window::Id,
@@ -28,26 +33,39 @@ pub fn view_files<'a>(
             text("文件传输")
                 .size(14)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
             container(
-                text(format!(
-                    "{} ({})",
-                    state.handle.host_name, state.handle.host_device_id
-                ))
-                .size(11.5)
-                .font(theme::FONT_MONO)
-                .color(theme::TEXT_SECONDARY)
+                row![
+                    text(&state.handle.host_name)
+                        .size(11.5)
+                        .font(theme::FONT_MEDIUM)
+                        .color(theme::TEXT_PRIMARY)
+                        .wrapping(Wrapping::None)
+                        .shaping(Shaping::Advanced),
+                    text(format!("({})", state.handle.host_device_id))
+                        .size(11.5)
+                        .font(theme::FONT_MONO)
+                        .color(theme::TEXT_SECONDARY)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
             )
             .padding([3, 9])
             .style(theme::neutral_pill_container),
             Space::new().width(Length::Fill),
             text(shortcut_hint)
                 .size(11)
-                .color(theme::TEXT_MUTED),
+                .color(theme::TEXT_MUTED)
+                .wrapping(Wrapping::None),
             button(
                 row![
                     icons::icon(icons::CLOSE, 13.0, Color::from_rgb(0.99, 0.58, 0.58)),
-                    text("关闭").size(12).font(theme::FONT_SEMIBOLD),
+                    text("关闭")
+                        .size(12)
+                        .font(theme::FONT_SEMIBOLD)
+                        .wrapping(Wrapping::None),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -96,11 +114,17 @@ fn view_local_pane<'a>(
         let path = PathBuf::from(&root.path);
         let is_active = active_root == Some(root.path.as_str());
         roots_row = roots_row.push(
-            button(text(&root.name).size(11.5).font(if is_active {
-                theme::FONT_SEMIBOLD
-            } else {
-                theme::FONT_MEDIUM
-            }))
+            button(
+                text(&root.name)
+                    .size(11.5)
+                    .font(if is_active {
+                        theme::FONT_SEMIBOLD
+                    } else {
+                        theme::FONT_MEDIUM
+                    })
+                    .wrapping(Wrapping::None)
+                    .shaping(Shaping::Advanced),
+            )
             .padding([4, 10])
             .style(theme::chip_button(is_active))
             .on_press(Message::FilesLocalNavigate(window_id, path)),
@@ -115,7 +139,7 @@ fn view_local_pane<'a>(
         button(
             row![
                 icons::icon(icons::FOLDER_PLUS, 12.5, theme::TEXT_SECONDARY),
-                text("新建").size(11.5),
+                text("新建").size(11.5).wrapping(Wrapping::None),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -135,7 +159,7 @@ fn view_local_pane<'a>(
             button(
                 row![
                     icons::icon(icons::EDIT, 12.0, theme::TEXT_SECONDARY),
-                    text("重命名").size(11.5),
+                    text("重命名").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -153,7 +177,9 @@ fn view_local_pane<'a>(
             button(
                 row![
                     icons::icon(icons::TRASH, 12.0, theme::ACCENT_RED),
-                    text(format!("删除({sel_count})")).size(11.5),
+                    text(format!("删除({sel_count})"))
+                        .size(11.5)
+                        .wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -172,7 +198,8 @@ fn view_local_pane<'a>(
                     icons::icon(icons::UPLOAD, 12.0, Color::WHITE),
                     text(format!("批量上传({sel_count})"))
                         .size(11.5)
-                        .font(theme::FONT_MEDIUM),
+                        .font(theme::FONT_MEDIUM)
+                        .wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -200,59 +227,61 @@ fn view_local_pane<'a>(
             let is_checked = state.selected_local.contains(&entry_path);
             let toggle_path = entry_path.clone();
 
-            let (entry_icon, size_str, action_btns): (Element<'_, Message>, String, Element<'_, Message>) =
-                if entry.is_dir {
-                    (
-                        icons::icon(icons::FOLDER, 16.0, theme::ACCENT_AMBER),
-                        "目录".to_string(),
+            let (entry_icon, size_str, action_btns): (
+                Element<'_, Message>,
+                String,
+                Element<'_, Message>,
+            ) = if entry.is_dir {
+                (
+                    icons::icon(icons::FOLDER, 16.0, theme::ACCENT_AMBER),
+                    "目录".to_string(),
+                    button(
                         row![
-                            button(text("打开").size(11).font(theme::FONT_MEDIUM))
-                                .padding([4, 8])
-                                .style(theme::ghost_button)
-                                .on_press(Message::FilesLocalNavigate(
-                                    window_id,
-                                    entry_path.clone()
-                                )),
-                            button(
-                                row![
-                                    icons::icon(icons::UPLOAD, 11.5, Color::WHITE),
-                                    text("传").size(11).font(theme::FONT_MEDIUM),
-                                ]
-                                .spacing(3)
-                                .align_y(Alignment::Center),
-                            )
-                            .padding([4, 8])
-                            .style(theme::primary_button)
-                            .on_press(Message::FilesUpload {
-                                window_id,
-                                local_path: entry_path,
-                            }),
+                            icons::icon(icons::UPLOAD, 12.0, Color::WHITE),
+                            text("上传")
+                                .size(11.5)
+                                .font(theme::FONT_MEDIUM)
+                                .wrapping(Wrapping::None),
                         ]
                         .spacing(4)
-                        .align_y(Alignment::Center)
-                        .into(),
+                        .align_y(Alignment::Center),
                     )
-                } else {
-                    (
-                        icons::icon(icons::FILE, 15.5, theme::ACCENT_SKY),
-                        format_bytes(entry.size),
-                        button(
-                            row![
-                                text("上传").size(11.5).font(theme::FONT_MEDIUM),
-                                icons::icon(icons::UPLOAD, 12.0, Color::WHITE),
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([4, 10])
-                        .style(theme::primary_button)
-                        .on_press(Message::FilesUpload {
-                            window_id,
-                            local_path: entry_path,
-                        })
-                        .into(),
+                    .padding([4, 10])
+                    .style(theme::primary_button)
+                    .on_press(Message::FilesUpload {
+                        window_id,
+                        local_path: entry_path.clone(),
+                    })
+                    .into(),
+                )
+            } else {
+                (
+                    icons::icon(icons::FILE, 15.5, theme::ACCENT_SKY),
+                    format_bytes(entry.size),
+                    button(
+                        row![
+                            icons::icon(icons::UPLOAD, 12.0, Color::WHITE),
+                            text("上传")
+                                .size(11.5)
+                                .font(theme::FONT_MEDIUM)
+                                .wrapping(Wrapping::None),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
                     )
-                };
+                    .padding([4, 10])
+                    .style(theme::primary_button)
+                    .on_press(Message::FilesUpload {
+                        window_id,
+                        local_path: entry_path.clone(),
+                    })
+                    .into(),
+                )
+            };
+
+            let name_cell = clipped_entry_name(&entry.name, entry_icon, entry.is_dir, move || {
+                Message::FilesLocalNavigate(window_id, entry_path.clone())
+            });
 
             list = list.push(
                 container(
@@ -263,19 +292,16 @@ fn view_local_pane<'a>(
                             .on_toggle(move |_| {
                                 Message::FilesToggleSelectLocal(window_id, toggle_path.clone())
                             }),
-                        entry_icon,
-                        text(&entry.name)
-                            .size(13)
-                            .color(theme::TEXT_PRIMARY)
-                            .width(Length::Fill),
+                        name_cell,
                         text(size_str)
                             .size(11.5)
                             .font(theme::FONT_MONO)
                             .color(theme::TEXT_SECONDARY)
-                            .width(Length::Fixed(72.0))
+                            .wrapping(Wrapping::None)
+                            .width(Length::Fixed(SIZE_COL_WIDTH))
                             .align_x(Alignment::End),
                         container(action_btns)
-                            .width(Length::Fixed(98.0))
+                            .width(Length::Fixed(ACTION_COL_WIDTH))
                             .align_x(Alignment::End),
                     ]
                     .spacing(8)
@@ -288,17 +314,40 @@ fn view_local_pane<'a>(
         }
     }
 
+    let path_bar = row![
+        text_input("输入本地路径后按回车跳转 (支持 ~/)", &state.local_path_input)
+            .on_input(move |v| Message::FilesLocalPathInputChanged(window_id, v))
+            .on_submit(Message::FilesLocalPathSubmit(window_id))
+            .size(12)
+            .padding([6, 10])
+            .style(theme::text_input_style)
+            .width(Length::Fill),
+        button(
+            text("前往")
+                .size(11.5)
+                .font(theme::FONT_MEDIUM)
+                .wrapping(Wrapping::None),
+        )
+        .padding([6, 11])
+        .style(theme::secondary_button)
+        .on_press(Message::FilesLocalPathSubmit(window_id)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
     let mut content = column![
         row![
             icons::icon(icons::HARD_DRIVE, 16.0, theme::ACCENT_SKY),
             text("本地文件")
                 .size(15)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
             container(
                 text(state.local_entries.len().to_string())
                     .size(11)
                     .font(theme::FONT_MONO_BOLD)
+                    .wrapping(Wrapping::None),
             )
             .padding([1, 7])
             .style(theme::count_chip_container(false)),
@@ -306,7 +355,7 @@ fn view_local_pane<'a>(
             button(
                 row![
                     icons::icon(icons::ARROW_UP, 12.0, theme::TEXT_SECONDARY),
-                    text("上级").size(11.5),
+                    text("上级").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -317,7 +366,7 @@ fn view_local_pane<'a>(
             button(
                 row![
                     icons::icon(icons::REFRESH, 12.0, theme::TEXT_SECONDARY),
-                    text("刷新").size(11.5),
+                    text("刷新").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -328,15 +377,13 @@ fn view_local_pane<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center),
-        roots_row,
-        container(
-            text(current_path_str)
-                .size(12)
-                .color(theme::TEXT_SECONDARY)
-        )
-        .padding([7, 11])
-        .width(Length::Fill)
-        .style(theme::inset_well_container),
+        scrollable(roots_row)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .style(theme::scrollable_style)
+            .width(Length::Fill),
+        path_bar,
         action_bar,
     ]
     .spacing(8);
@@ -378,11 +425,17 @@ fn view_remote_pane<'a>(
     for root in &state.remote_roots {
         let is_active = active_root == Some(root.path.as_str());
         roots_row = roots_row.push(
-            button(text(&root.name).size(11.5).font(if is_active {
-                theme::FONT_SEMIBOLD
-            } else {
-                theme::FONT_MEDIUM
-            }))
+            button(
+                text(&root.name)
+                    .size(11.5)
+                    .font(if is_active {
+                        theme::FONT_SEMIBOLD
+                    } else {
+                        theme::FONT_MEDIUM
+                    })
+                    .wrapping(Wrapping::None)
+                    .shaping(Shaping::Advanced),
+            )
             .padding([4, 10])
             .style(theme::chip_button(is_active))
             .on_press(Message::FilesRemoteNavigate(window_id, root.path.clone())),
@@ -397,7 +450,7 @@ fn view_remote_pane<'a>(
         button(
             row![
                 icons::icon(icons::FOLDER_PLUS, 12.5, theme::TEXT_SECONDARY),
-                text("新建").size(11.5),
+                text("新建").size(11.5).wrapping(Wrapping::None),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -417,7 +470,7 @@ fn view_remote_pane<'a>(
             button(
                 row![
                     icons::icon(icons::EDIT, 12.0, theme::TEXT_SECONDARY),
-                    text("重命名").size(11.5),
+                    text("重命名").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -435,7 +488,9 @@ fn view_remote_pane<'a>(
             button(
                 row![
                     icons::icon(icons::TRASH, 12.0, theme::ACCENT_RED),
-                    text(format!("删除({sel_count})")).size(11.5),
+                    text(format!("删除({sel_count})"))
+                        .size(11.5)
+                        .wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -454,7 +509,8 @@ fn view_remote_pane<'a>(
                     icons::icon(icons::DOWNLOAD, 12.0, Color::WHITE),
                     text(format!("批量下载({sel_count})"))
                         .size(11.5)
-                        .font(theme::FONT_MEDIUM),
+                        .font(theme::FONT_MEDIUM)
+                        .wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -485,57 +541,63 @@ fn view_remote_pane<'a>(
     for (idx, entry) in state.remote_entries.iter().enumerate() {
         let is_checked = state.selected_remote.contains(&entry.path);
         let toggle_path = entry.path.clone();
+        let nav_path = entry.path.clone();
 
-        let (entry_icon, size_str, action_btns): (Element<'_, Message>, String, Element<'_, Message>) =
-            if entry.is_dir {
-                (
-                    icons::icon(icons::FOLDER, 16.0, theme::ACCENT_AMBER),
-                    "目录".to_string(),
+        let (entry_icon, size_str, action_btns): (
+            Element<'_, Message>,
+            String,
+            Element<'_, Message>,
+        ) = if entry.is_dir {
+            (
+                icons::icon(icons::FOLDER, 16.0, theme::ACCENT_AMBER),
+                "目录".to_string(),
+                button(
                     row![
-                        button(text("打开").size(11).font(theme::FONT_MEDIUM))
-                            .padding([4, 8])
-                            .style(theme::ghost_button)
-                            .on_press(Message::FilesRemoteNavigate(window_id, entry.path.clone())),
-                        button(
-                            row![
-                                icons::icon(icons::DOWNLOAD, 11.5, Color::WHITE),
-                                text("下").size(11).font(theme::FONT_MEDIUM),
-                            ]
-                            .spacing(3)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([4, 8])
-                        .style(theme::primary_button)
-                        .on_press(Message::FilesDownload {
-                            window_id,
-                            remote_entry: entry.clone(),
-                        }),
+                        icons::icon(icons::DOWNLOAD, 12.0, Color::WHITE),
+                        text("下载")
+                            .size(11.5)
+                            .font(theme::FONT_MEDIUM)
+                            .wrapping(Wrapping::None),
                     ]
                     .spacing(4)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    .align_y(Alignment::Center),
                 )
-            } else {
-                (
-                    icons::icon(icons::FILE, 15.5, theme::ACCENT_SKY),
-                    format_bytes(entry.size),
-                    button(
-                        row![
-                            text("下载").size(11.5).font(theme::FONT_MEDIUM),
-                            icons::icon(icons::DOWNLOAD, 12.0, Color::WHITE),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([4, 10])
-                    .style(theme::primary_button)
-                    .on_press(Message::FilesDownload {
-                        window_id,
-                        remote_entry: entry.clone(),
-                    })
-                    .into(),
+                .padding([4, 10])
+                .style(theme::primary_button)
+                .on_press(Message::FilesDownload {
+                    window_id,
+                    remote_entry: entry.clone(),
+                })
+                .into(),
+            )
+        } else {
+            (
+                icons::icon(icons::FILE, 15.5, theme::ACCENT_SKY),
+                format_bytes(entry.size),
+                button(
+                    row![
+                        icons::icon(icons::DOWNLOAD, 12.0, Color::WHITE),
+                        text("下载")
+                            .size(11.5)
+                            .font(theme::FONT_MEDIUM)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 )
-            };
+                .padding([4, 10])
+                .style(theme::primary_button)
+                .on_press(Message::FilesDownload {
+                    window_id,
+                    remote_entry: entry.clone(),
+                })
+                .into(),
+            )
+        };
+
+        let name_cell = clipped_entry_name(&entry.name, entry_icon, entry.is_dir, move || {
+            Message::FilesRemoteNavigate(window_id, nav_path.clone())
+        });
 
         list = list.push(
             container(
@@ -546,19 +608,16 @@ fn view_remote_pane<'a>(
                         .on_toggle(move |_| {
                             Message::FilesToggleSelectRemote(window_id, toggle_path.clone())
                         }),
-                    entry_icon,
-                    text(&entry.name)
-                        .size(13)
-                        .color(theme::TEXT_PRIMARY)
-                        .width(Length::Fill),
+                    name_cell,
                     text(size_str)
                         .size(11.5)
                         .font(theme::FONT_MONO)
                         .color(theme::TEXT_SECONDARY)
-                        .width(Length::Fixed(72.0))
+                        .wrapping(Wrapping::None)
+                        .width(Length::Fixed(SIZE_COL_WIDTH))
                         .align_x(Alignment::End),
                     container(action_btns)
-                        .width(Length::Fixed(98.0))
+                        .width(Length::Fixed(ACTION_COL_WIDTH))
                         .align_x(Alignment::End),
                 ]
                 .spacing(8)
@@ -570,17 +629,49 @@ fn view_remote_pane<'a>(
         );
     }
 
+    let remote_placeholder = if state.remote_dir.is_empty() {
+        "正在读取远端目录..."
+    } else {
+        "输入远端路径后按回车跳转 (支持 ~/)"
+    };
+    let path_bar = row![
+        text_input(remote_placeholder, &state.remote_path_input)
+            .on_input(move |v| Message::FilesRemotePathInputChanged(window_id, v))
+            .on_submit(Message::FilesRemotePathSubmit(window_id))
+            .size(12)
+            .padding([6, 10])
+            .style(theme::text_input_style)
+            .width(Length::Fill),
+        button(
+            text("前往")
+                .size(11.5)
+                .font(theme::FONT_MEDIUM)
+                .wrapping(Wrapping::None),
+        )
+        .padding([6, 11])
+        .style(theme::secondary_button)
+        .on_press(Message::FilesRemotePathSubmit(window_id)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
     let mut content = column![
         row![
             icons::icon(icons::GLOBE, 16.0, theme::ACCENT_CYAN),
-            text(format!("远端文件 ({})", state.handle.host_name))
-                .size(15)
-                .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY),
+            container(
+                text(format!("远端文件 ({})", state.handle.host_name))
+                    .size(15)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(theme::TEXT_PRIMARY)
+                    .wrapping(Wrapping::None)
+                    .shaping(Shaping::Advanced),
+            )
+            .clip(true),
             container(
                 text(state.remote_entries.len().to_string())
                     .size(11)
                     .font(theme::FONT_MONO_BOLD)
+                    .wrapping(Wrapping::None),
             )
             .padding([1, 7])
             .style(theme::count_chip_container(false)),
@@ -588,7 +679,7 @@ fn view_remote_pane<'a>(
             button(
                 row![
                     icons::icon(icons::ARROW_UP, 12.0, theme::TEXT_SECONDARY),
-                    text("上级").size(11.5),
+                    text("上级").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -599,7 +690,7 @@ fn view_remote_pane<'a>(
             button(
                 row![
                     icons::icon(icons::REFRESH, 12.0, theme::TEXT_SECONDARY),
-                    text("刷新").size(11.5),
+                    text("刷新").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -610,19 +701,13 @@ fn view_remote_pane<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center),
-        roots_row,
-        container(
-            text(if state.remote_dir.is_empty() {
-                "正在读取远端目录..."
-            } else {
-                state.remote_dir.as_str()
-            })
-            .size(12)
-            .color(theme::TEXT_SECONDARY)
-        )
-        .padding([7, 11])
-        .width(Length::Fill)
-        .style(theme::inset_well_container),
+        scrollable(roots_row)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .style(theme::scrollable_style)
+            .width(Length::Fill),
+        path_bar,
         action_bar,
     ]
     .spacing(8);
@@ -654,6 +739,60 @@ fn view_remote_pane<'a>(
         .into()
 }
 
+/// Render an icon + clipped single-line filename cell that never bleeds into the size/action
+/// columns, uses full `Shaping::Advanced` for CJK/Unicode, supports single-click navigation for
+/// directories, and reveals the complete name in a hover tooltip when long.
+fn clipped_entry_name<'a>(
+    name: &'a str,
+    icon: Element<'a, Message>,
+    is_dir: bool,
+    on_open: impl Fn() -> Message,
+) -> Element<'a, Message> {
+    let label = container(
+        text(name)
+            .size(13)
+            .color(theme::TEXT_PRIMARY)
+            .wrapping(Wrapping::None)
+            .shaping(Shaping::Advanced),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    let name_with_tip: Element<'a, Message> = if name.chars().count() > 16 {
+        tooltip(
+            label,
+            container(
+                text(name)
+                    .size(11.5)
+                    .color(theme::TEXT_PRIMARY)
+                    .shaping(Shaping::Advanced),
+            )
+            .max_width(420.0)
+            .padding([5, 9])
+            .style(theme::tooltip_container),
+            Position::Top,
+        )
+        .gap(4)
+        .into()
+    } else {
+        label.into()
+    };
+
+    let content = row![icon, name_with_tip]
+        .spacing(8)
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+
+    if is_dir {
+        mouse_area(content)
+            .on_press(on_open())
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    } else {
+        content.into()
+    }
+}
+
 fn view_inline_dialog<'a>(
     window_id: window::Id,
     dialog: &'a FileActionDialog,
@@ -669,11 +808,16 @@ fn view_inline_dialog<'a>(
                     .padding([5, 9])
                     .style(theme::text_input_style)
                     .width(Length::Fill),
-                button(text("创建").size(11.5).font(theme::FONT_MEDIUM))
-                    .padding([5, 11])
-                    .style(theme::primary_button)
-                    .on_press(Message::FilesDialogConfirm(window_id)),
-                button(text("取消").size(11.5))
+                button(
+                    text("创建")
+                        .size(11.5)
+                        .font(theme::FONT_MEDIUM)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([5, 11])
+                .style(theme::primary_button)
+                .on_press(Message::FilesDialogConfirm(window_id)),
+                button(text("取消").size(11.5).wrapping(Wrapping::None))
                     .padding([5, 9])
                     .style(theme::secondary_button)
                     .on_press(Message::FilesDialogCancel(window_id)),
@@ -695,11 +839,16 @@ fn view_inline_dialog<'a>(
                     .padding([5, 9])
                     .style(theme::text_input_style)
                     .width(Length::Fill),
-                button(text("重命名").size(11.5).font(theme::FONT_MEDIUM))
-                    .padding([5, 11])
-                    .style(theme::primary_button)
-                    .on_press(Message::FilesDialogConfirm(window_id)),
-                button(text("取消").size(11.5))
+                button(
+                    text("重命名")
+                        .size(11.5)
+                        .font(theme::FONT_MEDIUM)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([5, 11])
+                .style(theme::primary_button)
+                .on_press(Message::FilesDialogConfirm(window_id)),
+                button(text("取消").size(11.5).wrapping(Wrapping::None))
                     .padding([5, 9])
                     .style(theme::secondary_button)
                     .on_press(Message::FilesDialogCancel(window_id)),
@@ -723,12 +872,18 @@ fn view_inline_dialog<'a>(
                     text(summary)
                         .size(12)
                         .color(Color::from_rgb(0.99, 0.78, 0.78))
+                        .shaping(Shaping::Advanced)
                         .width(Length::Fill),
-                    button(text("确认删除").size(11.5).font(theme::FONT_SEMIBOLD))
-                        .padding([5, 11])
-                        .style(theme::danger_button)
-                        .on_press(Message::FilesDialogConfirm(window_id)),
-                    button(text("取消").size(11.5))
+                    button(
+                        text("确认删除")
+                            .size(11.5)
+                            .font(theme::FONT_SEMIBOLD)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([5, 11])
+                    .style(theme::danger_button)
+                    .on_press(Message::FilesDialogConfirm(window_id)),
+                    button(text("取消").size(11.5).wrapping(Wrapping::None))
                         .padding([5, 9])
                         .style(theme::secondary_button)
                         .on_press(Message::FilesDialogCancel(window_id)),
@@ -748,7 +903,10 @@ fn error_alert<'a>(err: &'a str) -> Element<'a, Message> {
     container(
         row![
             icons::icon(icons::ALERT_TRIANGLE, 14.0, theme::ACCENT_RED),
-            text(err).size(12).color(Color::from_rgb(0.99, 0.72, 0.72)),
+            text(err)
+                .size(12)
+                .color(Color::from_rgb(0.99, 0.72, 0.72))
+                .shaping(Shaping::Advanced),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -767,7 +925,7 @@ fn view_transfer_queue<'a>(
     if state.transfers.is_empty() {
         rows = rows.push(
             container(
-                text("暂无文件传输任务。支持勾选批量传输、文件夹递归上传/下载，以及拖拽文件或目录直接上传。")
+                text("暂无文件传输任务。支持点击进入目录、地址栏回车跳转、勾选批量传输及拖拽上传。")
                     .size(12.5)
                     .color(theme::TEXT_MUTED),
             )
@@ -818,25 +976,40 @@ fn view_transfer_queue<'a>(
                     .size(11.5)
                     .font(theme::FONT_MONO)
                     .color(status_color)
+                    .wrapping(Wrapping::None)
                     .width(Length::Fixed(185.0))
                     .align_x(Alignment::End)
             } else {
                 text(status_str)
                     .size(11.5)
                     .color(status_color)
+                    .wrapping(Wrapping::None)
+                    .shaping(Shaping::Advanced)
                     .width(Length::Fixed(185.0))
                     .align_x(Alignment::End)
             };
 
-            let mut item_row = row![
-                container(text(dir_label).size(11).font(theme::FONT_SEMIBOLD))
-                    .padding([2, 8])
-                    .style(theme::badge_container(dir_color)),
+            let file_name_cell = container(
                 text(&task.file_name)
                     .size(12.5)
                     .font(theme::FONT_MEDIUM)
                     .color(theme::TEXT_PRIMARY)
-                    .width(Length::FillPortion(2)),
+                    .wrapping(Wrapping::None)
+                    .shaping(Shaping::Advanced),
+            )
+            .width(Length::FillPortion(2))
+            .clip(true);
+
+            let mut item_row = row![
+                container(
+                    text(dir_label)
+                        .size(11)
+                        .font(theme::FONT_SEMIBOLD)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([2, 8])
+                .style(theme::badge_container(dir_color)),
+                file_name_cell,
                 progress_bar(0.0..=1.0, pct)
                     .girth(6.0)
                     .length(Length::FillPortion(3))
@@ -848,10 +1021,15 @@ fn view_transfer_queue<'a>(
 
             if task.status == TransferStatus::Running {
                 item_row = item_row.push(
-                    button(text("取消").size(11).font(theme::FONT_MEDIUM))
-                        .padding([3, 10])
-                        .style(theme::danger_ghost_button)
-                        .on_press(Message::FilesCancelTransfer(window_id, task.transfer_id)),
+                    button(
+                        text("取消")
+                            .size(11)
+                            .font(theme::FONT_MEDIUM)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([3, 10])
+                    .style(theme::danger_ghost_button)
+                    .on_press(Message::FilesCancelTransfer(window_id, task.transfer_id)),
                 );
             }
             rows = rows.push(
@@ -869,11 +1047,13 @@ fn view_transfer_queue<'a>(
                 text("传输队列")
                     .size(14.5)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(theme::TEXT_PRIMARY)
+                    .wrapping(Wrapping::None),
                 container(
                     text(state.transfers.len().to_string())
                         .size(11)
                         .font(theme::FONT_MONO_BOLD)
+                        .wrapping(Wrapping::None),
                 )
                 .padding([1, 7])
                 .style(theme::count_chip_container(!state.transfers.is_empty())),
@@ -881,7 +1061,8 @@ fn view_transfer_queue<'a>(
                 icons::icon(icons::SHIELD_CHECK, 13.5, theme::TEXT_MUTED),
                 text("BLAKE3 校验 · 断点续传 · 支持文件夹递归")
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::TEXT_MUTED)
+                    .wrapping(Wrapping::None),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -907,16 +1088,19 @@ fn table_header<'a>(all_selected: bool, on_toggle_all: Message) -> Element<'a, M
         text("名称")
             .size(11.5)
             .color(theme::TEXT_MUTED)
+            .wrapping(Wrapping::None)
             .width(Length::Fill),
         text("大小")
             .size(11.5)
             .color(theme::TEXT_MUTED)
-            .width(Length::Fixed(72.0))
+            .wrapping(Wrapping::None)
+            .width(Length::Fixed(SIZE_COL_WIDTH))
             .align_x(Alignment::End),
         text("操作")
             .size(11.5)
             .color(theme::TEXT_MUTED)
-            .width(Length::Fixed(98.0))
+            .wrapping(Wrapping::None)
+            .width(Length::Fixed(ACTION_COL_WIDTH))
             .align_x(Alignment::End),
     ]
     .spacing(8)

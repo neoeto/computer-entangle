@@ -112,7 +112,17 @@ pub fn handle_file_control_request(req: FileControlRequest) -> FileControlRespon
     match req {
         FileControlRequest::ListRoots => FileControlResponse::Roots(list_roots()),
         FileControlRequest::ListDir { path } => {
-            let p = PathBuf::from(&path);
+            let trimmed = path.trim();
+            let p = if trimmed == "~" {
+                default_home_dir()
+            } else if let Some(rest) = trimmed
+                .strip_prefix("~/")
+                .or_else(|| trimmed.strip_prefix("~\\"))
+            {
+                default_home_dir().join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            };
             match list_dir(&p) {
                 Ok(entries) => FileControlResponse::DirEntries {
                     path: p.to_string_lossy().into_owned(),
