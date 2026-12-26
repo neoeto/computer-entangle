@@ -9,7 +9,17 @@ set -euo pipefail
 OUT_DIR="${1:-/tmp/entangle-signing-cert}"
 CERT_CN="${CERT_CN:-Computer Entangle Self-Signed}"
 CERT_DAYS="${CERT_DAYS:-3650}"
-CERT_PASSWORD="${CERT_PASSWORD:-$(openssl rand -base64 24 | tr -d '/+=')}"
+
+# Prefer Apple's built-in /usr/bin/openssl (LibreSSL) so the exported .p12 uses
+# PKCS#12 ciphers natively accepted by macOS `security import` (Homebrew OpenSSL 3/4
+# defaults to PBES2/AES-256-CBC which `security import` rejects as "wrong passphrase").
+if [[ -x "/usr/bin/openssl" ]]; then
+  OPENSSL_BIN="/usr/bin/openssl"
+else
+  OPENSSL_BIN="openssl"
+fi
+
+CERT_PASSWORD="${CERT_PASSWORD:-$("$OPENSSL_BIN" rand -base64 24 | tr -d '/+=')}"
 
 mkdir -p "$OUT_DIR"
 chmod 700 "$OUT_DIR"
@@ -37,13 +47,13 @@ subjectKeyIdentifier = hash
 EOF
 
 echo "==> Generating 10-year self-signed code-signing certificate (${CERT_CN})..."
-openssl req -x509 -newkey rsa:2048 -nodes \
+"$OPENSSL_BIN" req -x509 -newkey rsa:2048 -nodes \
   -keyout "$KEY_FILE" \
   -out "$CRT_FILE" \
   -days "$CERT_DAYS" \
   -config "$CONF_FILE"
 
-openssl pkcs12 -export \
+"$OPENSSL_BIN" pkcs12 -export \
   -inkey "$KEY_FILE" \
   -in "$CRT_FILE" \
   -out "$P12_FILE" \
@@ -54,7 +64,7 @@ base64 -i "$P12_FILE" | tr -d '\r\n' > "$B64_FILE"
 rm -f "$KEY_FILE" "$CONF_FILE"
 chmod 600 "$P12_FILE" "$B64_FILE"
 
-SHA1_FP="$(openssl x509 -in "$CRT_FILE" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g')"
+SHA1_FP="$("$OPENSSL_BIN" x509 -in "$CRT_FILE" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g')"
 
 echo ""
 echo "==> Done! Files generated in: ${OUT_DIR}"
