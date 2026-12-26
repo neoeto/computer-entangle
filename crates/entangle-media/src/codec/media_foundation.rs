@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use entangle_proto::VideoCodecKind;
 use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
@@ -190,43 +191,45 @@ fn unlock_async_if_needed(mft: &IMFTransform) -> bool {
     is_async
 }
 
-fn wait_async_event(
-    event_gen: &IMFMediaEventGenerator,
-    want_input: bool,
-    max_polls: usize,
-) -> Option<i32> {
-    for _ in 0..max_polls {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncMftEvent {
+    NeedInput,
+    HaveOutput,
+    Timeout,
+    Error(i32),
+}
+
+/// Poll an asynchronous Media Foundation Transform without ever blocking indefinitely or
+/// discarding `METransformNeedInput` / `METransformHaveOutput` tokens.
+///
+/// Intel QuickSync hardware MFTs routinely emit `METransformNeedInput` immediately after
+/// `ProcessInput` (before `METransformHaveOutput`), so both event types must always be
+/// returned to the caller instead of silently dropped.
+fn poll_async_event(event_gen: &IMFMediaEventGenerator, deadline: Instant) -> AsyncMftEvent {
+    loop {
         match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
             Ok(ev) => {
                 if let Ok(ev_type) = unsafe { ev.GetType() } {
                     let code = ev_type as i32;
                     if code == METransformHaveOutput.0 {
-                        return Some(METransformHaveOutput.0);
+                        return AsyncMftEvent::HaveOutput;
                     }
-                    if want_input && code == METransformNeedInput.0 {
-                        return Some(METransformNeedInput.0);
+                    if code == METransformNeedInput.0 {
+                        return AsyncMftEvent::NeedInput;
                     }
+                    // Ignore informational events (e.g. METransformMarker) and keep polling
+                    continue;
                 }
             }
             Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                // Blocking wait briefly for hardware MFT completion
-                if let Ok(ev) = unsafe { event_gen.GetEvent(windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
-                    && let Ok(ev_type) = unsafe { ev.GetType() }
-                {
-                    let code = ev_type as i32;
-                    if code == METransformHaveOutput.0
-                        || (want_input && code == METransformNeedInput.0)
-                    {
-                        return Some(code);
-                    }
-                } else {
-                    break;
+                if Instant::now() >= deadline {
+                    return AsyncMftEvent::Timeout;
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            Err(_) => break,
+            Err(e) => return AsyncMftEvent::Error(e.code().0),
         }
     }
-    None
 }
 
 fn pull_mft_output_sample(
@@ -302,6 +305,8 @@ struct MftEncoderSession {
     width: u32,
     height: u32,
     frame_index: u64,
+    frames_output: u64,
+    consecutive_empty: u32,
     pending_need_input: usize,
 }
 
@@ -422,32 +427,43 @@ impl MftEncoderSession {
                 .map_err(|e| MediaError::Codec(format!("SetOutputType failed: {e}")))?;
         }
 
-        // 2. Configure NV12 input media type
-        let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
-            .map_err(|e| MediaError::Codec(format!("MFCreateMediaType(in) failed: {e}")))?;
-        unsafe {
-            in_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| MediaError::Codec(e.to_string()))?;
-            in_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-                .map_err(|e| MediaError::Codec(e.to_string()))?;
-            in_type
-                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .map_err(|e| MediaError::Codec(e.to_string()))?;
-            in_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
-                .map_err(|e| MediaError::Codec(e.to_string()))?;
-            in_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
-                .map_err(|e| MediaError::Codec(e.to_string()))?;
-            in_type
-                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
-                .map_err(|e| MediaError::Codec(e.to_string()))?;
-            let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
-            let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
-            mft.SetInputType(0, &in_type, 0)
+        // 2. Configure NV12 input media type (retry with minimal attributes if a GPU driver
+        // rejects explicit stride / BT.709 colorimetry metadata on SetInputType).
+        let build_in_type = |with_color_meta: bool| -> Result<IMFMediaType, MediaError> {
+            let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
+                .map_err(|e| MediaError::Codec(format!("MFCreateMediaType(in) failed: {e}")))?;
+            unsafe {
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| MediaError::Codec(e.to_string()))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                    .map_err(|e| MediaError::Codec(e.to_string()))?;
+                in_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .map_err(|e| MediaError::Codec(e.to_string()))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+                    .map_err(|e| MediaError::Codec(e.to_string()))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
+                    .map_err(|e| MediaError::Codec(e.to_string()))?;
+                in_type
+                    .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+                    .map_err(|e| MediaError::Codec(e.to_string()))?;
+                if with_color_meta {
+                    let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+                    let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                    let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                }
+            }
+            Ok(in_type)
+        };
+
+        let in_type_full = build_in_type(true)?;
+        if unsafe { mft.SetInputType(0, &in_type_full, 0) }.is_err() {
+            let in_type_min = build_in_type(false)?;
+            unsafe { mft.SetInputType(0, &in_type_min, 0) }
                 .map_err(|e| MediaError::Codec(format!("SetInputType(NV12) failed: {e}")))?;
         }
 
@@ -482,32 +498,38 @@ impl MftEncoderSession {
             width,
             height,
             frame_index: 0,
+            frames_output: 0,
+            consecutive_empty: 0,
             pending_need_input: 0,
         })
     }
 
-    fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
-        if let Some(api) = &self.codec_api {
-            let bps = variant_u32(bitrate_kbps.saturating_mul(1_000));
-            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bps) };
+    fn refresh_output_stream_info(&mut self) {
+        if let Ok(mt) = unsafe { self.mft.GetOutputAvailableType(0, 0) } {
+            let _ = unsafe { self.mft.SetOutputType(0, &mt, 0) };
+        }
+        if let Ok(info) = unsafe { self.mft.GetOutputStreamInfo(0) } {
+            self.provides_samples = (info.dwFlags
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
+                != 0;
+            if info.cbSize > 0 {
+                self.min_output_bytes = info.cbSize.max(self.width * self.height);
+            }
         }
     }
 
-    fn encode_nv12(
-        &mut self,
-        codec: VideoCodecKind,
-        y: &[u8],
-        uv: &[u8],
-        fps: u8,
-        force_keyframe: bool,
-    ) -> Result<EncodedPacket, MediaError> {
-        if force_keyframe
-            && let Some(api) = &self.codec_api
-        {
-            let one = variant_u32(1);
-            let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &one) };
+    fn pull_encoder_output(&mut self) -> Result<Option<IMFSample>, windows::core::HRESULT> {
+        match pull_mft_output_sample(&self.mft, self.provides_samples, self.min_output_bytes) {
+            Err(hr) if hr == MF_E_TRANSFORM_STREAM_CHANGE => {
+                self.refresh_output_stream_info();
+                pull_mft_output_sample(&self.mft, self.provides_samples, self.min_output_bytes)
+            }
+            other => other,
         }
+    }
 
+    fn build_nv12_sample(&mut self, y: &[u8], uv: &[u8], fps: u8) -> Result<IMFSample, MediaError> {
         let total_len = (y.len() + uv.len()) as u32;
         let sample = unsafe { MFCreateSample() }
             .map_err(|e| MediaError::Codec(format!("MFCreateSample failed: {e}")))?;
@@ -536,25 +558,49 @@ impl MftEncoderSession {
             let _ = sample.SetSampleTime(pts_hns);
             let _ = sample.SetSampleDuration(frame_dur_hns);
         }
+        Ok(sample)
+    }
 
-        if let Some(ev_gen) = &self.event_gen {
+    fn submit_and_drain_one(
+        &mut self,
+        sample: &IMFSample,
+        force_keyframe: bool,
+    ) -> Result<Option<IMFSample>, MediaError> {
+        if force_keyframe
+            && let Some(api) = &self.codec_api
+        {
+            let one = variant_u32(1);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &one) };
+        }
+
+        let mut stashed_output: Option<IMFSample> = None;
+
+        if let Some(ev_gen) = self.event_gen.clone() {
             if self.pending_need_input == 0 {
-                // Async MFT requires waiting for METransformNeedInput before ProcessInput
-                for _ in 0..8 {
-                    match wait_async_event(ev_gen, true, 4) {
-                        Some(code) if code == METransformNeedInput.0 => {
+                let input_deadline = Instant::now() + Duration::from_millis(150);
+                loop {
+                    match poll_async_event(&ev_gen, input_deadline) {
+                        AsyncMftEvent::NeedInput => {
                             self.pending_need_input += 1;
                             break;
                         }
-                        Some(code) if code == METransformHaveOutput.0 => {
-                            // Drain any stale queued output before submitting input
-                            let _ = pull_mft_output_sample(
-                                &self.mft,
-                                self.provides_samples,
-                                self.min_output_bytes,
-                            );
+                        AsyncMftEvent::HaveOutput => {
+                            if let Ok(Some(s)) = self.pull_encoder_output() {
+                                stashed_output = Some(s);
+                            }
                         }
-                        _ => break,
+                        AsyncMftEvent::Timeout => {
+                            return Err(MediaError::Codec(
+                                "MFT async encoder timed out waiting for METransformNeedInput"
+                                    .into(),
+                            ));
+                        }
+                        AsyncMftEvent::Error(hr) => {
+                            return Err(MediaError::Codec(format!(
+                                "MFT async encoder GetEvent failed before input: 0x{:08x}",
+                                hr as u32
+                            )));
+                        }
                     }
                 }
             }
@@ -563,44 +609,70 @@ impl MftEncoderSession {
             }
         }
 
-        unsafe { self.mft.ProcessInput(0, &sample, 0) }
-            .map_err(|e| MediaError::Codec(format!("MFT encoder ProcessInput failed: {e}")))?;
+        if let Err(e) = unsafe { self.mft.ProcessInput(0, sample, 0) } {
+            if e.code() == MF_E_NOTACCEPTING {
+                if let Ok(Some(s)) = self.pull_encoder_output() {
+                    stashed_output = Some(s);
+                }
+                unsafe { self.mft.ProcessInput(0, sample, 0) }.map_err(|err| {
+                    MediaError::Codec(format!("MFT encoder ProcessInput retry failed: {err}"))
+                })?;
+            } else {
+                return Err(MediaError::Codec(format!(
+                    "MFT encoder ProcessInput failed: {e}"
+                )));
+            }
+        }
 
-        // Drain encoded output sample
-        let mut out_sample: Option<IMFSample> = None;
-        if let Some(ev_gen) = &self.event_gen {
-            for _ in 0..8 {
-                match wait_async_event(ev_gen, false, 4) {
-                    Some(code) if code == METransformHaveOutput.0 => {
-                        match pull_mft_output_sample(
-                            &self.mft,
-                            self.provides_samples,
-                            self.min_output_bytes,
-                        ) {
-                            Ok(Some(s)) => {
-                                out_sample = Some(s);
-                                break;
-                            }
-                            Ok(None) => continue,
-                            Err(hr) if hr == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                            Err(hr) => {
-                                return Err(MediaError::Codec(format!(
-                                    "MFT async encoder ProcessOutput failed: 0x{:08x}",
-                                    hr.0 as u32
-                                )));
-                            }
+        // Drain encoded output sample with bounded deadlines so async GPU MFTs (Intel QSV /
+        // NVENC / AMF) can neither deadlock nor lose METransformNeedInput tokens.
+        let mut out_sample: Option<IMFSample> = stashed_output;
+        if let Some(ev_gen) = self.event_gen.clone() {
+            let is_initial = self.frames_output == 0;
+            let mut output_deadline =
+                Instant::now() + Duration::from_millis(if is_initial { 160 } else { 80 });
+            let post_need_input_grace =
+                Duration::from_millis(if is_initial { 45 } else { 20 });
+
+            while Instant::now() < output_deadline {
+                match poll_async_event(&ev_gen, output_deadline) {
+                    AsyncMftEvent::HaveOutput => match self.pull_encoder_output() {
+                        Ok(Some(s)) => {
+                            out_sample = Some(s);
+                            break;
+                        }
+                        Ok(None) => continue,
+                        Err(hr) if hr == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(hr) => {
+                            return Err(MediaError::Codec(format!(
+                                "MFT async encoder ProcessOutput failed: 0x{:08x}",
+                                hr.0 as u32
+                            )));
+                        }
+                    },
+                    AsyncMftEvent::NeedInput => {
+                        // Intel QuickSync often fires METransformNeedInput immediately upon
+                        // queueing a frame and METransformHaveOutput a few ms later. Record
+                        // the token and wait a short grace window for the output to arrive.
+                        self.pending_need_input += 1;
+                        let grace_deadline = Instant::now() + post_need_input_grace;
+                        if grace_deadline < output_deadline {
+                            output_deadline = grace_deadline;
                         }
                     }
-                    Some(code) if code == METransformNeedInput.0 => {
-                        self.pending_need_input += 1;
-                        break;
+                    AsyncMftEvent::Timeout => break,
+                    AsyncMftEvent::Error(hr) => {
+                        return Err(MediaError::Codec(format!(
+                            "MFT async encoder GetEvent failed after input: 0x{:08x}",
+                            hr as u32
+                        )));
                     }
-                    _ => break,
                 }
             }
         } else {
-            match pull_mft_output_sample(&self.mft, self.provides_samples, self.min_output_bytes) {
-                Ok(s) => out_sample = s,
+            match self.pull_encoder_output() {
+                Ok(Some(s)) => out_sample = Some(s),
+                Ok(None) => {}
                 Err(hr) if hr == MF_E_TRANSFORM_NEED_MORE_INPUT => {}
                 Err(hr) => {
                     return Err(MediaError::Codec(format!(
@@ -611,7 +683,50 @@ impl MftEncoderSession {
             }
         }
 
+        Ok(out_sample)
+    }
+
+    fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
+        if let Some(api) = &self.codec_api {
+            let bps = variant_u32(bitrate_kbps.saturating_mul(1_000));
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bps) };
+        }
+    }
+
+    fn encode_nv12(
+        &mut self,
+        codec: VideoCodecKind,
+        y: &[u8],
+        uv: &[u8],
+        fps: u8,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket, MediaError> {
+        let sample = self.build_nv12_sample(y, uv, fps)?;
+        let mut out_sample = self.submit_and_drain_one(&sample, force_keyframe)?;
+
+        // Some Intel QuickSync / hardware MFTs buffer 1-2 frames in their internal pipeline
+        // before emitting the very first IDR sample. On a static desktop DXGI only pushes one
+        // initial frame, so prime up to 2 extra copies immediately to flush out the first frame.
+        if out_sample.is_none() && self.frames_output == 0 {
+            for _ in 0..2 {
+                if self.event_gen.is_some() && self.pending_need_input == 0 {
+                    break;
+                }
+                let prime = self.build_nv12_sample(y, uv, fps)?;
+                out_sample = self.submit_and_drain_one(&prime, false)?;
+                if out_sample.is_some() {
+                    break;
+                }
+            }
+        }
+
         let Some(sample_out) = out_sample else {
+            self.consecutive_empty += 1;
+            if self.frames_output == 0 || self.consecutive_empty >= 6 {
+                return Err(MediaError::Codec(
+                    "Windows MFT hardware encoder produced no output frames".into(),
+                ));
+            }
             return Ok(EncodedPacket {
                 codec,
                 is_keyframe: false,
@@ -622,7 +737,26 @@ impl MftEncoderSession {
         };
 
         let data = read_sample_bytes(&sample_out)?;
-        let clean_point = unsafe { sample_out.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+        if data.is_empty() {
+            self.consecutive_empty += 1;
+            if self.frames_output == 0 || self.consecutive_empty >= 6 {
+                return Err(MediaError::Codec(
+                    "Windows MFT hardware encoder emitted empty bitstream".into(),
+                ));
+            }
+            return Ok(EncodedPacket {
+                codec,
+                is_keyframe: false,
+                width: self.width,
+                height: self.height,
+                data,
+            });
+        }
+
+        self.frames_output += 1;
+        self.consecutive_empty = 0;
+        let clean_point =
+            unsafe { sample_out.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
         let is_keyframe = clean_point || annex_b_contains_keyframe(codec, &data);
 
         Ok(EncodedPacket {
@@ -1022,22 +1156,42 @@ impl VideoDecoder for MftVideoDecoder {
             let _ = sample.SetSampleDuration(166_667);
         }
 
-        if let Some(ev_gen) = &self.event_gen {
+        let mut latest_sample: Option<IMFSample> = None;
+
+        if let Some(ev_gen) = self.event_gen.clone() {
             if self.pending_need_input == 0 {
-                for _ in 0..8 {
-                    match wait_async_event(ev_gen, true, 4) {
-                        Some(code) if code == METransformNeedInput.0 => {
+                let input_deadline = Instant::now() + Duration::from_millis(120);
+                loop {
+                    match poll_async_event(&ev_gen, input_deadline) {
+                        AsyncMftEvent::NeedInput => {
                             self.pending_need_input += 1;
                             break;
                         }
-                        Some(code) if code == METransformHaveOutput.0 => {
-                            let _ = pull_mft_output_sample(
+                        AsyncMftEvent::HaveOutput => {
+                            match pull_mft_output_sample(
                                 &self.mft,
                                 self.provides_samples,
                                 self.min_output_bytes,
-                            );
+                            ) {
+                                Ok(Some(s)) => latest_sample = Some(s),
+                                Err(hr) if hr == MF_E_TRANSFORM_STREAM_CHANGE => {
+                                    let _ = self.negotiate_nv12_output();
+                                }
+                                _ => {}
+                            }
                         }
-                        _ => break,
+                        AsyncMftEvent::Timeout => {
+                            return Err(MediaError::Codec(
+                                "MFT async decoder timed out waiting for METransformNeedInput"
+                                    .into(),
+                            ));
+                        }
+                        AsyncMftEvent::Error(hr) => {
+                            return Err(MediaError::Codec(format!(
+                                "MFT async decoder GetEvent failed: 0x{:08x}",
+                                hr as u32
+                            )));
+                        }
                     }
                 }
             }
@@ -1049,11 +1203,13 @@ impl VideoDecoder for MftVideoDecoder {
         // Submit compressed frame; if decoder is full (MF_E_NOTACCEPTING), drain once and retry
         if let Err(e) = unsafe { self.mft.ProcessInput(0, &sample, 0) } {
             if e.code() == MF_E_NOTACCEPTING {
-                let _ = pull_mft_output_sample(
+                if let Ok(Some(s)) = pull_mft_output_sample(
                     &self.mft,
                     self.provides_samples,
                     self.min_output_bytes,
-                );
+                ) {
+                    latest_sample = Some(s);
+                }
                 unsafe { self.mft.ProcessInput(0, &sample, 0) }
                     .map_err(|err| MediaError::Codec(format!("decoder ProcessInput retry failed: {err}")))?;
             } else {
@@ -1064,37 +1220,77 @@ impl VideoDecoder for MftVideoDecoder {
         }
 
         // Pull decoded NV12 sample (handling dynamic stream format change on first SPS/PPS)
-        let mut latest_sample: Option<IMFSample> = None;
-        for _ in 0..4 {
-            if let Some(ev_gen) = &self.event_gen {
-                match wait_async_event(ev_gen, false, 4) {
-                    Some(code) if code == METransformHaveOutput.0 => {}
-                    Some(code) if code == METransformNeedInput.0 => {
-                        self.pending_need_input += 1;
-                        break;
+        if let Some(ev_gen) = self.event_gen.clone() {
+            let mut output_deadline = Instant::now() + Duration::from_millis(80);
+            for _ in 0..8 {
+                if Instant::now() >= output_deadline {
+                    break;
+                }
+                match poll_async_event(&ev_gen, output_deadline) {
+                    AsyncMftEvent::HaveOutput => {
+                        match pull_mft_output_sample(
+                            &self.mft,
+                            self.provides_samples,
+                            self.min_output_bytes,
+                        ) {
+                            Ok(Some(s)) => {
+                                latest_sample = Some(s);
+                                // Check briefly if another output is already queued, then return
+                                output_deadline = Instant::now() + Duration::from_millis(2);
+                            }
+                            Ok(None) => break,
+                            Err(hr) if hr == MF_E_TRANSFORM_STREAM_CHANGE => {
+                                self.negotiate_nv12_output()?;
+                                continue;
+                            }
+                            Err(hr) if hr == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                            Err(hr) => {
+                                return Err(MediaError::Codec(format!(
+                                    "MFT decoder ProcessOutput failed: 0x{:08x}",
+                                    hr.0 as u32
+                                )));
+                            }
+                        }
                     }
-                    _ => break,
+                    AsyncMftEvent::NeedInput => {
+                        self.pending_need_input += 1;
+                        let grace = Instant::now() + Duration::from_millis(15);
+                        if grace < output_deadline {
+                            output_deadline = grace;
+                        }
+                    }
+                    AsyncMftEvent::Timeout => break,
+                    AsyncMftEvent::Error(hr) => {
+                        return Err(MediaError::Codec(format!(
+                            "MFT async decoder GetEvent failed after input: 0x{:08x}",
+                            hr as u32
+                        )));
+                    }
                 }
             }
-
-            match pull_mft_output_sample(&self.mft, self.provides_samples, self.min_output_bytes) {
-                Ok(Some(s)) => {
-                    latest_sample = Some(s);
-                    if self.event_gen.is_none() {
+        } else {
+            for _ in 0..4 {
+                match pull_mft_output_sample(
+                    &self.mft,
+                    self.provides_samples,
+                    self.min_output_bytes,
+                ) {
+                    Ok(Some(s)) => {
+                        latest_sample = Some(s);
                         break;
                     }
-                }
-                Ok(None) => break,
-                Err(hr) if hr == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    self.negotiate_nv12_output()?;
-                    continue;
-                }
-                Err(hr) if hr == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                Err(hr) => {
-                    return Err(MediaError::Codec(format!(
-                        "MFT decoder ProcessOutput failed: 0x{:08x}",
-                        hr.0 as u32
-                    )));
+                    Ok(None) => break,
+                    Err(hr) if hr == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.negotiate_nv12_output()?;
+                        continue;
+                    }
+                    Err(hr) if hr == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(hr) => {
+                        return Err(MediaError::Codec(format!(
+                            "MFT decoder ProcessOutput failed: 0x{:08x}",
+                            hr.0 as u32
+                        )));
+                    }
                 }
             }
         }

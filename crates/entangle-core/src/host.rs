@@ -12,8 +12,9 @@ use entangle_input::{
     ClipboardBridge, NativeCursorTracker, NativeInputInjector, PrivacyModeGuard,
 };
 use entangle_media::{
-    AbrController, CaptureStream, DisplayModeManager, NativeScreenCapturer, NextFrame,
-    ScreenCapturer, SystemAudioCapturer, codec::lossless::LosslessRgbaEncoder,
+    AbrController, CaptureStream, DisplayModeManager, EncodedPacket, NativeScreenCapturer,
+    NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
+    codec::lossless::LosslessRgbaEncoder, codec::openh264_codec::OpenH264Encoder,
     compute_viewport_target_dims, create_video_encoder, frame_fingerprint, scale_rgba_cow,
     supported_video_codecs,
 };
@@ -592,8 +593,7 @@ async fn handle_incoming_session(
         let started = Instant::now();
         let mut last_abr_tick = Instant::now();
         let mut abr = AbrController::new(*vid_quality_slot.read());
-        let mut encoder: Option<Box<dyn entangle_media::VideoEncoder>> = None;
-        let mut encoder_codec = *vid_codec_slot.read();
+        let mut encoder = ResilientVideoEncoder::new(*vid_codec_slot.read());
 
         let mut active_stream: Option<Box<dyn CaptureStream>> = None;
         let mut stream_fps_cap: u8 = 0;
@@ -799,35 +799,22 @@ async fn handle_incoming_session(
                     last_activity_at = Instant::now();
                     still_refined = false;
 
-                    if encoder.is_none() || encoder_codec != want_codec {
-                        match create_video_encoder(want_codec, sw, sh, bitrate, fps) {
-                            Ok(enc) => {
-                                encoder_codec = want_codec;
-                                encoder = Some(enc);
-                            }
-                            Err(e) => {
-                                tracing::warn!("video encoder init failed: {e}");
-                            }
-                        }
-                    }
-
-                    if let Some(enc) = encoder.as_mut() {
-                        enc.set_bitrate_kbps(bitrate);
-                        if let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, force_kf) {
-                            let header = VideoFrameHeader {
-                                display_id,
-                                codec: pkt.codec,
-                                frame_id,
-                                pts_us,
-                                width: pkt.width,
-                                height: pkt.height,
-                                is_keyframe: pkt.is_keyframe,
-                                payload_len: pkt.data.len() as u32,
-                            };
-                            frame_id += 1;
-                            if vid_tx.blocking_send((header, pkt.data)).is_err() {
-                                break;
-                            }
+                    if let Some(pkt) =
+                        encoder.encode(want_codec, &rgba, sw, sh, bitrate, fps, force_kf)
+                    {
+                        let header = VideoFrameHeader {
+                            display_id,
+                            codec: pkt.codec,
+                            frame_id,
+                            pts_us,
+                            width: pkt.width,
+                            height: pkt.height,
+                            is_keyframe: pkt.is_keyframe,
+                            payload_len: pkt.data.len() as u32,
+                        };
+                        frame_id += 1;
+                        if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                            break;
                         }
                     }
 
@@ -899,8 +886,15 @@ async fn handle_incoming_session(
                 }
 
                 if !sent_refined
-                    && let Some(enc) = encoder.as_mut()
-                    && let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true)
+                    && let Some(pkt) = encoder.encode(
+                        want_codec,
+                        &rgba,
+                        sw,
+                        sh,
+                        vid_bitrate.load(Ordering::Relaxed),
+                        fps,
+                        true,
+                    )
                 {
                     let header = VideoFrameHeader {
                         display_id,
@@ -934,9 +928,15 @@ async fn handle_incoming_session(
                     _ => (rw & !1, rh & !1),
                 };
                 let (sw, sh, rgba) = scale_rgba_cow(raw_buf, rw, rh, tw, th);
-                if let Some(enc) = encoder.as_mut()
-                    && let Ok(pkt) = enc.encode_rgba(&rgba, sw, sh, true)
-                {
+                if let Some(pkt) = encoder.encode(
+                    want_codec,
+                    &rgba,
+                    sw,
+                    sh,
+                    vid_bitrate.load(Ordering::Relaxed),
+                    fps,
+                    true,
+                ) {
                     let header = VideoFrameHeader {
                         display_id,
                         codec: pkt.codec,
@@ -1243,8 +1243,7 @@ fn run_secondary_display_worker(
 ) {
     let mut frame_id: u64 = 1;
     let started = Instant::now();
-    let mut encoder: Option<Box<dyn entangle_media::VideoEncoder>> = None;
-    let mut encoder_codec = *codec_slot.read();
+    let mut encoder = ResilientVideoEncoder::new(*codec_slot.read());
     let mut last_fp: u64 = 0;
 
     let fps_cap = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
@@ -1281,33 +1280,28 @@ fn run_secondary_display_worker(
 
             let desired_codec = *codec_slot.read();
             let br = (bitrate_kbps_slot.load(Ordering::Relaxed) / 2).clamp(1_500, 12_000);
-            if (encoder.is_none() || encoder_codec != desired_codec)
-                && let Ok(enc) =
-                    create_video_encoder(desired_codec, frame.width, frame.height, br, fps)
-            {
-                encoder_codec = desired_codec;
-                encoder = Some(enc);
-            }
-
-            if let Some(enc) = encoder.as_mut() {
-                enc.set_bitrate_kbps(br);
-                if let Ok(pkt) = enc.encode_rgba(&frame.rgba, frame.width, frame.height, is_first)
-                    && !pkt.data.is_empty()
-                {
-                    let header = VideoFrameHeader {
-                        display_id,
-                        codec: pkt.codec,
-                        frame_id,
-                        pts_us,
-                        width: pkt.width,
-                        height: pkt.height,
-                        is_keyframe: pkt.is_keyframe,
-                        payload_len: pkt.data.len() as u32,
-                    };
-                    frame_id += 1;
-                    if vid_tx.blocking_send((header, pkt.data)).is_err() {
-                        break;
-                    }
+            if let Some(pkt) = encoder.encode(
+                desired_codec,
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                br,
+                fps,
+                is_first,
+            ) {
+                let header = VideoFrameHeader {
+                    display_id,
+                    codec: pkt.codec,
+                    frame_id,
+                    pts_us,
+                    width: pkt.width,
+                    height: pkt.height,
+                    is_keyframe: pkt.is_keyframe,
+                    payload_len: pkt.data.len() as u32,
+                };
+                frame_id += 1;
+                if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                    break;
                 }
             }
             if let Some(s) = active_stream.as_ref() {
@@ -1322,5 +1316,223 @@ fn run_secondary_display_worker(
                 std::thread::sleep(budget - elapsed);
             }
         }
+    }
+}
+
+/// Manages a session's active `VideoEncoder` with automatic runtime fallback from failing or
+/// stalled hardware encoders (e.g. picky Intel QuickSync / GPU MFT drivers on Windows) to
+/// `OpenH264Encoder`, and ensures zero-byte warmup packets are never sent over the wire.
+struct ResilientVideoEncoder {
+    encoder: Option<Box<dyn VideoEncoder>>,
+    requested_codec: VideoCodecKind,
+    hw_fallback_for_codec: Option<VideoCodecKind>,
+    consecutive_empty: u32,
+}
+
+impl ResilientVideoEncoder {
+    fn new(initial_codec: VideoCodecKind) -> Self {
+        Self {
+            encoder: None,
+            requested_codec: initial_codec,
+            hw_fallback_for_codec: None,
+            consecutive_empty: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        want_codec: VideoCodecKind,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u8,
+        force_keyframe: bool,
+    ) -> Option<EncodedPacket> {
+        if self.encoder.is_none() || self.requested_codec != want_codec {
+            self.requested_codec = want_codec;
+            self.consecutive_empty = 0;
+            let use_sw_directly = self.hw_fallback_for_codec == Some(want_codec)
+                && matches!(want_codec, VideoCodecKind::H264 | VideoCodecKind::H265);
+            let created = if use_sw_directly {
+                OpenH264Encoder::new(bitrate_kbps, fps).map(|e| Box::new(e) as Box<dyn VideoEncoder>)
+            } else {
+                create_video_encoder(want_codec, width, height, bitrate_kbps, fps)
+            };
+            match created {
+                Ok(enc) => {
+                    self.encoder = Some(enc);
+                }
+                Err(e) => {
+                    tracing::warn!("video encoder init failed for {want_codec:?}: {e}");
+                    return None;
+                }
+            }
+        }
+
+        let Some(enc) = self.encoder.as_mut() else {
+            return None;
+        };
+        enc.set_bitrate_kbps(bitrate_kbps);
+        let is_hw = enc.is_hardware();
+        let backend = enc.backend_name();
+
+        match enc.encode_rgba(rgba, width, height, force_keyframe) {
+            Ok(pkt) if !pkt.data.is_empty() => {
+                self.consecutive_empty = 0;
+                Some(pkt)
+            }
+            Ok(_) => {
+                self.consecutive_empty += 1;
+                if is_hw
+                    && self.consecutive_empty >= 5
+                    && matches!(want_codec, VideoCodecKind::H264 | VideoCodecKind::H265)
+                {
+                    tracing::warn!(
+                        "hardware encoder ({backend}) emitted {} empty packets in a row; falling back to OpenH264",
+                        self.consecutive_empty
+                    );
+                    self.fallback_to_openh264(want_codec, rgba, width, height, bitrate_kbps, fps)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                tracing::warn!("video encoder ({backend}) failed: {e}");
+                if is_hw && matches!(want_codec, VideoCodecKind::H264 | VideoCodecKind::H265) {
+                    self.fallback_to_openh264(want_codec, rgba, width, height, bitrate_kbps, fps)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn fallback_to_openh264(
+        &mut self,
+        want_codec: VideoCodecKind,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u8,
+    ) -> Option<EncodedPacket> {
+        self.hw_fallback_for_codec = Some(want_codec);
+        self.consecutive_empty = 0;
+        match OpenH264Encoder::new(bitrate_kbps, fps) {
+            Ok(mut sw) => {
+                tracing::info!("switched video encoder to {} software fallback", sw.backend_name());
+                let res = sw.encode_rgba(rgba, width, height, true);
+                self.encoder = Some(Box::new(sw));
+                match res {
+                    Ok(pkt) if !pkt.data.is_empty() => Some(pkt),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!("OpenH264 fallback encode failed: {e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("OpenH264 fallback init failed: {e}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entangle_media::MediaError;
+
+    struct FailingHwEncoder;
+
+    impl VideoEncoder for FailingHwEncoder {
+        fn codec_kind(&self) -> VideoCodecKind {
+            VideoCodecKind::H264
+        }
+        fn backend_name(&self) -> &'static str {
+            "Mock Failing HW"
+        }
+        fn is_hardware(&self) -> bool {
+            true
+        }
+        fn encode_rgba(
+            &mut self,
+            _rgba: &[u8],
+            _width: u32,
+            _height: u32,
+            _force_keyframe: bool,
+        ) -> Result<EncodedPacket, MediaError> {
+            Err(MediaError::Codec("simulated Intel MFT ProcessInput failure".into()))
+        }
+        fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+    }
+
+    struct StalledHwEncoder;
+
+    impl VideoEncoder for StalledHwEncoder {
+        fn codec_kind(&self) -> VideoCodecKind {
+            VideoCodecKind::H264
+        }
+        fn backend_name(&self) -> &'static str {
+            "Mock Stalled HW"
+        }
+        fn is_hardware(&self) -> bool {
+            true
+        }
+        fn encode_rgba(
+            &mut self,
+            _rgba: &[u8],
+            width: u32,
+            height: u32,
+            _force_keyframe: bool,
+        ) -> Result<EncodedPacket, MediaError> {
+            Ok(EncodedPacket {
+                codec: VideoCodecKind::H264,
+                is_keyframe: false,
+                width,
+                height,
+                data: Vec::new(),
+            })
+        }
+        fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+    }
+
+    #[test]
+    fn failing_hw_encoder_falls_back_immediately_to_openh264() {
+        let mut mgr = ResilientVideoEncoder::new(VideoCodecKind::H264);
+        mgr.encoder = Some(Box::new(FailingHwEncoder));
+        let rgba = vec![128u8; 64 * 64 * 4];
+
+        let pkt = mgr
+            .encode(VideoCodecKind::H264, &rgba, 64, 64, 2_000, 30, true)
+            .expect("OpenH264 fallback should produce a valid H.264 packet");
+        assert_eq!(pkt.codec, VideoCodecKind::H264);
+        assert!(pkt.is_keyframe);
+        assert!(!pkt.data.is_empty());
+        assert!(!mgr.encoder.as_ref().unwrap().is_hardware());
+    }
+
+    #[test]
+    fn stalled_hw_encoder_never_emits_empty_packets_and_falls_back() {
+        let mut mgr = ResilientVideoEncoder::new(VideoCodecKind::H264);
+        mgr.encoder = Some(Box::new(StalledHwEncoder));
+        let rgba = vec![64u8; 64 * 64 * 4];
+
+        for _ in 0..4 {
+            assert!(mgr
+                .encode(VideoCodecKind::H264, &rgba, 64, 64, 2_000, 30, false)
+                .is_none());
+        }
+        let pkt = mgr
+            .encode(VideoCodecKind::H264, &rgba, 64, 64, 2_000, 30, false)
+            .expect("5th consecutive empty packet should trigger OpenH264 fallback");
+        assert_eq!(pkt.codec, VideoCodecKind::H264);
+        assert!(pkt.is_keyframe);
+        assert!(!pkt.data.is_empty());
+        assert!(!mgr.encoder.as_ref().unwrap().is_hardware());
     }
 }

@@ -96,25 +96,35 @@ pub fn create_video_encoder(
             }
             #[cfg(target_os = "windows")]
             {
-                if preferred == VideoCodecKind::H265
-                    && let Ok(mft) = media_foundation::MftVideoEncoder::new(
+                if preferred == VideoCodecKind::H265 {
+                    match media_foundation::MftVideoEncoder::new(
                         VideoCodecKind::H265,
                         width,
                         height,
                         bitrate_kbps,
                         fps,
-                    )
-                {
-                    return Ok(Box::new(mft));
+                    ) {
+                        Ok(mft) => return Ok(Box::new(mft)),
+                        Err(e) => {
+                            tracing::warn!(
+                                "Windows MFT H.265 encoder unavailable, falling back: {e}"
+                            );
+                        }
+                    }
                 }
-                if let Ok(mft) = media_foundation::MftVideoEncoder::new(
+                match media_foundation::MftVideoEncoder::new(
                     VideoCodecKind::H264,
                     width,
                     height,
                     bitrate_kbps,
                     fps,
                 ) {
-                    return Ok(Box::new(mft));
+                    Ok(mft) => return Ok(Box::new(mft)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Windows MFT H.264 encoder unavailable, falling back to OpenH264: {e}"
+                        );
+                    }
                 }
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
