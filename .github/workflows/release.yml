@@ -47,7 +47,6 @@ jobs:
           P12_PATH="$RUNNER_TEMP/entangle-cert.p12"
           COMPAT_P12_PATH="$RUNNER_TEMP/entangle-cert-compat.p12"
           PEM_PATH="$RUNNER_TEMP/entangle-cert.pem"
-          CERT_PATH="$RUNNER_TEMP/entangle-cert.crt"
 
           # Strip accidental trailing newlines from pasted secrets
           MACOS_CERT_PASSWORD="$(printf '%s' "$MACOS_CERT_PASSWORD" | tr -d '\r\n')"
@@ -88,7 +87,7 @@ jobs:
               -f pkcs12 \
               -T /usr/bin/codesign \
               -T /usr/bin/security
-            P12_PATH="$COMPAT_P12_PATH"
+            rm -f "$PEM_PATH"
           fi
 
           security set-key-partition-list \
@@ -96,14 +95,10 @@ jobs:
             -s -k "$KEYCHAIN_PASSWORD" \
             "$KEYCHAIN_PATH"
 
-          # Extract public cert and trust it for code signing so self-signed certs pass trust checks
-          if ! /usr/bin/openssl pkcs12 -in "$P12_PATH" -clcerts -nokeys -out "$CERT_PATH" -passin env:MACOS_CERT_PASSWORD 2>/dev/null; then
-            if ! openssl pkcs12 -in "$P12_PATH" -clcerts -nokeys -out "$CERT_PATH" -passin env:MACOS_CERT_PASSWORD 2>/dev/null; then
-              openssl pkcs12 -legacy -in "$P12_PATH" -clcerts -nokeys -out "$CERT_PATH" -passin env:MACOS_CERT_PASSWORD
-            fi
-          fi
-          sudo security add-trusted-cert -d -r trustAsRoot -p codeSign -k /Library/Keychains/System.keychain "$CERT_PATH"
-          rm -f "$PEM_PATH"
+          # Note: Do not call `security add-trusted-cert` on System.keychain here.
+          # Self-signed certs reject `-r trustAsRoot` (errSecParam) and headless macOS
+          # runners restrict admin trust-store edits; `codesign` signs cleanly via the
+          # unlocked temporary keychain using the identity SHA-1 hash below.
 
           IDENTITY_HASH="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/^[[:space:]]*[0-9]+\)/ { print $2; exit }')"
           if [[ -z "$IDENTITY_HASH" ]]; then
@@ -131,7 +126,7 @@ jobs:
           if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
             security delete-keychain "$CODESIGN_KEYCHAIN" || true
           fi
-          rm -f "$RUNNER_TEMP/entangle-cert.p12" "$RUNNER_TEMP/entangle-cert-compat.p12" "$RUNNER_TEMP/entangle-cert.pem" "$RUNNER_TEMP/entangle-cert.crt"
+          rm -f "$RUNNER_TEMP/entangle-cert.p12" "$RUNNER_TEMP/entangle-cert-compat.p12" "$RUNNER_TEMP/entangle-cert.pem"
       - name: Upload macOS DMG artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
