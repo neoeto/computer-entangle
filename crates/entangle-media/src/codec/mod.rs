@@ -67,25 +67,20 @@ pub fn create_video_encoder(
     match preferred {
         VideoCodecKind::RawRgba => Ok(Box::new(raw::RawRgbaEncoder)),
         VideoCodecKind::LosslessRgba => Ok(Box::new(lossless::LosslessRgbaEncoder)),
-        VideoCodecKind::H265 => {
+        VideoCodecKind::H265 | VideoCodecKind::H264 => {
             #[cfg(target_os = "macos")]
             {
-                if let Ok(vt) = videotoolbox::VideoToolboxEncoder::new(
-                    VideoCodecKind::H265,
-                    width,
-                    height,
-                    bitrate_kbps,
-                    fps,
-                ) {
+                if preferred == VideoCodecKind::H265
+                    && let Ok(vt) = videotoolbox::VideoToolboxEncoder::new(
+                        VideoCodecKind::H265,
+                        width,
+                        height,
+                        bitrate_kbps,
+                        fps,
+                    )
+                {
                     return Ok(Box::new(vt));
                 }
-            }
-            // Fall back to H.264 if H.265 hardware encoder is unavailable
-            create_video_encoder(VideoCodecKind::H264, width, height, bitrate_kbps, fps)
-        }
-        VideoCodecKind::H264 => {
-            #[cfg(target_os = "macos")]
-            {
                 if let Ok(vt) = videotoolbox::VideoToolboxEncoder::new(
                     VideoCodecKind::H264,
                     width,
@@ -96,6 +91,9 @@ pub fn create_video_encoder(
                     return Ok(Box::new(vt));
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (width, height);
+
             let sw = openh264_codec::OpenH264Encoder::new(bitrate_kbps, fps)?;
             Ok(Box::new(sw))
         }
