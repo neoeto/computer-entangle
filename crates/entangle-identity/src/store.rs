@@ -31,7 +31,38 @@ pub struct RecentPeer {
     pub name: String,
     pub addr: String,
     pub os: OsKind,
+    #[serde(default)]
+    pub mac_address: Option<String>,
     pub last_connected_unix_secs: u64,
+}
+
+/// Saved device in the user's persistent Address Book (supports custom alias, group, note, pin & WoL MAC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressBookEntry {
+    pub id: String,
+    #[serde(default)]
+    pub device_id: Option<DeviceId>,
+    pub alias: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub os: OsKind,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    #[serde(default)]
+    pub broadcast_addr: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_connected_unix_secs: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Configuration for public-internet (WAN) connectivity via Cloudflare Workers signaling + relay.
@@ -59,6 +90,12 @@ pub struct AppConfig {
     pub clipboard_sync_enabled: bool,
     pub trusted_devices: Vec<TrustedDevice>,
     pub recent_peers: Vec<RecentPeer>,
+    #[serde(default)]
+    pub address_book: Vec<AddressBookEntry>,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub auto_start: bool,
     #[serde(default)]
     pub wan: WanConfig,
 }
@@ -119,23 +156,81 @@ impl AppConfig {
         name: String,
         addr: String,
         os: OsKind,
+        mac_address: Option<String>,
     ) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let inherited_mac = mac_address.or_else(|| {
+            self.recent_peers
+                .iter()
+                .find(|p| p.addr == addr || (device_id.is_some() && p.device_id == device_id))
+                .and_then(|p| p.mac_address.clone())
+        });
         self.recent_peers.retain(|p| p.addr != addr);
         self.recent_peers.insert(
             0,
             RecentPeer {
-                device_id,
+                device_id: device_id.clone(),
                 name,
-                addr,
+                addr: addr.clone(),
                 os,
+                mac_address: inherited_mac.clone(),
                 last_connected_unix_secs: now,
             },
         );
         self.recent_peers.truncate(20);
+
+        // Also refresh matching Address Book entry's last-connected timestamp & discovered MAC.
+        if let Some(entry) = self.address_book.iter_mut().find(|e| {
+            (device_id.is_some() && e.device_id == device_id)
+                || (!e.addr.is_empty() && e.addr == addr)
+        }) {
+            entry.last_connected_unix_secs = now;
+            if entry.os == OsKind::Other {
+                entry.os = os;
+            }
+            if entry.mac_address.is_none() && inherited_mac.is_some() {
+                entry.mac_address = inherited_mac;
+            }
+        }
+    }
+
+    pub fn upsert_address_book_entry(&mut self, entry: AddressBookEntry) {
+        if let Some(existing) = self.address_book.iter_mut().find(|e| {
+            e.id == entry.id
+                || (entry.device_id.is_some() && e.device_id == entry.device_id)
+        }) {
+            *existing = entry;
+        } else {
+            self.address_book.push(entry);
+        }
+    }
+
+    pub fn remove_address_book_entry(&mut self, id: &str) -> bool {
+        let before = self.address_book.len();
+        self.address_book.retain(|e| e.id != id);
+        self.address_book.len() != before
+    }
+
+    pub fn toggle_address_book_pin(&mut self, id: &str) -> bool {
+        if let Some(entry) = self.address_book.iter_mut().find(|e| e.id == id) {
+            entry.pinned = !entry.pinned;
+            return true;
+        }
+        false
+    }
+
+    pub fn sorted_address_book(&self) -> Vec<&AddressBookEntry> {
+        let mut out: Vec<&AddressBookEntry> = self.address_book.iter().collect();
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.group.to_lowercase().cmp(&b.group.to_lowercase()))
+                .then_with(|| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()))
+        });
+        out
     }
 }
 
@@ -188,6 +283,9 @@ impl ConfigStore {
             clipboard_sync_enabled: true,
             trusted_devices: Vec::new(),
             recent_peers: Vec::new(),
+            address_book: Vec::new(),
+            minimize_to_tray: true,
+            auto_start: false,
             wan: WanConfig {
                 enabled: false,
                 signaling_url: String::new(),
@@ -245,5 +343,48 @@ mod tests {
         let reloaded = store.load_or_create().unwrap();
         assert_eq!(reloaded.identity().unwrap().device_id(), &id1);
         assert!(reloaded.is_trusted_pubkey(&peer.public_key_bytes()));
+    }
+
+    #[test]
+    fn address_book_upsert_pin_sort_and_backward_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::from_dir(dir.path());
+        let mut cfg = store.load_or_create().unwrap();
+        assert!(cfg.minimize_to_tray);
+        assert!(!cfg.auto_start);
+
+        cfg.upsert_address_book_entry(AddressBookEntry {
+            id: "office-pc".into(),
+            device_id: Some(DeviceId("ENT-111-222-333".into())),
+            alias: "办公室主机".into(),
+            group: "办公".into(),
+            note: "Windows GPU 主机".into(),
+            addr: "192.168.1.50:29480".into(),
+            os: OsKind::Windows,
+            mac_address: Some("AA:BB:CC:11:22:33".into()),
+            broadcast_addr: None,
+            pinned: false,
+            last_connected_unix_secs: 0,
+        });
+        cfg.upsert_address_book_entry(AddressBookEntry {
+            id: "home-mac".into(),
+            device_id: Some(DeviceId("ENT-444-555-666".into())),
+            alias: "家里 Mac Studio".into(),
+            group: "家里".into(),
+            note: String::new(),
+            addr: "ENT-444-555-666".into(),
+            os: OsKind::MacOs,
+            mac_address: None,
+            broadcast_addr: None,
+            pinned: true,
+            last_connected_unix_secs: 0,
+        });
+        store.save(&cfg).unwrap();
+
+        let reloaded = store.load_or_create().unwrap();
+        let sorted = reloaded.sorted_address_book();
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].id, "home-mac", "pinned entry must sort first");
+        assert_eq!(sorted[1].mac_address.as_deref(), Some("AA:BB:CC:11:22:33"));
     }
 }

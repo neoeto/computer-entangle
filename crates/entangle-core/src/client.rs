@@ -15,9 +15,9 @@ use entangle_media::{
     create_video_decoder, supported_video_codecs,
 };
 use entangle_proto::{
-    AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, FileControlRequest,
-    FileControlResponse, HostCapabilities, InputEvent, MAX_CONTROL_FRAME_BYTES, OsKind,
-    PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, VideoCodecKind, read_framed,
+    AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape, DisplayInfo,
+    FileControlRequest, FileControlResponse, HostCapabilities, InputEvent, MAX_CONTROL_FRAME_BYTES,
+    OsKind, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, VideoCodecKind, read_framed,
     write_framed,
 };
 use entangle_transport::{
@@ -27,6 +27,13 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, watch};
 
 use crate::CoreError;
+
+/// A single file discovered during recursive remote directory traversal:
+/// `(remote_full_path, relative_posix_path, file_size)`.
+pub type RemoteWalkEntry = (String, String, u64);
+
+/// Result of recursively walking a remote directory: `(relative_dirs, files)`.
+pub type RemoteWalkResult = (Vec<String>, Vec<RemoteWalkEntry>);
 
 /// Live session telemetry displayed in the viewer HUD pill.
 #[derive(Debug, Clone, Default)]
@@ -92,6 +99,18 @@ pub struct ConnectRequest {
     pub enable_clipboard: bool,
 }
 
+/// Reason why a `ClientSessionHandle` stopped running, used to decide whether to auto-reconnect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectKind {
+    StillConnected,
+    /// User intentionally clicked disconnect or closed the session window.
+    UserClosed,
+    /// Host explicitly sent a `ControlMessage::Disconnect` (e.g. kicked or disabled hosting).
+    RemoteClosed(String),
+    /// Unexpected transport/network interruption (eligible for exponential-backoff auto-reconnect).
+    NetworkLost,
+}
+
 /// Active Controller session handle owned by the Iced UI (or headless test client).
 #[derive(Clone)]
 pub struct ClientSessionHandle {
@@ -100,14 +119,17 @@ pub struct ClientSessionHandle {
     pub host_name: String,
     pub host_os: OsKind,
     pub capabilities: HostCapabilities,
+    pub connect_request: ConnectRequest,
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     ctrl_tx: mpsc::Sender<ControlMessage>,
     frames: Arc<FrameBufferSlot>,
+    cursor_tx: watch::Sender<(bool, CursorShape)>,
     telemetry: Arc<RwLock<SessionTelemetry>>,
     audio_muted: Arc<AtomicBool>,
     audio_volume: Arc<RwLock<f32>>,
     clipboard_enabled: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    disconnect_kind: Arc<RwLock<DisconnectKind>>,
     next_transfer_id: Arc<AtomicU64>,
 }
 
@@ -206,12 +228,14 @@ impl ClientSessionHandle {
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let frames = Arc::new(FrameBufferSlot::new());
+        let (cursor_tx, _cursor_rx) = watch::channel((true, CursorShape::Arrow));
         let telemetry = Arc::new(RwLock::new(SessionTelemetry {
             route: Some(session.route_kind()),
             ..Default::default()
         }));
         let displays_arc = Arc::new(RwLock::new(displays.clone()));
         let running = Arc::new(AtomicBool::new(true));
+        let disconnect_kind = Arc::new(RwLock::new(DisconnectKind::StillConnected));
         let audio_muted = Arc::new(AtomicBool::new(!req.enable_audio));
         let audio_volume = Arc::new(RwLock::new(1.0f32));
         let clipboard_enabled = Arc::new(AtomicBool::new(req.enable_clipboard));
@@ -246,15 +270,20 @@ impl ClientSessionHandle {
 
         // 1. Control writer task
         let writer_running = running.clone();
+        let writer_disc = disconnect_kind.clone();
         tokio::spawn(async move {
             while let Some(msg) = ctrl_rx.recv().await {
+                let is_user_disc = matches!(msg, ControlMessage::Disconnect { .. });
                 if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
                     .await
                     .is_err()
                 {
+                    if !is_user_disc {
+                        mark_network_lost(&writer_disc);
+                    }
                     break;
                 }
-                if matches!(msg, ControlMessage::Disconnect { .. }) {
+                if is_user_disc {
                     break;
                 }
             }
@@ -293,10 +322,13 @@ impl ClientSessionHandle {
 
         // 3. Control reader task
         let r_running = running.clone();
+        let r_disc = disconnect_kind.clone();
         let r_displays = displays_arc.clone();
         let r_cb = clipboard.clone();
         let r_cb_enabled = clipboard_enabled.clone();
+        let r_cursor_tx = cursor_tx.clone();
         tokio::spawn(async move {
+            let mut remote_closed = false;
             while r_running.load(Ordering::Relaxed) {
                 let msg: ControlMessage =
                     match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
@@ -306,6 +338,9 @@ impl ClientSessionHandle {
                 match msg {
                     ControlMessage::DisplayList(list) => {
                         *r_displays.write() = list;
+                    }
+                    ControlMessage::CursorUpdate { visible, shape } => {
+                        let _ = r_cursor_tx.send((visible, shape));
                     }
                     ControlMessage::ClipboardSync {
                         content_hash,
@@ -318,9 +353,16 @@ impl ClientSessionHandle {
                             }
                         }
                     }
-                    ControlMessage::Disconnect { .. } => break,
+                    ControlMessage::Disconnect { reason } => {
+                        *r_disc.write() = DisconnectKind::RemoteClosed(reason);
+                        remote_closed = true;
+                        break;
+                    }
                     _ => {}
                 }
+            }
+            if !remote_closed {
+                mark_network_lost(&r_disc);
             }
             r_running.store(false, Ordering::Relaxed);
         });
@@ -333,9 +375,11 @@ impl ClientSessionHandle {
 
         let v_session = session.clone();
         let v_running = running.clone();
+        let v_disc = disconnect_kind.clone();
         tokio::spawn(async move {
             while v_running.load(Ordering::Relaxed) {
                 let Ok((hdr, payload)) = v_session.accept_video_frame().await else {
+                    mark_network_lost(&v_disc);
                     break;
                 };
                 if dec_tx.send((hdr, payload)).is_err() {
@@ -522,20 +566,27 @@ impl ClientSessionHandle {
             host_name,
             host_os,
             capabilities,
+            connect_request: req,
             displays: displays_arc,
             ctrl_tx,
             frames,
+            cursor_tx,
             telemetry,
             audio_muted,
             audio_volume,
             clipboard_enabled,
             running,
+            disconnect_kind,
             next_transfer_id: Arc::new(AtomicU64::new(1)),
         })
     }
 
     pub fn is_connected(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn disconnect_kind(&self) -> DisconnectKind {
+        self.disconnect_kind.read().clone()
     }
 
     pub fn displays(&self) -> Vec<DisplayInfo> {
@@ -548,6 +599,14 @@ impl ClientSessionHandle {
 
     pub fn frame_subscription(&self) -> watch::Receiver<u64> {
         self.frames.subscribe()
+    }
+
+    pub fn remote_cursor(&self) -> (bool, CursorShape) {
+        *self.cursor_tx.borrow()
+    }
+
+    pub fn cursor_subscription(&self) -> watch::Receiver<(bool, CursorShape)> {
+        self.cursor_tx.subscribe()
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
@@ -620,6 +679,48 @@ impl ClientSessionHandle {
         Ok(request_file_control(&self.session, req).await?)
     }
 
+    /// Recursively enumerate a remote directory via `FileControlRequest::ListDir`.
+    /// Returns `(relative_dirs, Vec<(remote_full_path, relative_posix_path, size)>)`.
+    pub async fn collect_remote_files_recursive(
+        &self,
+        remote_root: &str,
+    ) -> Result<RemoteWalkResult, CoreError> {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((remote_root.to_string(), String::new()));
+
+        while let Some((cur_remote, cur_rel)) = queue.pop_front() {
+            match self
+                .file_control(FileControlRequest::ListDir {
+                    path: cur_remote.clone(),
+                })
+                .await?
+            {
+                FileControlResponse::DirEntries { entries, .. } => {
+                    for entry in entries {
+                        let rel = if cur_rel.is_empty() {
+                            entry.name.clone()
+                        } else {
+                            format!("{cur_rel}/{}", entry.name)
+                        };
+                        if entry.is_dir {
+                            dirs.push(rel.clone());
+                            queue.push_back((entry.path, rel));
+                        } else {
+                            files.push((entry.path, rel, entry.size));
+                        }
+                    }
+                }
+                FileControlResponse::Error(e) => {
+                    tracing::warn!("skipping remote dir {cur_remote}: {e}");
+                }
+                _ => {}
+            }
+        }
+        Ok((dirs, files))
+    }
+
     pub fn next_transfer_id(&self) -> u64 {
         self.next_transfer_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -665,11 +766,19 @@ impl ClientSessionHandle {
     }
 
     pub fn disconnect(&self) {
+        *self.disconnect_kind.write() = DisconnectKind::UserClosed;
         self.running.store(false, Ordering::Relaxed);
         let _ = self.ctrl_tx.try_send(ControlMessage::Disconnect {
             reason: "用户主动断开".into(),
         });
         self.session.close("disconnect");
+    }
+}
+
+fn mark_network_lost(slot: &RwLock<DisconnectKind>) {
+    let mut guard = slot.write();
+    if *guard == DisconnectKind::StillConnected {
+        *guard = DisconnectKind::NetworkLost;
     }
 }
 

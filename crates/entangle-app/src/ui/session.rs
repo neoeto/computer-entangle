@@ -10,6 +10,7 @@ use iced::{Alignment, Color, Element, Length, mouse, window};
 use crate::app::SessionWindowState;
 use crate::message::Message;
 use crate::renderer::VideoCanvasProgram;
+use crate::renderer::ime::ImeCanvas;
 use crate::renderer::pipeline::ViewScaleMode;
 use crate::ui::{icons, theme};
 
@@ -51,13 +52,117 @@ pub fn view_session<'a>(
         pan: state.pan,
         scale_factor: state.scale_factor,
         sharpen_enabled: state.sharpen_enabled,
+        remote_cursor: state.handle.remote_cursor(),
     })
     .width(Length::Fill)
     .height(Length::Fill)
     .into();
 
-    let canvas_area: Element<'a, Message> = if has_frame {
-        canvas
+    let canvas_core: Element<'a, Message> = if let Some(rc) = &state.reconnect {
+        let now = std::time::Instant::now();
+        let status_line = if rc.in_flight {
+            format!("正在尝试第 {} 次自动重连...", rc.attempt)
+        } else {
+            let secs = rc.next_retry_at.saturating_duration_since(now).as_secs().max(1);
+            format!(
+                "网络连接中断，将在 {} 秒后进行第 {} 次重连...",
+                secs,
+                rc.attempt + 1
+            )
+        };
+        let mut rc_col = column![
+            container(icons::icon(icons::REFRESH, 22.0, theme::ACCENT_AMBER))
+                .width(Length::Fixed(50.0))
+                .height(Length::Fixed(50.0))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::empty_icon_container),
+            text("连接已断开 · 自动恢复中")
+                .size(15)
+                .font(theme::FONT_SEMIBOLD)
+                .color(theme::TEXT_PRIMARY),
+            text(status_line)
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center);
+
+        if let Some(err) = &rc.last_error {
+            rc_col = rc_col.push(
+                text(err)
+                    .size(11.5)
+                    .color(Color::from_rgb(0.99, 0.72, 0.72)),
+            );
+        }
+
+        let mut retry_btn = button(
+            row![
+                icons::icon(icons::REFRESH, 13.0, Color::WHITE),
+                text(if rc.in_flight { "重连中..." } else { "立即重试" })
+                    .size(12.5)
+                    .font(theme::FONT_MEDIUM),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 16])
+        .style(theme::primary_button);
+        if !rc.in_flight {
+            retry_btn = retry_btn.on_press(Message::SessionReconnectNow(window_id));
+        }
+
+        rc_col = rc_col.push(
+            row![
+                retry_btn,
+                button(text("断开关闭").size(12.5).font(theme::FONT_MEDIUM))
+                    .padding([7, 16])
+                    .style(theme::danger_ghost_button)
+                    .on_press(Message::SessionDisconnect(window_id)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+
+        let rc_overlay = container(
+            container(rc_col)
+                .padding([24, 32])
+                .max_width(420.0)
+                .style(theme::waiting_overlay_container),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill);
+
+        stack![canvas, rc_overlay].into()
+    } else if has_frame {
+        if !state.ime_preedit.is_empty() {
+            let preedit_pill = container(
+                row![
+                    icons::icon(icons::LANGUAGES, 13.0, theme::ACCENT_SKY),
+                    text(&state.ime_preedit)
+                        .size(13)
+                        .font(theme::FONT_MEDIUM)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(theme::floating_pill_container);
+
+            let preedit_overlay = container(preedit_pill)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(18)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End);
+
+            stack![canvas, preedit_overlay].into()
+        } else {
+            canvas
+        }
     } else {
         let waiting_card = container(
             column![
@@ -92,6 +197,9 @@ pub fn view_session<'a>(
 
         stack![canvas, waiting_layer].into()
     };
+
+    let canvas_area: Element<'a, Message> =
+        ImeCanvas::new(window_id, state.ime_passthrough, canvas_core).into();
 
     if state.toolbar_visible {
         let mut bar = Row::new().spacing(5).align_y(Alignment::Center);
@@ -339,6 +447,35 @@ pub fn view_session<'a>(
 
         bar = bar.push(with_tooltip(
             button(
+                row![
+                    icons::icon(
+                        icons::LANGUAGES,
+                        13.0,
+                        if state.ime_passthrough {
+                            theme::ACCENT_SKY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text(if state.ime_passthrough {
+                        "IME"
+                    } else {
+                        "键码"
+                    })
+                    .size(12)
+                    .wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 8])
+            .style(theme::toolbar_button(state.ime_passthrough))
+            .on_press(Message::SessionToggleImePassthrough(window_id)),
+            "输入法模式：IME 直通（用本机中文/多语言输入法直传文本）/ 物理键码模式（使用远端输入法）",
+        ));
+
+        bar = bar.push(with_tooltip(
+            button(
                 text("Ctrl+Alt+Del")
                     .size(11)
                     .font(theme::FONT_MONO)
@@ -512,6 +649,18 @@ fn compact_codec_label(raw: &str, is_hardware: bool) -> String {
             "H265 HW".into()
         } else {
             "H264 HW".into()
+        }
+    } else if lower.contains("mediafoundation") {
+        if lower.contains("265") || lower.contains("hevc") {
+            if is_hardware {
+                "MFT H265 HW".into()
+            } else {
+                "MFT H265 SW".into()
+            }
+        } else if is_hardware {
+            "MFT H264 HW".into()
+        } else {
+            "MFT H264 SW".into()
         }
     } else if lower.contains("lossless") {
         "444".into()

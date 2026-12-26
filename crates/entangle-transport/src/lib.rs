@@ -10,12 +10,14 @@ pub mod locator;
 pub mod quic;
 pub mod wan;
 pub mod wan_ext;
+pub mod wol;
 
 pub use discovery::*;
 pub use locator::*;
 pub use quic::*;
 pub use wan::*;
 pub use wan_ext::*;
+pub use wol::*;
 
 use async_trait::async_trait;
 

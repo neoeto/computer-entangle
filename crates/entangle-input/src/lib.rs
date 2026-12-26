@@ -1,10 +1,12 @@
 //! Cross-platform input injection, keymap translation, DPI coordinate mapping, and clipboard sync.
 
 pub mod clipboard;
+pub mod cursor;
 pub mod injector;
 pub mod keymap;
 
 pub use clipboard::*;
+pub use cursor::*;
 pub use injector::*;
 pub use keymap::*;
 

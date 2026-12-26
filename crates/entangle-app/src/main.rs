@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod keymap;
 mod message;
 mod renderer;
+mod tray;
 mod ui;
 
 use app::{EntangleApp, LaunchArgs};
@@ -11,6 +13,7 @@ use app::{EntangleApp, LaunchArgs};
 fn parse_launch_args() -> LaunchArgs {
     let mut profile = None;
     let mut port_override = None;
+    let mut minimized = false;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -20,12 +23,16 @@ fn parse_launch_args() -> LaunchArgs {
             "--port" => {
                 port_override = iter.next().and_then(|s| s.parse::<u16>().ok());
             }
+            "--minimized" => {
+                minimized = true;
+            }
             _ => {}
         }
     }
     LaunchArgs {
         profile,
         port_override,
+        minimized,
     }
 }
 

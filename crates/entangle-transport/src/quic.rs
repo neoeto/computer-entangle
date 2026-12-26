@@ -111,6 +111,22 @@ impl QuicTransport {
             .unwrap_or(WanSignalingStatus::Disabled)
     }
 
+    /// Trigger a lightweight WAN online-status refresh for a list of device IDs.
+    pub fn query_wan_presence(&self, device_ids: &[DeviceId]) {
+        if let Some(agent) = self.wan_agent.read().as_ref() {
+            agent.query_online_peers(device_ids);
+        }
+    }
+
+    /// Return the latest known WAN online/offline states keyed by `DeviceId`.
+    pub fn wan_presence_snapshot(&self) -> std::collections::HashMap<DeviceId, bool> {
+        self.wan_agent
+            .read()
+            .as_ref()
+            .map(|a| a.peer_presence_snapshot())
+            .unwrap_or_default()
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }

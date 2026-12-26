@@ -65,6 +65,18 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 app.config.require_manual_approval,
                 Message::SettingToggleManualApproval,
             ),
+            toggle_row(
+                "关闭主窗口时最小化到系统托盘",
+                "保持后台持续在线以接收局域网与公网远程连接，可从菜单栏/托盘随时恢复窗口或完全退出",
+                app.config.minimize_to_tray,
+                Message::SettingToggleMinimizeToTray,
+            ),
+            toggle_row(
+                "开机自动启动（无人值守模式）",
+                "系统登录后自动在托盘/菜单栏静默运行（macOS LaunchAgent / Windows 登录启动项）",
+                app.config.auto_start,
+                Message::SettingToggleAutoStart,
+            ),
         ]
         .spacing(12),
         rule::horizontal(1).style(theme::rule_style),

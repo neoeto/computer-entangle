@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -7,26 +7,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use entangle_core::{
-    ActiveControllerInfo, ClientSessionHandle, ConnectRequest, HostEvent, HostServiceHandle,
-    PendingApprovalInfo, PermissionStatus, check_permissions, open_accessibility_settings,
-    open_screen_recording_settings,
+    ActiveControllerInfo, ClientSessionHandle, ConnectRequest, DisconnectKind, HostEvent,
+    HostServiceHandle, PendingApprovalInfo, PermissionStatus, check_permissions,
+    open_accessibility_settings, open_screen_recording_settings,
 };
-use entangle_files::{TransferProgress, default_home_dir, list_dir, list_roots};
-use entangle_identity::{AppConfig, ConfigStore, DeviceIdentity};
+use entangle_files::{
+    TransferProgress, collect_local_files_recursive, default_home_dir, list_dir, list_roots,
+};
+use entangle_identity::{
+    AddressBookEntry, AppConfig, ConfigStore, DeviceId, DeviceIdentity,
+};
 use entangle_proto::{
-    ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent, KeyMapMode,
-    QualityPreset, ResolutionAdaptMode, TransferDirection,
+    CanonicalKey, ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent,
+    KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, TransferDirection, VideoCodecKind,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
-    local_lan_ipv4_addrs,
+    format_mac_address, local_lan_ipv4_addrs, parse_mac_address, send_wake_on_lan,
 };
 use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
 use tokio::sync::mpsc;
 
+use crate::autostart;
 use crate::keymap::physical_to_canonical;
 use crate::message::{ConnectedSessionPayload, HomeTab, Message, next_quality_preset};
 use crate::renderer::pipeline::ViewScaleMode;
+use crate::tray::{AppTray, TrayAction};
 use crate::ui::{files, home, session, theme};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -63,12 +69,53 @@ fn apply_macos_dock_icon() {}
 pub struct LaunchArgs {
     pub profile: Option<String>,
     pub port_override: Option<u16>,
+    pub minimized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerOnlineState {
+    LanOnline,
+    WanOnline,
+    Offline,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddressBookEditor {
+    pub editing_id: Option<String>,
+    pub alias: String,
+    pub device_id: String,
+    pub addr: String,
+    pub group: String,
+    pub mac_address: String,
+    pub broadcast_addr: String,
+    pub note: String,
+    pub os: OsKind,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconnectState {
+    pub attempt: u32,
+    pub next_retry_at: Instant,
+    pub in_flight: bool,
+    pub last_error: Option<String>,
+}
+
+pub fn reconnect_backoff_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => 15,
+    }
 }
 
 pub enum WindowKind {
     Main,
-    Session(SessionWindowState),
-    Files(FilesWindowState),
+    Session(Box<SessionWindowState>),
+    Files(Box<FilesWindowState>),
 }
 
 const TOOLBAR_LOGICAL_HEIGHT: f32 = 42.0;
@@ -90,8 +137,12 @@ pub struct SessionWindowState {
     pub audio_volume: f32,
     pub clipboard_enabled: bool,
     pub keymap_mode: KeyMapMode,
+    pub ime_passthrough: bool,
+    pub ime_preedit: String,
+    pub suppressed_keys: HashSet<CanonicalKey>,
     pub toolbar_visible: bool,
     pub last_frame_id: u64,
+    pub reconnect: Option<ReconnectState>,
 }
 
 impl SessionWindowState {
@@ -107,6 +158,44 @@ impl SessionWindowState {
         self.handle
             .update_viewport(phys_w, phys_h, sf, self.adapt_mode);
     }
+
+    fn restore_state_to_host(&self, preferred_codec: VideoCodecKind) {
+        self.handle
+            .select_display(self.active_display_id, Some(preferred_codec), self.quality);
+        self.sync_viewport_to_host();
+        self.handle.set_chroma_mode(self.chroma_mode);
+        self.handle.set_audio_muted(self.audio_muted);
+        self.handle.set_audio_volume(self.audio_volume);
+        self.handle.set_clipboard_enabled(self.clipboard_enabled);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FileActionDialog {
+    CreateDir {
+        is_remote: bool,
+        name: String,
+    },
+    Rename {
+        is_remote: bool,
+        original_path: String,
+        new_name: String,
+    },
+    ConfirmDelete {
+        is_remote: bool,
+        /// `(full_path, display_name, is_dir)`
+        targets: Vec<(String, String, bool)>,
+    },
+}
+
+impl FileActionDialog {
+    pub fn is_remote(&self) -> bool {
+        match self {
+            Self::CreateDir { is_remote, .. }
+            | Self::Rename { is_remote, .. }
+            | Self::ConfirmDelete { is_remote, .. } => *is_remote,
+        }
+    }
 }
 
 pub struct FilesWindowState {
@@ -114,10 +203,14 @@ pub struct FilesWindowState {
     pub local_dir: PathBuf,
     pub local_roots: Vec<FileEntry>,
     pub local_entries: Vec<FileEntry>,
+    pub local_error: Option<String>,
+    pub selected_local: BTreeSet<PathBuf>,
     pub remote_dir: String,
     pub remote_roots: Vec<FileEntry>,
     pub remote_entries: Vec<FileEntry>,
     pub remote_error: Option<String>,
+    pub selected_remote: BTreeSet<String>,
+    pub dialog: Option<FileActionDialog>,
     pub transfers: Vec<TransferProgress>,
     pub cancel_flags: BTreeMap<u64, Arc<AtomicBool>>,
 }
@@ -150,7 +243,11 @@ pub struct EntangleApp {
     last_permission_check: Instant,
     pub wan_status: WanSignalingStatus,
     pub wan_stun_input: String,
+    pub wan_presence: HashMap<DeviceId, bool>,
+    last_presence_poll: Instant,
+    last_ip_poll: Instant,
     pub discovered_peers: Vec<DiscoveredPeer>,
+    pub address_book_editor: Option<AddressBookEditor>,
     pub connect_addr: String,
     pub connect_pin: String,
     pub remember_trust: bool,
@@ -160,6 +257,12 @@ pub struct EntangleApp {
     pub status_banner_at: Option<Instant>,
     pub copied_feedback: Option<(&'static str, Instant)>,
     pub selected_peer_id: Option<entangle_identity::DeviceId>,
+
+    // System tray / menu bar handle & action channel
+    tray: Option<AppTray>,
+    tray_init_attempted: bool,
+    tray_tx: mpsc::UnboundedSender<TrayAction>,
+    tray_rx: mpsc::UnboundedReceiver<TrayAction>,
 
     // Event receiver from HostService & File Transfers
     host_events_rx: tokio::sync::broadcast::Receiver<HostEvent>,
@@ -210,13 +313,28 @@ impl EntangleApp {
         let current_pin = host.current_pin();
         let host_enabled = host.is_host_enabled();
         let (transfer_progress_tx, transfer_progress_rx) = mpsc::channel(128);
+        let (tray_tx, tray_rx) = mpsc::unbounded_channel();
 
-        let (_id, open_task) = window::open(window::Settings {
-            size: Size::new(1140.0, 720.0),
-            min_size: Some(Size::new(900.0, 580.0)),
-            icon: app_window_icon(),
-            ..window::Settings::default()
-        });
+        // Sync auto_start toggle with actual OS login-item state
+        config.auto_start = autostart::is_auto_start_enabled();
+
+        let initial_tab = if !config.address_book.is_empty() {
+            HomeTab::AddressBook
+        } else {
+            HomeTab::LanDiscovery
+        };
+
+        let boot_task = if args.minimized {
+            Task::done(Message::Tick)
+        } else {
+            let (_id, open_task) = window::open(window::Settings {
+                size: Size::new(1140.0, 720.0),
+                min_size: Some(Size::new(900.0, 580.0)),
+                icon: app_window_icon(),
+                ..window::Settings::default()
+            });
+            open_task.map(Message::MainWindowOpened)
+        };
 
         let app = Self {
             store,
@@ -232,7 +350,7 @@ impl EntangleApp {
             pending_sessions: BTreeMap::new(),
             pending_files: BTreeMap::new(),
             next_session_key: 1,
-            home_tab: HomeTab::LanDiscovery,
+            home_tab: initial_tab,
             host_enabled,
             current_pin,
             show_pin: true,
@@ -242,7 +360,11 @@ impl EntangleApp {
             last_permission_check: Instant::now(),
             wan_status,
             wan_stun_input,
+            wan_presence: HashMap::new(),
+            last_presence_poll: Instant::now() - Duration::from_secs(60),
+            last_ip_poll: Instant::now(),
             discovered_peers: Vec::new(),
+            address_book_editor: None,
             connect_addr: String::new(),
             connect_pin: String::new(),
             remember_trust: true,
@@ -252,13 +374,17 @@ impl EntangleApp {
             status_banner_at: None,
             copied_feedback: None,
             selected_peer_id: None,
+            tray: None,
+            tray_init_attempted: false,
+            tray_tx,
+            tray_rx,
             host_events_rx,
             transfer_progress_tx,
             transfer_progress_rx,
         };
 
         apply_macos_dock_icon();
-        (app, open_task.map(Message::MainWindowOpened))
+        (app, boot_task)
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -308,8 +434,8 @@ impl EntangleApp {
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
         ];
 
-        // Event-driven video frame wakeup: renders immediately when each decoded frame arrives
-        // with zero fixed-interval polling jitter and ~0% idle CPU when the desktop is static.
+        // Event-driven video frame & cursor shape wakeup: renders immediately when each decoded
+        // frame or remote cursor shape change arrives with ~0% idle CPU when static.
         for kind in self.windows.values() {
             if let WindowKind::Session(s) = kind {
                 let data = FrameWatchSubscription {
@@ -317,6 +443,12 @@ impl EntangleApp {
                     rx: s.handle.frame_subscription(),
                 };
                 subs.push(Subscription::run_with(data, build_frame_watch_stream));
+
+                let cur_data = CursorWatchSubscription {
+                    session_key: s.session_key,
+                    rx: s.handle.cursor_subscription(),
+                };
+                subs.push(Subscription::run_with(cur_data, build_cursor_watch_stream));
             }
         }
 
@@ -336,6 +468,7 @@ impl EntangleApp {
         match message {
             Message::MainWindowOpened(id) => {
                 apply_macos_dock_icon();
+                self.ensure_tray_initialized();
                 self.main_window = Some(id);
                 self.windows.insert(id, WindowKind::Main);
                 Task::none()
@@ -370,11 +503,16 @@ impl EntangleApp {
                         audio_volume: 1.0,
                         clipboard_enabled: self.config.clipboard_sync_enabled,
                         keymap_mode: KeyMapMode::SmartCrossOs,
+                        ime_passthrough: true,
+                        ime_preedit: String::new(),
+                        suppressed_keys: HashSet::new(),
                         toolbar_visible: true,
                         last_frame_id: 0,
+                        reconnect: None,
                     };
                     state.sync_viewport_to_host();
-                    self.windows.insert(window_id, WindowKind::Session(state));
+                    self.windows
+                        .insert(window_id, WindowKind::Session(Box::new(state)));
 
                     return Task::batch([
                         window::size(window_id).map(move |sz| Message::SessionWindowGeometry {
@@ -422,14 +560,19 @@ impl EntangleApp {
                         local_dir,
                         local_roots,
                         local_entries,
+                        local_error: None,
+                        selected_local: BTreeSet::new(),
                         remote_dir: String::new(),
                         remote_roots: Vec::new(),
                         remote_entries: Vec::new(),
                         remote_error: None,
+                        selected_remote: BTreeSet::new(),
+                        dialog: None,
                         transfers: Vec::new(),
                         cancel_flags: BTreeMap::new(),
                     };
-                    self.windows.insert(window_id, WindowKind::Files(state));
+                    self.windows
+                        .insert(window_id, WindowKind::Files(Box::new(state)));
 
                     return Task::perform(
                         async move {
@@ -450,14 +593,11 @@ impl EntangleApp {
                     match kind {
                         WindowKind::Main => {
                             self.main_window = None;
-                            // Disconnect all active outbound sessions and exit app
-                            for w in self.windows.values() {
-                                if let WindowKind::Session(s) = w {
-                                    s.handle.disconnect();
-                                }
+                            // Keep running quietly in the menu bar / system tray when enabled
+                            if self.config.minimize_to_tray && self.tray.is_some() {
+                                return Task::none();
                             }
-                            self.transport.close();
-                            return iced::exit();
+                            return self.shutdown_and_exit();
                         }
                         WindowKind::Session(s) => {
                             s.handle.send_input(InputEvent::ReleaseAll);
@@ -470,8 +610,9 @@ impl EntangleApp {
                         }
                     }
                 }
-                if self.windows.is_empty() {
-                    iced::exit()
+                if self.windows.is_empty() && !(self.config.minimize_to_tray && self.tray.is_some())
+                {
+                    self.shutdown_and_exit()
                 } else {
                     Task::none()
                 }
@@ -483,6 +624,14 @@ impl EntangleApp {
                     self.permissions = check_permissions();
                     self.last_permission_check = Instant::now();
                 }
+
+                // Support dropping files OR folders directly onto a Files window
+                if let Event::Window(window::Event::FileDropped(local_path)) = &event
+                    && matches!(self.windows.get(&window_id), Some(WindowKind::Files(_)))
+                {
+                    return self.enqueue_local_upload_path(window_id, local_path.clone());
+                }
+
                 let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
@@ -495,8 +644,35 @@ impl EntangleApp {
                         sess.scale_factor = new_sf.max(0.5);
                         sess.sync_viewport_to_host();
                     }
-                    Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
+                    Event::Keyboard(keyboard::Event::KeyPressed {
+                        physical_key,
+                        modifiers,
+                        text,
+                        ..
+                    }) => {
                         if let Some(key) = physical_to_canonical(physical_key) {
+                            let has_shortcut_mod =
+                                modifiers.control() || modifiers.logo() || modifiers.alt();
+                            if sess.ime_passthrough && !has_shortcut_mod {
+                                // While IME is actively composing preedit text, suppress non-modifier
+                                // keystrokes so pinyin/kana keys do not leak to the remote desktop.
+                                if !sess.ime_preedit.is_empty() && !is_modifier_key(key) {
+                                    sess.suppressed_keys.insert(key);
+                                    return Task::none();
+                                }
+                                // Direct non-ASCII Unicode punctuation/characters (e.g. "，。！？")
+                                // emitted without a preedit step are forwarded via TextInput.
+                                if let Some(txt) = text.as_deref()
+                                    && !txt.is_empty()
+                                    && txt.chars().any(|c| !c.is_ascii() && !c.is_control())
+                                {
+                                    sess.suppressed_keys.insert(key);
+                                    sess.handle.send_input(InputEvent::TextInput {
+                                        text: txt.to_string(),
+                                    });
+                                    return Task::none();
+                                }
+                            }
                             sess.handle.send_input(InputEvent::Key {
                                 key,
                                 pressed: true,
@@ -506,6 +682,9 @@ impl EntangleApp {
                     }
                     Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
                         if let Some(key) = physical_to_canonical(physical_key) {
+                            if sess.suppressed_keys.remove(&key) {
+                                return Task::none();
+                            }
                             sess.handle.send_input(InputEvent::Key {
                                 key,
                                 pressed: false,
@@ -514,21 +693,17 @@ impl EntangleApp {
                         }
                     }
                     Event::Window(window::Event::Unfocused) => {
+                        sess.ime_preedit.clear();
+                        sess.suppressed_keys.clear();
                         sess.handle.send_input(InputEvent::ReleaseAll);
                     }
                     Event::Window(window::Event::FileDropped(local_path))
-                        if local_path.is_file() =>
+                        if local_path.exists() =>
                     {
                         let handle = sess.handle.clone();
-                        let file_name = local_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "uploaded.bin".into());
-                        let tid = handle.next_transfer_id();
-                        let cancel = Arc::new(AtomicBool::new(false));
                         return Task::perform(
                             async move {
-                                // Upload dropped file into remote user's Downloads or Home root
+                                // Upload dropped file or folder recursively into remote Downloads / Home
                                 let target_dir = match handle
                                     .file_control(FileControlRequest::ListRoots)
                                     .await
@@ -541,10 +716,13 @@ impl EntangleApp {
                                         .unwrap_or_else(|| ".".into()),
                                     _ => ".".into(),
                                 };
-                                let remote_path = join_remote_path(&target_dir, &file_name);
-                                let _ = handle
-                                    .upload_file(tid, local_path, remote_path, cancel, None)
-                                    .await;
+                                upload_local_path_to_remote_dir(
+                                    handle,
+                                    local_path,
+                                    target_dir,
+                                    None,
+                                )
+                                .await;
                             },
                             |_| Message::Tick,
                         );
@@ -564,18 +742,56 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::CursorShapeChanged => {
+                // Redraw session view so Iced immediately applies updated mouse::Interaction
+                Task::none()
+            }
+            Message::TrayActionReceived(action) => self.handle_tray_action(action),
             Message::Tick => {
+                // Lazily initialize tray on main UI thread once Iced event loop is active
+                self.ensure_tray_initialized();
+
+                // Drain any pending tray menu / icon interactions
+                let mut tray_actions = Vec::new();
+                while let Ok(act) = self.tray_rx.try_recv() {
+                    tray_actions.push(act);
+                }
+                if !tray_actions.is_empty() {
+                    let tasks: Vec<Task<Message>> = tray_actions
+                        .into_iter()
+                        .map(|a| self.handle_tray_action(a))
+                        .collect();
+                    return Task::batch(tasks);
+                }
+
                 if !self.permissions.all_granted()
                     && self.last_permission_check.elapsed() >= Duration::from_secs(1)
                 {
                     self.permissions = check_permissions();
                     self.last_permission_check = Instant::now();
                 }
+
+                // Refresh local LAN IPv4 addresses every 3s so Wi-Fi/hotspot switches reflect immediately
+                if self.last_ip_poll.elapsed() >= Duration::from_secs(3) {
+                    self.last_ip_poll = Instant::now();
+                    self.local_ips = local_lan_ipv4_addrs();
+                }
+
                 // Poll mDNS discovered peers & WAN signaling status
                 if let Some(disc) = &self.discovery {
                     self.discovered_peers = disc.snapshot();
                 }
+                let prev_wan = self.wan_status.clone();
                 self.wan_status = self.transport.wan_status();
+                self.wan_presence = self.transport.wan_presence_snapshot();
+
+                if self.wan_status == WanSignalingStatus::Connected
+                    && (prev_wan != WanSignalingStatus::Connected
+                        || self.last_presence_poll.elapsed() >= Duration::from_secs(15))
+                {
+                    self.query_all_saved_presence();
+                }
+
                 // Drain HostService events
                 while let Ok(ev) = self.host_events_rx.try_recv() {
                     self.handle_host_event(ev);
@@ -596,23 +812,68 @@ impl EntangleApp {
                     self.status_banner = None;
                     self.status_banner_at = None;
                 }
-                // Update last_frame_id on active session windows & auto-close disconnected ones
-                let mut dead_sessions = Vec::new();
+
+                // Inspect active session windows: handle graceful closes vs network-loss auto-reconnect
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+                let mut close_windows = Vec::new();
+                let mut reconnect_launches: Vec<(window::Id, ConnectRequest)> = Vec::new();
+                let mut remote_close_notice: Option<String> = None;
+                let now = Instant::now();
+
                 for (wid, kind) in &mut self.windows {
-                    if let WindowKind::Session(s) = kind {
-                        if !s.handle.is_connected() {
-                            dead_sessions.push(*wid);
-                        } else if let Some(frame) = s.handle.latest_frame() {
+                    let WindowKind::Session(s) = kind else {
+                        continue;
+                    };
+                    if s.handle.is_connected() {
+                        if let Some(frame) = s.handle.latest_frame() {
                             s.last_frame_id = frame.frame_id;
+                        }
+                        continue;
+                    }
+
+                    // Already in auto-reconnect cycle?
+                    if let Some(rc) = &mut s.reconnect {
+                        if !rc.in_flight && now >= rc.next_retry_at {
+                            rc.in_flight = true;
+                            rc.attempt += 1;
+                            reconnect_launches.push((*wid, s.handle.connect_request.clone()));
+                        }
+                        continue;
+                    }
+
+                    match s.handle.disconnect_kind() {
+                        DisconnectKind::UserClosed => {
+                            close_windows.push(*wid);
+                        }
+                        DisconnectKind::RemoteClosed(reason) => {
+                            remote_close_notice = Some(format!(
+                                "{} 已结束会话: {reason}",
+                                s.handle.host_name
+                            ));
+                            close_windows.push(*wid);
+                        }
+                        DisconnectKind::NetworkLost | DisconnectKind::StillConnected => {
+                            // Unexpected network drop -> enter exponential-backoff auto-reconnect!
+                            s.reconnect = Some(ReconnectState {
+                                attempt: 0,
+                                next_retry_at: now + Duration::from_secs(reconnect_backoff_secs(0)),
+                                in_flight: false,
+                                last_error: None,
+                            });
                         }
                     }
                 }
-                if !dead_sessions.is_empty() {
-                    let tasks: Vec<Task<Message>> =
-                        dead_sessions.into_iter().map(window::close).collect();
-                    return Task::batch(tasks);
+
+                if let Some(msg) = remote_close_notice {
+                    self.set_status_banner(msg);
                 }
-                Task::none()
+                for wid in close_windows {
+                    tasks.push(window::close(wid));
+                }
+                for (wid, req) in reconnect_launches {
+                    tasks.push(self.spawn_reconnect_task(wid, req));
+                }
+                Task::batch(tasks)
             }
             Message::SelectHomeTab(tab) => {
                 self.home_tab = tab;
@@ -633,6 +894,7 @@ impl EntangleApp {
                         disc.stop_advertising();
                     }
                 }
+                self.sync_tray_state();
                 Task::none()
             }
             Message::ToggleShowPin => {
@@ -641,6 +903,7 @@ impl EntangleApp {
             }
             Message::RotatePin => {
                 self.current_pin = self.host.rotate_pin();
+                self.sync_tray_state();
                 self.set_status_banner("已刷新 6 位临时连接码");
                 Task::none()
             }
@@ -661,6 +924,7 @@ impl EntangleApp {
             Message::KickActiveController => {
                 self.host.disconnect_active_controller("本机主动断开");
                 self.active_controller = None;
+                self.sync_tray_state();
                 Task::none()
             }
             Message::RespondApproval { request_id, allow } => {
@@ -809,11 +1073,17 @@ impl EntangleApp {
                 match result {
                     Ok(payload) => {
                         let handle = payload.handle;
+                        let discovered_mac = self
+                            .discovered_peers
+                            .iter()
+                            .find(|p| p.device_id == handle.host_device_id)
+                            .and_then(|p| p.mac_address.clone());
                         self.config.record_recent_peer(
                             Some(handle.host_device_id.clone()),
                             handle.host_name.clone(),
                             target_addr,
                             handle.host_os,
+                            discovered_mac,
                         );
                         let _ = self.store.save(&self.config);
                         self.host.update_config(|c| *c = self.config.clone());
@@ -944,6 +1214,38 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::SessionToggleImePassthrough(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.ime_passthrough = !s.ime_passthrough;
+                    s.ime_preedit.clear();
+                    s.suppressed_keys.clear();
+                    // Release any held keys cleanly when switching input mode
+                    s.handle.send_input(InputEvent::ReleaseAll);
+                }
+                Task::none()
+            }
+            Message::SessionImePreedit(win_id, text) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.ime_preedit = text;
+                }
+                Task::none()
+            }
+            Message::SessionImeCommit(win_id, text) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.ime_preedit.clear();
+                    if !text.is_empty() {
+                        s.handle.send_input(InputEvent::TextInput { text });
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionImeClosed(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.ime_preedit.clear();
+                    s.suppressed_keys.clear();
+                }
+                Task::none()
+            }
             Message::SessionSendSpecial(win_id, combo) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get(&win_id) {
                     s.handle.send_input(InputEvent::SpecialCombo(combo));
@@ -975,6 +1277,69 @@ impl EntangleApp {
                     session_key: key,
                 })
             }
+            Message::SessionReconnectNow(win_id) => {
+                let req = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if let Some(rc) = &mut s.reconnect {
+                        if rc.in_flight {
+                            return Task::none();
+                        }
+                        rc.in_flight = true;
+                        rc.attempt += 1;
+                        Some(s.handle.connect_request.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(req) = req {
+                    self.spawn_reconnect_task(win_id, req)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SessionReconnectFinished { window_id, result } => {
+                let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) else {
+                    if let Ok(payload) = result {
+                        payload.handle.disconnect();
+                    }
+                    return Task::none();
+                };
+                match result {
+                    Ok(payload) => {
+                        let host_name = payload.handle.host_name.clone();
+                        s.handle = payload.handle;
+                        s.reconnect = None;
+                        // Bump session_key so frame & cursor watch subscriptions rebind to the new handle
+                        self.next_session_key += 1;
+                        s.session_key = self.next_session_key;
+                        s.last_frame_id = 0;
+                        s.restore_state_to_host(self.config.preferred_codec);
+                        self.set_status_banner(format!("已自动恢复与 {host_name} 的连接"));
+                        Task::none()
+                    }
+                    Err(err) => {
+                        // Permanent auth/rejection errors should not keep spinning indefinitely
+                        let permanent = err.contains("连接码")
+                            || err.contains("密码")
+                            || err.contains("拒绝")
+                            || err.contains("证书");
+                        if permanent {
+                            self.set_status_banner(format!("重连被拒绝: {err}"));
+                            return window::close(window_id);
+                        }
+                        let attempt = s.reconnect.as_ref().map(|r| r.attempt).unwrap_or(1);
+                        let delay = reconnect_backoff_secs(attempt);
+                        s.reconnect = Some(ReconnectState {
+                            attempt,
+                            next_retry_at: Instant::now() + Duration::from_secs(delay),
+                            in_flight: false,
+                            last_error: Some(err),
+                        });
+                        Task::none()
+                    }
+                }
+            }
             Message::SessionDisconnect(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get(&win_id) {
                     s.handle.disconnect();
@@ -989,6 +1354,8 @@ impl EntangleApp {
                 {
                     f.local_dir = path;
                     f.local_entries = entries;
+                    f.selected_local.clear();
+                    f.local_error = None;
                 }
                 Task::none()
             }
@@ -999,12 +1366,17 @@ impl EntangleApp {
                 {
                     f.local_dir = parent;
                     f.local_entries = entries;
+                    f.selected_local.clear();
+                    f.local_error = None;
                 }
                 Task::none()
             }
             Message::FilesLocalRefresh(win_id) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
                     f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
+                    f.selected_local
+                        .retain(|p| f.local_entries.iter().any(|e| std::path::Path::new(&e.path) == p.as_path()));
+                    f.local_error = None;
                 }
                 Task::none()
             }
@@ -1061,6 +1433,7 @@ impl EntangleApp {
                         Ok(entries) => {
                             f.remote_dir = path;
                             f.remote_entries = entries;
+                            f.selected_remote.clear();
                             f.remote_error = None;
                         }
                         Err(e) => {
@@ -1070,101 +1443,301 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::FilesToggleSelectLocal(win_id, path) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id)
+                    && !f.selected_local.remove(&path)
+                {
+                    f.selected_local.insert(path);
+                }
+                Task::none()
+            }
+            Message::FilesToggleSelectAllLocal(win_id) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    if !f.local_entries.is_empty()
+                        && f.selected_local.len() == f.local_entries.len()
+                    {
+                        f.selected_local.clear();
+                    } else {
+                        f.selected_local = f
+                            .local_entries
+                            .iter()
+                            .map(|e| PathBuf::from(&e.path))
+                            .collect();
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesToggleSelectRemote(win_id, path) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id)
+                    && !f.selected_remote.remove(&path)
+                {
+                    f.selected_remote.insert(path);
+                }
+                Task::none()
+            }
+            Message::FilesToggleSelectAllRemote(win_id) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    if !f.remote_entries.is_empty()
+                        && f.selected_remote.len() == f.remote_entries.len()
+                    {
+                        f.selected_remote.clear();
+                    } else {
+                        f.selected_remote =
+                            f.remote_entries.iter().map(|e| e.path.clone()).collect();
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesPromptCreateDir {
+                window_id,
+                is_remote,
+            } => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    f.dialog = Some(FileActionDialog::CreateDir {
+                        is_remote,
+                        name: String::new(),
+                    });
+                }
+                Task::none()
+            }
+            Message::FilesPromptRename {
+                window_id,
+                is_remote,
+            } => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    if is_remote {
+                        if let Some(path) = f.selected_remote.iter().next().cloned()
+                            && let Some(entry) = f.remote_entries.iter().find(|e| e.path == path)
+                        {
+                            f.dialog = Some(FileActionDialog::Rename {
+                                is_remote: true,
+                                original_path: path,
+                                new_name: entry.name.clone(),
+                            });
+                        }
+                    } else if let Some(path) = f.selected_local.iter().next().cloned()
+                        && let Some(entry) = f
+                            .local_entries
+                            .iter()
+                            .find(|e| std::path::Path::new(&e.path) == path.as_path())
+                    {
+                        f.dialog = Some(FileActionDialog::Rename {
+                            is_remote: false,
+                            original_path: entry.path.clone(),
+                            new_name: entry.name.clone(),
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesPromptDelete {
+                window_id,
+                is_remote,
+            } => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    let targets: Vec<(String, String, bool)> = if is_remote {
+                        f.remote_entries
+                            .iter()
+                            .filter(|e| f.selected_remote.contains(&e.path))
+                            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
+                            .collect()
+                    } else {
+                        f.local_entries
+                            .iter()
+                            .filter(|e| f.selected_local.contains(&PathBuf::from(&e.path)))
+                            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
+                            .collect()
+                    };
+                    if !targets.is_empty() {
+                        f.dialog = Some(FileActionDialog::ConfirmDelete { is_remote, targets });
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesDialogInputChanged(win_id, val) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    match &mut f.dialog {
+                        Some(FileActionDialog::CreateDir { name, .. }) => *name = val,
+                        Some(FileActionDialog::Rename { new_name, .. }) => *new_name = val,
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesDialogCancel(win_id) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    f.dialog = None;
+                }
+                Task::none()
+            }
+            Message::FilesDialogConfirm(win_id) => self.confirm_file_dialog(win_id),
+            Message::FilesRemoteMutated { window_id, result } => {
+                let mut refresh_dir = None;
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    match result {
+                        Ok(()) => {
+                            f.remote_error = None;
+                            f.selected_remote.clear();
+                            if !f.remote_dir.is_empty() {
+                                refresh_dir = Some(f.remote_dir.clone());
+                            }
+                        }
+                        Err(e) => {
+                            f.remote_error = Some(e);
+                        }
+                    }
+                }
+                if let Some(dir) = refresh_dir {
+                    self.load_remote_dir(window_id, dir)
+                } else {
+                    Task::none()
+                }
+            }
             Message::FilesUpload {
                 window_id,
                 local_path,
-            } => {
-                let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) else {
-                    return Task::none();
-                };
-                if f.remote_dir.is_empty() {
-                    return Task::none();
-                }
-                let file_name = local_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "file.bin".into());
-                let remote_path = join_remote_path(&f.remote_dir, &file_name);
-                let transfer_id = f.handle.next_transfer_id();
-                let cancel = Arc::new(AtomicBool::new(false));
-                f.cancel_flags.insert(transfer_id, cancel.clone());
-                f.transfers.insert(
-                    0,
-                    TransferProgress {
-                        transfer_id,
-                        direction: TransferDirection::Upload,
-                        file_name,
-                        bytes_done: 0,
-                        total_bytes: std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0),
-                        speed_bytes_per_sec: 0,
-                        status: entangle_files::TransferStatus::Running,
-                    },
-                );
-
-                let handle = f.handle.clone();
-                let ui_tx = self.transfer_progress_tx.clone();
-                tokio::spawn(async move {
-                    let (ptx, mut prx) = mpsc::channel(32);
-                    let forward_tx = ui_tx.clone();
-                    tokio::spawn(async move {
-                        while let Some(p) = prx.recv().await {
-                            let _ = forward_tx.send((window_id, p)).await;
-                        }
-                    });
-                    if let Err(e) = handle
-                        .upload_file(transfer_id, local_path, remote_path, cancel, Some(ptx))
-                        .await
-                    {
-                        tracing::warn!("upload failed: {e}");
+            } => self.enqueue_local_upload_path(window_id, local_path),
+            Message::FilesUploadBatch(win_id) => {
+                let paths: Vec<PathBuf> = match self.windows.get_mut(&win_id) {
+                    Some(WindowKind::Files(f)) => {
+                        let selected: Vec<PathBuf> = f.selected_local.iter().cloned().collect();
+                        f.selected_local.clear();
+                        selected
                     }
-                });
-                Task::none()
+                    _ => Vec::new(),
+                };
+                let tasks: Vec<Task<Message>> = paths
+                    .into_iter()
+                    .map(|p| self.enqueue_local_upload_path(win_id, p))
+                    .collect();
+                Task::batch(tasks)
             }
             Message::FilesDownload {
                 window_id,
                 remote_entry,
+            } => self.enqueue_remote_download_entry(window_id, remote_entry),
+            Message::FilesDownloadBatch(win_id) => {
+                let entries: Vec<FileEntry> = match self.windows.get_mut(&win_id) {
+                    Some(WindowKind::Files(f)) => {
+                        let selected: Vec<FileEntry> = f
+                            .remote_entries
+                            .iter()
+                            .filter(|e| f.selected_remote.contains(&e.path))
+                            .cloned()
+                            .collect();
+                        f.selected_remote.clear();
+                        selected
+                    }
+                    _ => Vec::new(),
+                };
+                let tasks: Vec<Task<Message>> = entries
+                    .into_iter()
+                    .map(|e| self.enqueue_remote_download_entry(win_id, e))
+                    .collect();
+                Task::batch(tasks)
+            }
+            Message::FilesDownloadDirPrepared {
+                window_id,
+                local_base,
+                rel_dirs,
+                files,
             } => {
                 let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
-                let local_dest = f.local_dir.join(&remote_entry.name);
-                let transfer_id = f.handle.next_transfer_id();
-                let cancel = Arc::new(AtomicBool::new(false));
-                f.cancel_flags.insert(transfer_id, cancel.clone());
-                f.transfers.insert(
-                    0,
-                    TransferProgress {
-                        transfer_id,
-                        direction: TransferDirection::Download,
-                        file_name: remote_entry.name.clone(),
-                        bytes_done: 0,
-                        total_bytes: remote_entry.size,
-                        speed_bytes_per_sec: 0,
-                        status: entangle_files::TransferStatus::Running,
-                    },
-                );
+                let _ = std::fs::create_dir_all(&local_base);
+                for rel_dir in rel_dirs {
+                    let _ = std::fs::create_dir_all(join_local_rel(&local_base, &rel_dir));
+                }
+                if files.is_empty() {
+                    f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
+                    return Task::none();
+                }
+
+                let mut queue_items = Vec::with_capacity(files.len());
+                let root_name = local_base
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+
+                for (remote_full, rel_posix, size) in files {
+                    let tid = f.handle.next_transfer_id();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    f.cancel_flags.insert(tid, cancel.clone());
+                    let display_name = if root_name.is_empty() {
+                        rel_posix.clone()
+                    } else {
+                        format!("{root_name}/{rel_posix}")
+                    };
+                    f.transfers.insert(
+                        0,
+                        TransferProgress {
+                            transfer_id: tid,
+                            direction: TransferDirection::Download,
+                            file_name: display_name.clone(),
+                            bytes_done: 0,
+                            total_bytes: size,
+                            speed_bytes_per_sec: 0,
+                            status: entangle_files::TransferStatus::Running,
+                        },
+                    );
+                    let local_dest = join_local_rel(&local_base, &rel_posix);
+                    queue_items.push((tid, remote_full, local_dest, display_name, size, cancel));
+                }
 
                 let handle = f.handle.clone();
                 let ui_tx = self.transfer_progress_tx.clone();
                 tokio::spawn(async move {
-                    let (ptx, mut prx) = mpsc::channel(32);
-                    let forward_tx = ui_tx.clone();
-                    tokio::spawn(async move {
-                        while let Some(p) = prx.recv().await {
-                            let _ = forward_tx.send((window_id, p)).await;
+                    for (tid, remote_full, local_dest, display_name, size, cancel) in queue_items {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = ui_tx
+                                .send((
+                                    window_id,
+                                    TransferProgress {
+                                        transfer_id: tid,
+                                        direction: TransferDirection::Download,
+                                        file_name: display_name,
+                                        bytes_done: 0,
+                                        total_bytes: size,
+                                        speed_bytes_per_sec: 0,
+                                        status: entangle_files::TransferStatus::Cancelled,
+                                    },
+                                ))
+                                .await;
+                            continue;
                         }
-                    });
-                    if let Err(e) = handle
-                        .download_file(
-                            transfer_id,
-                            remote_entry.path,
-                            &local_dest,
-                            cancel,
-                            Some(ptx),
-                        )
-                        .await
-                    {
-                        tracing::warn!("download failed: {e}");
+                        let (ptx, mut prx) = mpsc::channel::<TransferProgress>(32);
+                        let forward_tx = ui_tx.clone();
+                        let label = display_name.clone();
+                        let fwd = tokio::spawn(async move {
+                            while let Some(mut p) = prx.recv().await {
+                                p.file_name = label.clone();
+                                let _ = forward_tx.send((window_id, p)).await;
+                            }
+                        });
+                        if let Err(e) = handle
+                            .download_file(tid, remote_full, &local_dest, cancel, Some(ptx))
+                            .await
+                        {
+                            tracing::warn!("recursive download failed for {display_name}: {e}");
+                            let _ = ui_tx
+                                .send((
+                                    window_id,
+                                    TransferProgress {
+                                        transfer_id: tid,
+                                        direction: TransferDirection::Download,
+                                        file_name: display_name,
+                                        bytes_done: 0,
+                                        total_bytes: size,
+                                        speed_bytes_per_sec: 0,
+                                        status: entangle_files::TransferStatus::Failed(
+                                            e.to_string(),
+                                        ),
+                                    },
+                                ))
+                                .await;
+                        }
+                        let _ = fwd.await;
                     }
                 });
                 Task::none()
@@ -1174,6 +1747,276 @@ impl EntangleApp {
                     && let Some(flag) = f.cancel_flags.get(&tid)
                 {
                     flag.store(true, Ordering::Relaxed);
+                }
+                Task::none()
+            }
+
+            // --- Address Book & Wake-on-LAN ---
+            Message::AddressBookStartAdd => {
+                self.address_book_editor = Some(AddressBookEditor::default());
+                Task::none()
+            }
+            Message::AddressBookStartEdit(id) => {
+                if let Some(entry) = self.config.address_book.iter().find(|e| e.id == id) {
+                    self.address_book_editor = Some(AddressBookEditor {
+                        editing_id: Some(entry.id.clone()),
+                        alias: entry.alias.clone(),
+                        device_id: entry
+                            .device_id
+                            .as_ref()
+                            .map(|d| d.as_str().to_string())
+                            .unwrap_or_default(),
+                        addr: entry.addr.clone(),
+                        group: entry.group.clone(),
+                        mac_address: entry.mac_address.clone().unwrap_or_default(),
+                        broadcast_addr: entry.broadcast_addr.clone().unwrap_or_default(),
+                        note: entry.note.clone(),
+                        os: entry.os,
+                        pinned: entry.pinned,
+                    });
+                }
+                Task::none()
+            }
+            Message::AddressBookSaveFromDiscovered(peer) => {
+                let entry = AddressBookEntry {
+                    id: peer.device_id.as_str().to_string(),
+                    device_id: Some(peer.device_id.clone()),
+                    alias: peer.name.clone(),
+                    group: "局域网".into(),
+                    note: String::new(),
+                    addr: peer.addr.to_string(),
+                    os: peer.os,
+                    mac_address: peer.mac_address,
+                    broadcast_addr: None,
+                    pinned: false,
+                    last_connected_unix_secs: 0,
+                };
+                self.config.upsert_address_book_entry(entry);
+                self.persist_config();
+                self.query_all_saved_presence();
+                self.set_status_banner(format!("已将「{}」加入设备地址簿", peer.name));
+                Task::none()
+            }
+            Message::AddressBookSaveFromRecent(peer) => {
+                let id = peer
+                    .device_id
+                    .as_ref()
+                    .map(|d| d.as_str().to_string())
+                    .unwrap_or_else(|| peer.addr.clone());
+                let entry = AddressBookEntry {
+                    id,
+                    device_id: peer.device_id,
+                    alias: peer.name.clone(),
+                    group: String::new(),
+                    note: String::new(),
+                    addr: peer.addr,
+                    os: peer.os,
+                    mac_address: peer.mac_address,
+                    broadcast_addr: None,
+                    pinned: false,
+                    last_connected_unix_secs: peer.last_connected_unix_secs,
+                };
+                self.config.upsert_address_book_entry(entry);
+                self.persist_config();
+                self.query_all_saved_presence();
+                self.set_status_banner(format!("已将「{}」加入设备地址簿", peer.name));
+                Task::none()
+            }
+            Message::AddressBookSaveFromTrusted(dev) => {
+                let entry = AddressBookEntry {
+                    id: dev.device_id.as_str().to_string(),
+                    device_id: Some(dev.device_id.clone()),
+                    alias: dev.name.clone(),
+                    group: "可信".into(),
+                    note: String::new(),
+                    addr: dev.device_id.as_str().to_string(),
+                    os: dev.os,
+                    mac_address: None,
+                    broadcast_addr: None,
+                    pinned: false,
+                    last_connected_unix_secs: 0,
+                };
+                self.config.upsert_address_book_entry(entry);
+                self.persist_config();
+                self.query_all_saved_presence();
+                self.set_status_banner(format!("已将「{}」加入设备地址簿", dev.name));
+                Task::none()
+            }
+            Message::AddressBookFormAliasChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.alias = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormDeviceIdChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.device_id = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormAddrChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.addr = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormGroupChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.group = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormMacChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.mac_address = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormBroadcastChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.broadcast_addr = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormNoteChanged(v) => {
+                if let Some(ed) = &mut self.address_book_editor {
+                    ed.note = v;
+                }
+                Task::none()
+            }
+            Message::AddressBookFormCancel => {
+                self.address_book_editor = None;
+                Task::none()
+            }
+            Message::AddressBookFormSave => {
+                let Some(ed) = self.address_book_editor.clone() else {
+                    return Task::none();
+                };
+                let alias = ed.alias.trim().to_string();
+                if alias.is_empty() {
+                    self.connect_error = Some("请填写设备别名".into());
+                    return Task::none();
+                }
+                let dev_id = if ed.device_id.trim().is_empty() {
+                    None
+                } else if let Some(parsed) = parse_wan_device_id(&ed.device_id) {
+                    Some(parsed)
+                } else {
+                    self.connect_error = Some(
+                        "设备码格式不正确（应为 ENT-XXX-XXX-XXX，或留空仅使用局域网地址）".into(),
+                    );
+                    return Task::none();
+                };
+                let addr = ed.addr.trim().to_string();
+                if dev_id.is_none() && addr.is_empty() {
+                    self.connect_error = Some("公网设备码与局域网地址至少填写一项".into());
+                    return Task::none();
+                }
+                let mac_address = if ed.mac_address.trim().is_empty() {
+                    None
+                } else if let Some(parsed) = parse_mac_address(&ed.mac_address) {
+                    Some(format_mac_address(parsed))
+                } else {
+                    self.connect_error =
+                        Some("MAC 地址格式无效（示例: AA:BB:CC:DD:EE:FF）".into());
+                    return Task::none();
+                };
+                let broadcast_addr = {
+                    let b = ed.broadcast_addr.trim();
+                    if b.is_empty() {
+                        None
+                    } else {
+                        Some(b.to_string())
+                    }
+                };
+                let id = ed.editing_id.unwrap_or_else(|| {
+                    dev_id
+                        .as_ref()
+                        .map(|d| d.as_str().to_string())
+                        .unwrap_or_else(|| format!("addr-{}", uuid::Uuid::new_v4()))
+                });
+
+                self.config.upsert_address_book_entry(AddressBookEntry {
+                    id,
+                    device_id: dev_id,
+                    alias: alias.clone(),
+                    group: ed.group.trim().to_string(),
+                    note: ed.note.trim().to_string(),
+                    addr,
+                    os: ed.os,
+                    mac_address,
+                    broadcast_addr,
+                    pinned: ed.pinned,
+                    last_connected_unix_secs: 0,
+                });
+                self.persist_config();
+                self.address_book_editor = None;
+                self.connect_error = None;
+                self.query_all_saved_presence();
+                self.set_status_banner(format!("已保存地址簿设备「{alias}」"));
+                Task::none()
+            }
+            Message::AddressBookTogglePin(id) => {
+                if self.config.toggle_address_book_pin(&id) {
+                    self.persist_config();
+                }
+                Task::none()
+            }
+            Message::AddressBookDelete(id) => {
+                if self.config.remove_address_book_entry(&id) {
+                    self.persist_config();
+                    self.set_status_banner("已从地址簿移除设备");
+                }
+                Task::none()
+            }
+            Message::AddressBookConnect(id) => {
+                let Some(entry) = self.config.address_book.iter().find(|e| e.id == id).cloned()
+                else {
+                    return Task::none();
+                };
+                // Smart route selection: prefer live LAN mDNS address -> WAN DeviceId -> saved addr
+                let lan_peer = self.discovered_peers.iter().find(|p| {
+                    entry.device_id.as_ref() == Some(&p.device_id)
+                        || (!entry.addr.is_empty() && p.addr.to_string() == entry.addr)
+                });
+                if let Some(peer) = lan_peer {
+                    self.connect_addr = peer.addr.to_string();
+                    self.selected_peer_id = Some(peer.device_id.clone());
+                } else if let Some(ref dev_id) = entry.device_id
+                    && self.config.wan.enabled
+                    && !self.config.wan.signaling_url.trim().is_empty()
+                {
+                    self.connect_addr = dev_id.as_str().to_string();
+                    self.selected_peer_id = Some(dev_id.clone());
+                } else if !entry.addr.is_empty() {
+                    self.connect_addr = entry.addr;
+                    self.selected_peer_id = entry.device_id;
+                } else if let Some(dev_id) = entry.device_id {
+                    self.connect_addr = dev_id.as_str().to_string();
+                    self.selected_peer_id = Some(dev_id);
+                }
+                self.connect_error = None;
+                Task::done(Message::ConnectSubmitted)
+            }
+            Message::AddressBookRefreshPresence => {
+                self.query_all_saved_presence();
+                self.set_status_banner("已刷新设备在线状态");
+                Task::none()
+            }
+            Message::WakeOnLanSend {
+                name,
+                mac,
+                broadcast,
+            } => {
+                match send_wake_on_lan(&mac, broadcast.as_deref()) {
+                    Ok(pkts) => {
+                        self.set_status_banner(format!(
+                            "已向「{name}」({mac}) 发送 {pkts} 个 Wake-on-LAN 唤醒包"
+                        ));
+                    }
+                    Err(e) => {
+                        self.connect_error = Some(format!("唤醒失败: {e}"));
+                    }
                 }
                 Task::none()
             }
@@ -1189,6 +2032,28 @@ impl EntangleApp {
             }
             Message::SettingToggleManualApproval(v) => {
                 self.config.require_manual_approval = v;
+                Task::none()
+            }
+            Message::SettingToggleMinimizeToTray(v) => {
+                self.config.minimize_to_tray = v;
+                self.persist_config();
+                Task::none()
+            }
+            Message::SettingToggleAutoStart(v) => {
+                match autostart::set_auto_start_enabled(v) {
+                    Ok(()) => {
+                        self.config.auto_start = v;
+                        self.persist_config();
+                        self.set_status_banner(if v {
+                            "已开启开机自动启动（登录后静默驻留托盘）"
+                        } else {
+                            "已关闭开机自动启动"
+                        });
+                    }
+                    Err(e) => {
+                        self.set_status_banner(format!("设置开机自启失败: {e}"));
+                    }
+                }
                 Task::none()
             }
             Message::SettingSelectCodec(c) => {
@@ -1265,6 +2130,7 @@ impl EntangleApp {
             }
             HostEvent::PinChanged(pin) => {
                 self.current_pin = pin;
+                self.sync_tray_state();
             }
             HostEvent::ApprovalRequested(info) => {
                 self.pending_approval = Some(info);
@@ -1272,15 +2138,581 @@ impl EntangleApp {
             HostEvent::ControllerConnected(info) => {
                 self.pending_approval = None;
                 self.active_controller = Some(info);
+                self.sync_tray_state();
             }
             HostEvent::ControllerDisconnected { reason, .. } => {
                 self.active_controller = None;
+                self.sync_tray_state();
                 self.set_status_banner(format!("被控会话已结束: {reason}"));
             }
             HostEvent::Error(e) => {
                 self.set_status_banner(format!("被控服务告警: {e}"));
             }
         }
+    }
+
+    fn persist_config(&self) {
+        let _ = self.store.save(&self.config);
+        self.host.update_config(|c| *c = self.config.clone());
+    }
+
+    fn ensure_tray_initialized(&mut self) {
+        if self.tray_init_attempted {
+            return;
+        }
+        self.tray_init_attempted = true;
+        match AppTray::init(
+            APP_ICON_PNG,
+            self.identity.device_id().as_str(),
+            &self.current_pin,
+            self.host_enabled,
+            self.tray_tx.clone(),
+        ) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.sync_tray_state();
+            }
+            Err(e) => {
+                tracing::warn!("system tray initialization skipped: {e}");
+            }
+        }
+    }
+
+    fn sync_tray_state(&self) {
+        if let Some(tray) = &self.tray {
+            tray.sync_state(
+                self.host_enabled,
+                self.identity.device_id().as_str(),
+                &self.current_pin,
+                self.active_controller
+                    .as_ref()
+                    .map(|c| c.device_name.as_str()),
+            );
+        }
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) -> Task<Message> {
+        match action {
+            TrayAction::ShowMainWindow => {
+                if let Some(id) = self.main_window {
+                    window::gain_focus(id)
+                } else {
+                    let (_id, open_task) = window::open(window::Settings {
+                        size: Size::new(1140.0, 720.0),
+                        min_size: Some(Size::new(900.0, 580.0)),
+                        icon: app_window_icon(),
+                        ..window::Settings::default()
+                    });
+                    open_task.map(Message::MainWindowOpened)
+                }
+            }
+            TrayAction::ToggleHostEnabled => {
+                let next = !self.host_enabled;
+                self.update(Message::ToggleHostEnabled(next))
+            }
+            TrayAction::CopyDeviceId => {
+                let val = self.identity.device_id().as_str().to_string();
+                self.update(Message::CopyText {
+                    value: val,
+                    tag: "device_id",
+                    label: "设备码",
+                })
+            }
+            TrayAction::CopyPin => {
+                let val = self.current_pin.clone();
+                self.update(Message::CopyText {
+                    value: val,
+                    tag: "pin",
+                    label: "连接码",
+                })
+            }
+            TrayAction::RotatePin => self.update(Message::RotatePin),
+            TrayAction::KickActiveController => self.update(Message::KickActiveController),
+            TrayAction::QuitApp => self.shutdown_and_exit(),
+        }
+    }
+
+    fn shutdown_and_exit(&mut self) -> Task<Message> {
+        self.tray = None;
+        for w in self.windows.values() {
+            if let WindowKind::Session(s) = w {
+                s.handle.disconnect();
+            }
+        }
+        self.transport.close();
+        iced::exit()
+    }
+
+    fn spawn_reconnect_task(&self, window_id: window::Id, req: ConnectRequest) -> Task<Message> {
+        let transport = self.transport.clone();
+        let identity = self.identity.clone();
+        Task::perform(
+            async move {
+                ClientSessionHandle::connect(&transport, &identity, req)
+                    .await
+                    .map(|handle| ConnectedSessionPayload { handle })
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::SessionReconnectFinished { window_id, result },
+        )
+    }
+
+    fn query_all_saved_presence(&mut self) {
+        self.last_presence_poll = Instant::now();
+        let mut ids: Vec<DeviceId> = self
+            .config
+            .address_book
+            .iter()
+            .filter_map(|e| e.device_id.clone())
+            .collect();
+        for td in &self.config.trusted_devices {
+            if !ids.contains(&td.device_id) {
+                ids.push(td.device_id.clone());
+            }
+        }
+        if !ids.is_empty() {
+            self.transport.query_wan_presence(&ids);
+        }
+    }
+
+    pub fn peer_online_state(&self, device_id: Option<&DeviceId>, addr: &str) -> PeerOnlineState {
+        let on_lan = self.discovered_peers.iter().any(|p| {
+            (device_id.is_some() && device_id == Some(&p.device_id))
+                || (!addr.is_empty() && p.addr.to_string() == addr)
+        });
+        if on_lan {
+            return PeerOnlineState::LanOnline;
+        }
+        if let Some(id) = device_id
+            && let Some(&online) = self.wan_presence.get(id)
+        {
+            return if online {
+                PeerOnlineState::WanOnline
+            } else {
+                PeerOnlineState::Offline
+            };
+        }
+        if self.wan_status == WanSignalingStatus::Connected && device_id.is_some() {
+            PeerOnlineState::Offline
+        } else {
+            PeerOnlineState::Unknown
+        }
+    }
+
+    fn confirm_file_dialog(&mut self, window_id: window::Id) -> Task<Message> {
+        let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) else {
+            return Task::none();
+        };
+        let Some(dialog) = f.dialog.take() else {
+            return Task::none();
+        };
+
+        match dialog {
+            FileActionDialog::CreateDir { is_remote, name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() || trimmed.contains(['/', '\\']) {
+                    let err = "目录名不能为空且不能包含路径分隔符".to_string();
+                    if is_remote {
+                        f.remote_error = Some(err);
+                    } else {
+                        f.local_error = Some(err);
+                    }
+                    return Task::none();
+                }
+                if is_remote {
+                    if f.remote_dir.is_empty() {
+                        return Task::none();
+                    }
+                    let target = join_remote_path(&f.remote_dir, trimmed);
+                    let handle = f.handle.clone();
+                    Task::perform(
+                        async move {
+                            match handle
+                                .file_control(FileControlRequest::CreateDir { path: target })
+                                .await
+                            {
+                                Ok(FileControlResponse::Ok) => Ok(()),
+                                Ok(FileControlResponse::Error(e)) => Err(e),
+                                Ok(_) => Err("远端返回了意外响应".into()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        },
+                        move |result| Message::FilesRemoteMutated { window_id, result },
+                    )
+                } else {
+                    let target = f.local_dir.join(trimmed);
+                    match std::fs::create_dir_all(&target) {
+                        Ok(()) => {
+                            f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
+                            f.local_error = None;
+                        }
+                        Err(e) => {
+                            f.local_error = Some(format!("新建目录失败: {e}"));
+                        }
+                    }
+                    Task::none()
+                }
+            }
+            FileActionDialog::Rename {
+                is_remote,
+                original_path,
+                new_name,
+            } => {
+                let trimmed = new_name.trim();
+                if trimmed.is_empty() || trimmed.contains(['/', '\\']) {
+                    let err = "新名称不能为空且不能包含路径分隔符".to_string();
+                    if is_remote {
+                        f.remote_error = Some(err);
+                    } else {
+                        f.local_error = Some(err);
+                    }
+                    return Task::none();
+                }
+                if is_remote {
+                    let target = join_remote_path(&f.remote_dir, trimmed);
+                    let handle = f.handle.clone();
+                    Task::perform(
+                        async move {
+                            match handle
+                                .file_control(FileControlRequest::Rename {
+                                    from: original_path,
+                                    to: target,
+                                })
+                                .await
+                            {
+                                Ok(FileControlResponse::Ok) => Ok(()),
+                                Ok(FileControlResponse::Error(e)) => Err(e),
+                                Ok(_) => Err("远端返回了意外响应".into()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        },
+                        move |result| Message::FilesRemoteMutated { window_id, result },
+                    )
+                } else {
+                    let src = PathBuf::from(&original_path);
+                    let dst = f.local_dir.join(trimmed);
+                    if dst.exists() {
+                        f.local_error = Some("目标名称已存在".into());
+                    } else {
+                        match std::fs::rename(&src, &dst) {
+                            Ok(()) => {
+                                f.selected_local.clear();
+                                f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
+                                f.local_error = None;
+                            }
+                            Err(e) => {
+                                f.local_error = Some(format!("重命名失败: {e}"));
+                            }
+                        }
+                    }
+                    Task::none()
+                }
+            }
+            FileActionDialog::ConfirmDelete { is_remote, targets } => {
+                if is_remote {
+                    let handle = f.handle.clone();
+                    Task::perform(
+                        async move {
+                            let mut errors = Vec::new();
+                            for (path, name, is_dir) in targets {
+                                match handle
+                                    .file_control(FileControlRequest::Delete {
+                                        path,
+                                        recursive: is_dir,
+                                    })
+                                    .await
+                                {
+                                    Ok(FileControlResponse::Ok) => {}
+                                    Ok(FileControlResponse::Error(e)) => {
+                                        errors.push(format!("{name}: {e}"));
+                                    }
+                                    Ok(_) => errors.push(format!("{name}: 意外响应")),
+                                    Err(e) => errors.push(format!("{name}: {e}")),
+                                }
+                            }
+                            if errors.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(errors.join("; "))
+                            }
+                        },
+                        move |result| Message::FilesRemoteMutated { window_id, result },
+                    )
+                } else {
+                    let mut errors = Vec::new();
+                    for (path, name, is_dir) in targets {
+                        let p = PathBuf::from(&path);
+                        let res = if is_dir {
+                            std::fs::remove_dir_all(&p)
+                        } else {
+                            std::fs::remove_file(&p)
+                        };
+                        if let Err(e) = res {
+                            errors.push(format!("{name}: {e}"));
+                        }
+                    }
+                    f.selected_local.clear();
+                    f.local_entries = list_dir(&f.local_dir).unwrap_or_default();
+                    f.local_error = if errors.is_empty() {
+                        None
+                    } else {
+                        Some(errors.join("; "))
+                    };
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    fn enqueue_local_upload_path(
+        &mut self,
+        window_id: window::Id,
+        local_path: PathBuf,
+    ) -> Task<Message> {
+        let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) else {
+            return Task::none();
+        };
+        if f.remote_dir.is_empty() || !local_path.exists() {
+            return Task::none();
+        }
+
+        let root_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload".into());
+        let remote_base = join_remote_path(&f.remote_dir, &root_name);
+
+        if local_path.is_file() {
+            let tid = f.handle.next_transfer_id();
+            let cancel = Arc::new(AtomicBool::new(false));
+            f.cancel_flags.insert(tid, cancel.clone());
+            let size = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+            f.transfers.insert(
+                0,
+                TransferProgress {
+                    transfer_id: tid,
+                    direction: TransferDirection::Upload,
+                    file_name: root_name.clone(),
+                    bytes_done: 0,
+                    total_bytes: size,
+                    speed_bytes_per_sec: 0,
+                    status: entangle_files::TransferStatus::Running,
+                },
+            );
+
+            let handle = f.handle.clone();
+            let ui_tx = self.transfer_progress_tx.clone();
+            tokio::spawn(async move {
+                let (ptx, mut prx) = mpsc::channel(32);
+                let forward_tx = ui_tx.clone();
+                let fwd = tokio::spawn(async move {
+                    while let Some(p) = prx.recv().await {
+                        let _ = forward_tx.send((window_id, p)).await;
+                    }
+                });
+                if let Err(e) = handle
+                    .upload_file(tid, local_path, remote_base, cancel, Some(ptx))
+                    .await
+                {
+                    tracing::warn!("upload failed: {e}");
+                    let _ = ui_tx
+                        .send((
+                            window_id,
+                            TransferProgress {
+                                transfer_id: tid,
+                                direction: TransferDirection::Upload,
+                                file_name: root_name,
+                                bytes_done: 0,
+                                total_bytes: size,
+                                speed_bytes_per_sec: 0,
+                                status: entangle_files::TransferStatus::Failed(e.to_string()),
+                            },
+                        ))
+                        .await;
+                }
+                let _ = fwd.await;
+            });
+            return Task::none();
+        }
+
+        // Recursive directory upload
+        let (rel_dirs, files) = match collect_local_files_recursive(&local_path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                f.local_error = Some(format!("扫描本地目录失败: {e}"));
+                return Task::none();
+            }
+        };
+
+        let mut queue_items = Vec::with_capacity(files.len());
+        for (abs_path, rel_posix, size) in files {
+            let tid = f.handle.next_transfer_id();
+            let cancel = Arc::new(AtomicBool::new(false));
+            f.cancel_flags.insert(tid, cancel.clone());
+            let display_name = format!("{root_name}/{rel_posix}");
+            let remote_path = join_remote_rel(&remote_base, &rel_posix);
+            f.transfers.insert(
+                0,
+                TransferProgress {
+                    transfer_id: tid,
+                    direction: TransferDirection::Upload,
+                    file_name: display_name.clone(),
+                    bytes_done: 0,
+                    total_bytes: size,
+                    speed_bytes_per_sec: 0,
+                    status: entangle_files::TransferStatus::Running,
+                },
+            );
+            queue_items.push((tid, abs_path, remote_path, display_name, size, cancel));
+        }
+
+        let handle = f.handle.clone();
+        let ui_tx = self.transfer_progress_tx.clone();
+        tokio::spawn(async move {
+            let _ = handle
+                .file_control(FileControlRequest::CreateDir {
+                    path: remote_base.clone(),
+                })
+                .await;
+            for rel_dir in rel_dirs {
+                let target_dir = join_remote_rel(&remote_base, &rel_dir);
+                let _ = handle
+                    .file_control(FileControlRequest::CreateDir { path: target_dir })
+                    .await;
+            }
+            for (tid, abs_path, remote_path, display_name, size, cancel) in queue_items {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = ui_tx
+                        .send((
+                            window_id,
+                            TransferProgress {
+                                transfer_id: tid,
+                                direction: TransferDirection::Upload,
+                                file_name: display_name,
+                                bytes_done: 0,
+                                total_bytes: size,
+                                speed_bytes_per_sec: 0,
+                                status: entangle_files::TransferStatus::Cancelled,
+                            },
+                        ))
+                        .await;
+                    continue;
+                }
+                let (ptx, mut prx) = mpsc::channel::<TransferProgress>(32);
+                let forward_tx = ui_tx.clone();
+                let label = display_name.clone();
+                let fwd = tokio::spawn(async move {
+                    while let Some(mut p) = prx.recv().await {
+                        p.file_name = label.clone();
+                        let _ = forward_tx.send((window_id, p)).await;
+                    }
+                });
+                if let Err(e) = handle
+                    .upload_file(tid, abs_path, remote_path, cancel, Some(ptx))
+                    .await
+                {
+                    tracing::warn!("recursive upload failed for {display_name}: {e}");
+                    let _ = ui_tx
+                        .send((
+                            window_id,
+                            TransferProgress {
+                                transfer_id: tid,
+                                direction: TransferDirection::Upload,
+                                file_name: display_name,
+                                bytes_done: 0,
+                                total_bytes: size,
+                                speed_bytes_per_sec: 0,
+                                status: entangle_files::TransferStatus::Failed(e.to_string()),
+                            },
+                        ))
+                        .await;
+                }
+                let _ = fwd.await;
+            }
+        });
+        Task::none()
+    }
+
+    fn enqueue_remote_download_entry(
+        &mut self,
+        window_id: window::Id,
+        remote_entry: FileEntry,
+    ) -> Task<Message> {
+        let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) else {
+            return Task::none();
+        };
+        let local_dest = f.local_dir.join(&remote_entry.name);
+
+        if remote_entry.is_dir {
+            let handle = f.handle.clone();
+            let remote_path = remote_entry.path;
+            return Task::perform(
+                async move {
+                    handle
+                        .collect_remote_files_recursive(&remote_path)
+                        .await
+                        .unwrap_or_default()
+                },
+                move |(rel_dirs, files)| Message::FilesDownloadDirPrepared {
+                    window_id,
+                    local_base: local_dest,
+                    rel_dirs,
+                    files,
+                },
+            );
+        }
+
+        let transfer_id = f.handle.next_transfer_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        f.cancel_flags.insert(transfer_id, cancel.clone());
+        let size = remote_entry.size;
+        let file_name = remote_entry.name.clone();
+        f.transfers.insert(
+            0,
+            TransferProgress {
+                transfer_id,
+                direction: TransferDirection::Download,
+                file_name: file_name.clone(),
+                bytes_done: 0,
+                total_bytes: size,
+                speed_bytes_per_sec: 0,
+                status: entangle_files::TransferStatus::Running,
+            },
+        );
+
+        let handle = f.handle.clone();
+        let ui_tx = self.transfer_progress_tx.clone();
+        tokio::spawn(async move {
+            let (ptx, mut prx) = mpsc::channel(32);
+            let forward_tx = ui_tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(p) = prx.recv().await {
+                    let _ = forward_tx.send((window_id, p)).await;
+                }
+            });
+            if let Err(e) = handle
+                .download_file(transfer_id, remote_entry.path, &local_dest, cancel, Some(ptx))
+                .await
+            {
+                tracing::warn!("download failed: {e}");
+                let _ = ui_tx
+                    .send((
+                        window_id,
+                        TransferProgress {
+                            transfer_id,
+                            direction: TransferDirection::Download,
+                            file_name,
+                            bytes_done: 0,
+                            total_bytes: size,
+                            speed_bytes_per_sec: 0,
+                            status: entangle_files::TransferStatus::Failed(e.to_string()),
+                        },
+                    ))
+                    .await;
+            }
+            let _ = fwd.await;
+        });
+        Task::none()
     }
 
     fn load_remote_dir(&self, window_id: window::Id, path: String) -> Task<Message> {
@@ -1349,6 +2781,29 @@ fn build_frame_watch_stream(
     })
 }
 
+struct CursorWatchSubscription {
+    session_key: u64,
+    rx: tokio::sync::watch::Receiver<(bool, entangle_proto::CursorShape)>,
+}
+
+impl Hash for CursorWatchSubscription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0xC050u64.hash(state);
+        self.session_key.hash(state);
+    }
+}
+
+fn build_cursor_watch_stream(
+    sub: &CursorWatchSubscription,
+) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let rx = sub.rx.clone();
+    iced::futures::stream::unfold(rx, |mut rx| async move {
+        rx.changed().await.ok()?;
+        let _ = *rx.borrow_and_update();
+        Some((Message::CursorShapeChanged, rx))
+    })
+}
+
 fn parse_wan_device_id(input: &str) -> Option<entangle_identity::DeviceId> {
     let upper = input.trim().to_ascii_uppercase();
     let parts: Vec<&str> = upper.split('-').collect();
@@ -1362,6 +2817,68 @@ fn parse_wan_device_id(input: &str) -> Option<entangle_identity::DeviceId> {
     }
 }
 
+fn is_modifier_key(key: CanonicalKey) -> bool {
+    matches!(
+        key,
+        CanonicalKey::ShiftLeft
+            | CanonicalKey::ShiftRight
+            | CanonicalKey::ControlLeft
+            | CanonicalKey::ControlRight
+            | CanonicalKey::AltLeft
+            | CanonicalKey::AltRight
+            | CanonicalKey::MetaLeft
+            | CanonicalKey::MetaRight
+            | CanonicalKey::CapsLock
+    )
+}
+
+async fn upload_local_path_to_remote_dir(
+    handle: ClientSessionHandle,
+    local_path: PathBuf,
+    remote_parent_dir: String,
+    _progress_tx: Option<mpsc::Sender<TransferProgress>>,
+) {
+    let root_name = local_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "uploaded.bin".into());
+    let remote_base = join_remote_path(&remote_parent_dir, &root_name);
+
+    if local_path.is_file() {
+        let tid = handle.next_transfer_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = handle
+            .upload_file(tid, local_path, remote_base, cancel, None)
+            .await;
+        return;
+    }
+
+    if let Ok((rel_dirs, files)) = collect_local_files_recursive(&local_path) {
+        let _ = handle
+            .file_control(FileControlRequest::CreateDir {
+                path: remote_base.clone(),
+            })
+            .await;
+        for rel_dir in rel_dirs {
+            let target = join_remote_rel(&remote_base, &rel_dir);
+            let _ = handle
+                .file_control(FileControlRequest::CreateDir { path: target })
+                .await;
+        }
+        for (abs_path, rel_posix, _size) in files {
+            let tid = handle.next_transfer_id();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let remote_path = join_remote_rel(&remote_base, &rel_posix);
+            if let Err(e) = handle
+                .upload_file(tid, abs_path, remote_path, cancel, None)
+                .await
+            {
+                tracing::warn!("dropped folder upload failed for {rel_posix}: {e}");
+            }
+        }
+    }
+}
+
 fn join_remote_path(dir: &str, name: &str) -> String {
     let sep = if dir.contains('\\') { '\\' } else { '/' };
     if dir.ends_with('/') || dir.ends_with('\\') {
@@ -1369,6 +2886,26 @@ fn join_remote_path(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}{sep}{name}")
     }
+}
+
+fn join_remote_rel(base: &str, rel_posix: &str) -> String {
+    let sep = if base.contains('\\') { '\\' } else { '/' };
+    let converted = if sep == '\\' {
+        rel_posix.replace('/', "\\")
+    } else {
+        rel_posix.to_string()
+    };
+    join_remote_path(base, &converted)
+}
+
+fn join_local_rel(base: &std::path::Path, rel_posix: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel_posix.split('/') {
+        if !seg.is_empty() && seg != "." && seg != ".." {
+            out.push(seg);
+        }
+    }
+    out
 }
 
 fn parent_remote_path(dir: &str) -> Option<String> {

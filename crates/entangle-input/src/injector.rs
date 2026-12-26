@@ -98,9 +98,15 @@ impl NativeInputInjector {
             }
             InputEvent::TextInput { text } => {
                 if !text.is_empty() {
-                    self.enigo
-                        .text(text)
-                        .map_err(|e| InputError::Inject(e.to_string()))?;
+                    // Normalize CRLF -> LF and chunk into <= 16 UTF-16 code units per injection
+                    // so macOS CGEventKeyboardSetUnicodeString (20-UniChar limit) and Windows
+                    // SendInput(KEYEVENTF_UNICODE) both handle long CJK & Emoji strings reliably.
+                    let normalized = text.replace("\r\n", "\n");
+                    for chunk in chunk_unicode_for_os(&normalized, 16) {
+                        self.enigo
+                            .text(chunk)
+                            .map_err(|e| InputError::Inject(e.to_string()))?;
+                    }
                 }
             }
             InputEvent::SpecialCombo(combo) => {
@@ -166,5 +172,46 @@ fn to_enigo_button(button: MouseButton) -> Button {
         MouseButton::Middle => Button::Middle,
         MouseButton::Back => Button::Back,
         MouseButton::Forward => Button::Forward,
+    }
+}
+
+/// Split a UTF-8 string into contiguous slices whose UTF-16 length does not exceed `max_utf16_units`.
+/// Never splits a UTF-8 codepoint or a UTF-16 surrogate pair (e.g. Emoji).
+fn chunk_unicode_for_os(s: &str, max_utf16_units: usize) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_utf16_units.max(2);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut units = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_units = ch.len_utf16();
+        if units > 0 && units + ch_units > limit {
+            chunks.push(&s[start..idx]);
+            start = idx;
+            units = 0;
+        }
+        units += ch_units;
+    }
+    if start < s.len() {
+        chunks.push(&s[start..]);
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_unicode_preserves_cjk_and_emoji_surrogates() {
+        let text = "你好世界！这是一段跨越二十个字符限制的中文和表情测试🚀🎉✨，确保完整直通。";
+        let chunks = chunk_unicode_for_os(text, 16);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(c.encode_utf16().count() <= 16);
+        }
+        assert_eq!(chunks.concat(), text);
     }
 }

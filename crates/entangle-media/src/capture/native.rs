@@ -188,7 +188,7 @@ impl ScreenCapturer for NativeScreenCapturer {
         let pool = FrameBufferPool::new(3);
         let options = VideoRecorderOptions::default()
             .fps(max_fps.clamp(5, 120) as u32)
-            .captures_cursor(true)
+            .captures_cursor(false)
             .excludes_own_windows(false)
             .channel_capacity(1)
             .buffer_pool(pool.clone());

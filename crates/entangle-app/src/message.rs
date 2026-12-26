@@ -1,13 +1,16 @@
 use std::path::PathBuf;
 
 use entangle_core::ClientSessionHandle;
-use entangle_identity::DeviceId;
+use entangle_identity::{DeviceId, RecentPeer, TrustedDevice};
 use entangle_proto::{FileEntry, InputEvent, QualityPreset, SpecialCombo, VideoCodecKind};
 use entangle_transport::DiscoveredPeer;
 use iced::{Event, window};
 
+use crate::tray::TrayAction;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeTab {
+    AddressBook,
     LanDiscovery,
     Recent,
     Trusted,
@@ -37,6 +40,8 @@ pub enum Message {
     // Background polling / ticks
     Tick,
     VideoFrameReady(u64),
+    CursorShapeChanged,
+    TrayActionReceived(TrayAction),
 
     // Home / Dashboard controls
     SelectHomeTab(HomeTab),
@@ -82,9 +87,18 @@ pub enum Message {
     SessionAudioVolume(window::Id, f32),
     SessionToggleClipboard(window::Id),
     SessionToggleKeyMapMode(window::Id),
+    SessionToggleImePassthrough(window::Id),
+    SessionImePreedit(window::Id, String),
+    SessionImeCommit(window::Id, String),
+    SessionImeClosed(window::Id),
     SessionSendSpecial(window::Id, SpecialCombo),
     SessionToggleToolbar(window::Id),
     SessionOpenFileManager(window::Id),
+    SessionReconnectNow(window::Id),
+    SessionReconnectFinished {
+        window_id: window::Id,
+        result: Result<ConnectedSessionPayload, String>,
+    },
     SessionDisconnect(window::Id),
 
     // File Transfer Window controls
@@ -103,20 +117,78 @@ pub enum Message {
         window_id: window::Id,
         result: Result<Vec<FileEntry>, String>,
     },
+    FilesToggleSelectLocal(window::Id, PathBuf),
+    FilesToggleSelectAllLocal(window::Id),
+    FilesToggleSelectRemote(window::Id, String),
+    FilesToggleSelectAllRemote(window::Id),
+    FilesPromptCreateDir {
+        window_id: window::Id,
+        is_remote: bool,
+    },
+    FilesPromptRename {
+        window_id: window::Id,
+        is_remote: bool,
+    },
+    FilesPromptDelete {
+        window_id: window::Id,
+        is_remote: bool,
+    },
+    FilesDialogInputChanged(window::Id, String),
+    FilesDialogCancel(window::Id),
+    FilesDialogConfirm(window::Id),
+    FilesRemoteMutated {
+        window_id: window::Id,
+        result: Result<(), String>,
+    },
     FilesUpload {
         window_id: window::Id,
         local_path: PathBuf,
     },
+    FilesUploadBatch(window::Id),
     FilesDownload {
         window_id: window::Id,
         remote_entry: FileEntry,
     },
+    FilesDownloadBatch(window::Id),
+    FilesDownloadDirPrepared {
+        window_id: window::Id,
+        local_base: PathBuf,
+        rel_dirs: Vec<String>,
+        files: Vec<(String, String, u64)>,
+    },
     FilesCancelTransfer(window::Id, u64),
+
+    // Address Book & Wake-on-LAN
+    AddressBookStartAdd,
+    AddressBookStartEdit(String),
+    AddressBookSaveFromDiscovered(DiscoveredPeer),
+    AddressBookSaveFromRecent(RecentPeer),
+    AddressBookSaveFromTrusted(TrustedDevice),
+    AddressBookFormAliasChanged(String),
+    AddressBookFormDeviceIdChanged(String),
+    AddressBookFormAddrChanged(String),
+    AddressBookFormGroupChanged(String),
+    AddressBookFormMacChanged(String),
+    AddressBookFormBroadcastChanged(String),
+    AddressBookFormNoteChanged(String),
+    AddressBookFormSave,
+    AddressBookFormCancel,
+    AddressBookTogglePin(String),
+    AddressBookDelete(String),
+    AddressBookConnect(String),
+    AddressBookRefreshPresence,
+    WakeOnLanSend {
+        name: String,
+        mac: String,
+        broadcast: Option<String>,
+    },
 
     // Settings
     SettingDeviceNameChanged(String),
     SettingFixedPasswordChanged(String),
     SettingToggleManualApproval(bool),
+    SettingToggleMinimizeToTray(bool),
+    SettingToggleAutoStart(bool),
     SettingSelectCodec(VideoCodecKind),
     SettingToggleDefaultAudio(bool),
     SettingToggleDefaultClipboard(bool),

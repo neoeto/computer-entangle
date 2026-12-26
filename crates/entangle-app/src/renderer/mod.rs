@@ -1,9 +1,10 @@
+pub mod ime;
 pub mod pipeline;
 
 use std::sync::Arc;
 
 use entangle_media::DecodedFrame;
-use entangle_proto::{InputEvent, MouseButton};
+use entangle_proto::{CursorShape, InputEvent, MouseButton};
 use iced::mouse::{self, Cursor, ScrollDelta};
 use iced::widget::shader::{self, Action};
 use iced::{Event, Point, Rectangle, window};
@@ -21,6 +22,7 @@ pub struct VideoCanvasProgram {
     pub pan: (f32, f32),
     pub scale_factor: f32,
     pub sharpen_enabled: bool,
+    pub remote_cursor: (bool, CursorShape),
 }
 
 #[derive(Default)]
@@ -302,13 +304,32 @@ impl shader::Program<Message> for VideoCanvasProgram {
         if state.panning_origin.is_some() {
             return mouse::Interaction::Grabbing;
         }
-        // Remote host captures its cursor into the video stream; hide the local cursor over
-        // the active video quad so the user only sees the real remote pointer (and its shape).
+        // Host streams cursor-free video frames and sends real-time CursorUpdate events;
+        // render one zero-latency local OS cursor shaped to match the remote host pointer.
         if self.cursor_over_video_quad(bounds, cursor) {
-            mouse::Interaction::Hidden
+            cursor_shape_to_interaction(self.remote_cursor.0, self.remote_cursor.1)
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+pub fn cursor_shape_to_interaction(visible: bool, shape: CursorShape) -> mouse::Interaction {
+    if !visible {
+        return mouse::Interaction::Hidden;
+    }
+    match shape {
+        CursorShape::Arrow => mouse::Interaction::Idle,
+        CursorShape::IBeam => mouse::Interaction::Text,
+        CursorShape::Pointer => mouse::Interaction::Pointer,
+        CursorShape::Crosshair => mouse::Interaction::Crosshair,
+        CursorShape::ResizeEw => mouse::Interaction::ResizingHorizontally,
+        CursorShape::ResizeNs => mouse::Interaction::ResizingVertically,
+        CursorShape::ResizeNwSe => mouse::Interaction::ResizingDiagonallyDown,
+        CursorShape::ResizeNeSw => mouse::Interaction::ResizingDiagonallyUp,
+        CursorShape::Grab => mouse::Interaction::Grab,
+        CursorShape::Grabbing => mouse::Interaction::Grabbing,
+        CursorShape::Hidden => mouse::Interaction::Hidden,
     }
 }
 

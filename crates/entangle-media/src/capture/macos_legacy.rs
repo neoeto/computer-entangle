@@ -31,7 +31,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFBooleanTrue: *const c_void;
+    static kCFBooleanFalse: *const c_void;
     static kCFTypeDictionaryKeyCallBacks: u8;
     static kCFTypeDictionaryValueCallBacks: u8;
 
@@ -253,7 +253,7 @@ pub(crate) fn open_cg_display_stream(
             api.key_min_frame_time,
             api.key_queue_depth,
         ];
-        let values = [kCFBooleanTrue, cf_min_time, cf_depth];
+        let values = [kCFBooleanFalse, cf_min_time, cf_depth];
         let props = CFDictionaryCreate(
             std::ptr::null(),
             keys.as_ptr(),

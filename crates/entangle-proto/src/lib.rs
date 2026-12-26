@@ -31,11 +31,12 @@ pub const MAX_VIDEO_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FILE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// Operating system family reported during handshake and discovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum OsKind {
     MacOs,
     Windows,
     Linux,
+    #[default]
     Other,
 }
 

@@ -28,6 +28,7 @@ pub enum FileControlRequest {
     Stat { path: String },
     CreateDir { path: String },
     Delete { path: String, recursive: bool },
+    Rename { from: String, to: String },
 }
 
 /// File-control responses sent back over `BiStreamKind::FileControl`.

@@ -145,7 +145,83 @@ pub fn handle_file_control_request(req: FileControlRequest) -> FileControlRespon
                 Err(e) => FileControlResponse::Error(e.to_string()),
             }
         }
+        FileControlRequest::Rename { from, to } => {
+            if from.trim().is_empty() || to.trim().is_empty() {
+                return FileControlResponse::Error("源路径或目标路径不能为空".into());
+            }
+            if from == to {
+                return FileControlResponse::Ok;
+            }
+            let src = Path::new(&from);
+            let dst = Path::new(&to);
+            if !src.exists() {
+                return FileControlResponse::Error(format!("源路径不存在: {from}"));
+            }
+            if dst.exists() {
+                return FileControlResponse::Error(format!("目标已存在: {to}"));
+            }
+            match fs::rename(src, dst) {
+                Ok(()) => FileControlResponse::Ok,
+                Err(e) => FileControlResponse::Error(e.to_string()),
+            }
+        }
     }
+}
+
+/// A single file discovered during recursive local directory traversal:
+/// `(absolute_local_path, relative_posix_path, file_size)`.
+pub type LocalWalkEntry = (PathBuf, String, u64);
+
+/// Result of recursively walking a local path: `(relative_dirs, files)`.
+pub type LocalWalkResult = (Vec<String>, Vec<LocalWalkEntry>);
+
+/// Recursively walk a local directory (or single file) and return:
+/// - `dirs`: relative subdirectory paths (POSIX `/` separated, including empty directories)
+/// - `files`: `(absolute_local_path, relative_posix_path, file_size)` tuples
+pub fn collect_local_files_recursive(root: &Path) -> Result<LocalWalkResult, std::io::Error> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    if root.is_file() {
+        let size = fs::metadata(root)?.len();
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file.bin".into());
+        files.push((root.to_path_buf(), name, size));
+        return Ok((dirs, files));
+    }
+
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((cur_abs, cur_rel)) = stack.pop() {
+        let mut children: Vec<_> = fs::read_dir(&cur_abs)?
+            .filter_map(|e| e.ok())
+            .collect();
+        children.sort_by_key(|e| e.file_name());
+
+        for entry in children {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // Skip symlinks to prevent directory traversal loops
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if cur_rel.is_empty() {
+                name
+            } else {
+                format!("{cur_rel}/{name}")
+            };
+            if meta.is_dir() {
+                dirs.push(rel.clone());
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                files.push((path, rel, meta.len()));
+            }
+        }
+    }
+    Ok((dirs, files))
 }
 
 /// Default initial directory for the local file browser.
@@ -153,4 +229,54 @@ pub fn default_home_dir() -> PathBuf {
     UserDirs::new()
         .map(|u| u.home_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_create_rename_delete_and_recursive_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("alpha").join("nested");
+        assert_eq!(
+            handle_file_control_request(FileControlRequest::CreateDir {
+                path: sub.to_string_lossy().into_owned(),
+            }),
+            FileControlResponse::Ok
+        );
+        assert!(sub.is_dir());
+
+        let file_a = sub.join("hello.txt");
+        fs::write(&file_a, b"world").unwrap();
+        let empty_dir = tmp.path().join("alpha").join("empty");
+        fs::create_dir(&empty_dir).unwrap();
+
+        let (dirs, files) = collect_local_files_recursive(&tmp.path().join("alpha")).unwrap();
+        assert!(dirs.contains(&"nested".to_string()));
+        assert!(dirs.contains(&"empty".to_string()));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1, "nested/hello.txt");
+        assert_eq!(files[0].2, 5);
+
+        let renamed = sub.join("renamed.txt");
+        assert_eq!(
+            handle_file_control_request(FileControlRequest::Rename {
+                from: file_a.to_string_lossy().into_owned(),
+                to: renamed.to_string_lossy().into_owned(),
+            }),
+            FileControlResponse::Ok
+        );
+        assert!(renamed.is_file());
+        assert!(!file_a.exists());
+
+        assert_eq!(
+            handle_file_control_request(FileControlRequest::Delete {
+                path: tmp.path().join("alpha").to_string_lossy().into_owned(),
+                recursive: true,
+            }),
+            FileControlResponse::Ok
+        );
+        assert!(!tmp.path().join("alpha").exists());
+    }
 }

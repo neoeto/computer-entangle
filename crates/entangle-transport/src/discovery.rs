@@ -19,6 +19,7 @@ pub struct DiscoveredPeer {
     pub os: OsKind,
     pub addr: SocketAddr,
     pub protocol_version: u16,
+    pub mac_address: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +92,10 @@ impl LanDiscovery {
                                 .get_property_val_str("ver")
                                 .and_then(|v| v.parse::<u16>().ok())
                                 .unwrap_or(PROTOCOL_VERSION);
+                            let mac_address = props
+                                .get_property_val_str("mac")
+                                .and_then(crate::wol::parse_mac_address)
+                                .map(crate::wol::format_mac_address);
 
                             // Prefer IPv4 LAN addresses over IPv6 link-local for reliable UDP.
                             let ip = info
@@ -108,6 +113,7 @@ impl LanDiscovery {
                                 os,
                                 addr: SocketAddr::new(ip, info.get_port()),
                                 protocol_version: proto_ver,
+                                mac_address,
                             };
                             peers
                                 .write()
@@ -137,12 +143,16 @@ impl LanDiscovery {
         let host_label = format!("{}.local.", device_id.as_str().to_lowercase());
         let instance_name = format!("entangle-{}", device_id.as_str());
         let ver_str = PROTOCOL_VERSION.to_string();
-        let props = [
+        let local_mac = crate::wol::primary_local_mac_address();
+        let mut props = vec![
             ("id", device_id.as_str()),
             ("name", device_name),
             ("os", OsKind::current().as_str()),
             ("ver", ver_str.as_str()),
         ];
+        if let Some(mac) = local_mac.as_deref() {
+            props.push(("mac", mac));
+        }
 
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
@@ -150,7 +160,7 @@ impl LanDiscovery {
             &host_label,
             (),
             listen_port,
-            &props[..],
+            props.as_slice(),
         )
         .map_err(|e| TransportError::Discovery(format!("invalid mDNS ServiceInfo: {e}")))?
         .enable_addr_auto();

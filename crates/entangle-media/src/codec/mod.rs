@@ -1,9 +1,12 @@
 //! Video encoder/decoder trait and platform-aware factory:
 //! - macOS: Apple VideoToolbox hardware H.264/H.265 (with OpenH264 software fallback)
-//! - Windows: OpenH264 H.264 (with Media Foundation hardware extension point)
-//! - Universal: RawRgba lossless fallback for debugging / zero-latency LAN testing
+//! - Windows: Media Foundation MFT hardware H.264/H.265 (NVENC/QSV/AMF, with OpenH264 fallback)
+//! - Universal: Lossless 4:4:4 & RawRgba fallbacks
 
 pub mod lossless;
+#[cfg(target_os = "windows")]
+pub mod media_foundation;
+pub mod mft_helpers;
 pub mod openh264_codec;
 pub mod raw;
 #[cfg(target_os = "macos")]
@@ -91,7 +94,30 @@ pub fn create_video_encoder(
                     return Ok(Box::new(vt));
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                if preferred == VideoCodecKind::H265
+                    && let Ok(mft) = media_foundation::MftVideoEncoder::new(
+                        VideoCodecKind::H265,
+                        width,
+                        height,
+                        bitrate_kbps,
+                        fps,
+                    )
+                {
+                    return Ok(Box::new(mft));
+                }
+                if let Ok(mft) = media_foundation::MftVideoEncoder::new(
+                    VideoCodecKind::H264,
+                    width,
+                    height,
+                    bitrate_kbps,
+                    fps,
+                ) {
+                    return Ok(Box::new(mft));
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let _ = (width, height);
 
             let sw = openh264_codec::OpenH264Encoder::new(bitrate_kbps, fps)?;
@@ -112,6 +138,12 @@ pub fn create_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecode
                     return Ok(Box::new(vt));
                 }
             }
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(mft) = media_foundation::MftVideoDecoder::new(VideoCodecKind::H264) {
+                    return Ok(Box::new(mft));
+                }
+            }
             let sw = openh264_codec::OpenH264Decoder::new()?;
             Ok(Box::new(sw))
         }
@@ -120,6 +152,12 @@ pub fn create_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecode
             {
                 if let Ok(vt) = videotoolbox::VideoToolboxDecoder::new(VideoCodecKind::H265) {
                     return Ok(Box::new(vt));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(mft) = media_foundation::MftVideoDecoder::new(VideoCodecKind::H265) {
+                    return Ok(Box::new(mft));
                 }
             }
             Err(MediaError::Codec(
@@ -140,7 +178,24 @@ pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
             VideoCodecKind::RawRgba,
         ]
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if media_foundation::has_hevc_mft_support() {
+            vec![
+                VideoCodecKind::H265,
+                VideoCodecKind::H264,
+                VideoCodecKind::LosslessRgba,
+                VideoCodecKind::RawRgba,
+            ]
+        } else {
+            vec![
+                VideoCodecKind::H264,
+                VideoCodecKind::LosslessRgba,
+                VideoCodecKind::RawRgba,
+            ]
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         vec![
             VideoCodecKind::H264,

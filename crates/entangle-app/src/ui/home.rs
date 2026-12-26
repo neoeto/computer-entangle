@@ -8,7 +8,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length};
 
-use crate::app::EntangleApp;
+use crate::app::{AddressBookEditor, EntangleApp, PeerOnlineState};
 use crate::message::{HomeTab, Message};
 use crate::ui::icons;
 use crate::ui::settings::view_settings;
@@ -616,29 +616,36 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
     let tab_rail = container(
         row![
             tab_button(
+                icons::BOOKMARK,
+                "地址簿",
+                Some(app.config.address_book.len()),
+                HomeTab::AddressBook,
+                app.home_tab,
+            ),
+            tab_button(
                 icons::RADAR,
-                "局域网发现",
+                "局域网",
                 Some(app.discovered_peers.len()),
                 HomeTab::LanDiscovery,
                 app.home_tab,
             ),
             tab_button(
                 icons::CLOCK,
-                "最近连接",
+                "最近",
                 Some(app.config.recent_peers.len()),
                 HomeTab::Recent,
                 app.home_tab,
             ),
             tab_button(
                 icons::SHIELD_CHECK,
-                "可信设备",
+                "可信",
                 Some(app.config.trusted_devices.len()),
                 HomeTab::Trusted,
                 app.home_tab,
             ),
             tab_button(
                 icons::SETTINGS,
-                "设置与安全",
+                "设置",
                 None,
                 HomeTab::Settings,
                 app.home_tab,
@@ -651,6 +658,7 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
     .style(theme::inset_well_container);
 
     let tab_content: Element<'_, Message> = match app.home_tab {
+        HomeTab::AddressBook => view_address_book(app),
         HomeTab::LanDiscovery => view_discovered_list(app),
         HomeTab::Recent => view_recent_list(app),
         HomeTab::Trusted => view_trusted_list(app),
@@ -744,6 +752,301 @@ fn tab_button(
         .into()
 }
 
+fn view_address_book(app: &EntangleApp) -> Element<'_, Message> {
+    let mut root = Column::new().spacing(10);
+
+    // Top action bar: Add Device & Refresh Online Presence
+    let header_bar = row![
+        text("常用设备地址簿")
+            .size(13.5)
+            .font(theme::FONT_SEMIBOLD)
+            .color(theme::TEXT_PRIMARY),
+        Space::new().width(Length::Fill),
+        button(
+            row![
+                icons::icon(icons::REFRESH, 12.0, theme::TEXT_SECONDARY),
+                text("刷新在线态").size(11.5),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 11])
+        .style(theme::secondary_button)
+        .on_press(Message::AddressBookRefreshPresence),
+        button(
+            row![
+                icons::icon(icons::PLUS, 12.5, Color::WHITE),
+                text("添加设备").size(11.5).font(theme::FONT_MEDIUM),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 12])
+        .style(theme::primary_button)
+        .on_press(Message::AddressBookStartAdd),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    root = root.push(header_bar);
+
+    if let Some(editor) = &app.address_book_editor {
+        root = root.push(view_address_book_editor(editor));
+    }
+
+    let entries = app.config.sorted_address_book();
+    if entries.is_empty() {
+        if app.address_book_editor.is_none() {
+            root = root.push(view_empty_state(
+                icons::BOOKMARK,
+                "地址簿还是空的",
+                "可点击右上角「添加设备」，或在局域网/最近连接/可信设备中一键收藏，支持实时在线状态显示与局域网 Wake-on-LAN 唤醒。",
+            ));
+        }
+        return root.into();
+    }
+
+    for entry in entries {
+        let presence = app.peer_online_state(entry.device_id.as_ref(), &entry.addr);
+        let (presence_dot, presence_label) = match presence {
+            PeerOnlineState::LanOnline => (theme::ACCENT_GREEN, "局域网在线"),
+            PeerOnlineState::WanOnline => (theme::ACCENT_GREEN, "公网在线"),
+            PeerOnlineState::Offline => (theme::TEXT_MUTED, "离线"),
+            PeerOnlineState::Unknown => (theme::TEXT_MUTED, "未知"),
+        };
+
+        let mut title_row = row![
+            status_dot(presence_dot, 7.5),
+            text(&entry.alias)
+                .size(14.5)
+                .font(theme::FONT_SEMIBOLD)
+                .color(theme::TEXT_PRIMARY),
+            container(text(presence_label).size(10.5).font(theme::FONT_MEDIUM))
+                .padding([2, 7])
+                .style(theme::badge_container(presence_dot)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        if !entry.group.is_empty() {
+            title_row = title_row.push(
+                container(text(&entry.group).size(10.5).font(theme::FONT_MEDIUM))
+                    .padding([2, 7])
+                    .style(theme::badge_container(theme::ACCENT_INDIGO)),
+            );
+        }
+        if entry.pinned {
+            title_row = title_row.push(icons::icon(icons::PIN, 12.0, theme::ACCENT_AMBER));
+        }
+
+        let mut meta_parts = Vec::new();
+        if let Some(id) = &entry.device_id {
+            meta_parts.push(id.as_str().to_string());
+        }
+        if !entry.addr.is_empty()
+            && entry
+                .device_id
+                .as_ref()
+                .is_none_or(|id| id.as_str() != entry.addr)
+        {
+            meta_parts.push(entry.addr.clone());
+        }
+        if let Some(mac) = &entry.mac_address {
+            meta_parts.push(format!("MAC {mac}"));
+        }
+        let meta_line = meta_parts.join("  ·  ");
+
+        let mut info_col = column![title_row].spacing(4);
+        if !meta_line.is_empty() {
+            info_col = info_col.push(
+                text(meta_line)
+                    .size(11.5)
+                    .font(theme::FONT_MONO)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        }
+        if !entry.note.is_empty() {
+            info_col = info_col.push(text(&entry.note).size(11.5).color(theme::TEXT_MUTED));
+        }
+
+        let mut actions = Row::new().spacing(6).align_y(Alignment::Center);
+
+        if let Some(mac) = &entry.mac_address {
+            actions = actions.push(
+                button(
+                    row![
+                        icons::icon(icons::POWER, 12.0, theme::ACCENT_AMBER),
+                        text("唤醒").size(11.5).font(theme::FONT_MEDIUM),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .style(theme::secondary_button)
+                .on_press(Message::WakeOnLanSend {
+                    name: entry.alias.clone(),
+                    mac: mac.clone(),
+                    broadcast: entry.broadcast_addr.clone(),
+                }),
+            );
+        }
+
+        let connect_style = if matches!(
+            presence,
+            PeerOnlineState::LanOnline | PeerOnlineState::WanOnline
+        ) {
+            theme::primary_button
+        } else {
+            theme::secondary_button
+        };
+        actions = actions.push(
+            button(text("直连").size(12).font(theme::FONT_MEDIUM))
+                .padding([6, 13])
+                .style(connect_style)
+                .on_press(Message::AddressBookConnect(entry.id.clone())),
+        );
+
+        actions = actions.push(
+            button(icons::icon(
+                icons::PIN,
+                12.5,
+                if entry.pinned {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::TEXT_MUTED
+                },
+            ))
+            .padding([6, 7])
+            .style(theme::ghost_button)
+            .on_press(Message::AddressBookTogglePin(entry.id.clone())),
+        );
+
+        actions = actions.push(
+            button(icons::icon(icons::EDIT, 12.5, theme::TEXT_SECONDARY))
+                .padding([6, 7])
+                .style(theme::ghost_button)
+                .on_press(Message::AddressBookStartEdit(entry.id.clone())),
+        );
+
+        actions = actions.push(
+            button(icons::icon(
+                icons::TRASH,
+                12.5,
+                Color::from_rgb(0.97, 0.48, 0.48),
+            ))
+            .padding([6, 7])
+            .style(theme::danger_ghost_button)
+            .on_press(Message::AddressBookDelete(entry.id.clone())),
+        );
+
+        root = root.push(
+            container(
+                row![
+                    os_avatar(entry.os),
+                    info_col,
+                    Space::new().width(Length::Fill),
+                    actions,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 14])
+            .width(Length::Fill)
+            .style(theme::item_container),
+        );
+    }
+
+    root.into()
+}
+
+fn view_address_book_editor(ed: &AddressBookEditor) -> Element<'_, Message> {
+    let title = if ed.editing_id.is_some() {
+        "编辑地址簿设备"
+    } else {
+        "添加设备到地址簿"
+    };
+    container(
+        column![
+            text(title)
+                .size(13)
+                .font(theme::FONT_SEMIBOLD)
+                .color(theme::ACCENT_SKY),
+            row![
+                text_input("设备别名（必填，如：办公室主机）", &ed.alias)
+                    .on_input(Message::AddressBookFormAliasChanged)
+                    .size(12.5)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(2)),
+                text_input("分组（可选，如：办公 / 家里）", &ed.group)
+                    .on_input(Message::AddressBookFormGroupChanged)
+                    .size(12.5)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(1)),
+            ]
+            .spacing(8),
+            row![
+                text_input("公网设备码（可选，ENT-XXX-XXX-XXX）", &ed.device_id)
+                    .on_input(Message::AddressBookFormDeviceIdChanged)
+                    .font(theme::FONT_MONO)
+                    .size(12)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(1)),
+                text_input("局域网地址（可选，192.168.1.20:29480）", &ed.addr)
+                    .on_input(Message::AddressBookFormAddrChanged)
+                    .font(theme::FONT_MONO)
+                    .size(12)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(1)),
+            ]
+            .spacing(8),
+            row![
+                text_input("MAC 地址（WoL 唤醒用，AA:BB:CC:DD:EE:FF）", &ed.mac_address)
+                    .on_input(Message::AddressBookFormMacChanged)
+                    .font(theme::FONT_MONO)
+                    .size(12)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(1)),
+                text_input("广播地址（可选，默认 255.255.255.255）", &ed.broadcast_addr)
+                    .on_input(Message::AddressBookFormBroadcastChanged)
+                    .font(theme::FONT_MONO)
+                    .size(12)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::FillPortion(1)),
+            ]
+            .spacing(8),
+            row![
+                text_input("备注（可选）", &ed.note)
+                    .on_input(Message::AddressBookFormNoteChanged)
+                    .on_submit(Message::AddressBookFormSave)
+                    .size(12)
+                    .padding([7, 10])
+                    .style(theme::text_input_style)
+                    .width(Length::Fill),
+                button(text("保存").size(12).font(theme::FONT_SEMIBOLD))
+                    .padding([7, 16])
+                    .style(theme::primary_button)
+                    .on_press(Message::AddressBookFormSave),
+                button(text("取消").size(12))
+                    .padding([7, 12])
+                    .style(theme::secondary_button)
+                    .on_press(Message::AddressBookFormCancel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(theme::alert_card_container(theme::ACCENT_BLUE))
+    .into()
+}
+
 fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
     if app.discovered_peers.is_empty() {
         return view_empty_state(
@@ -788,6 +1091,19 @@ fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
                 )
                 .push(Space::new().width(Length::Fill))
                 .push(
+                    button(
+                        row![
+                            icons::icon(icons::BOOKMARK, 12.0, theme::TEXT_SECONDARY),
+                            text("收藏").size(12),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(theme::secondary_button)
+                    .on_press(Message::AddressBookSaveFromDiscovered(peer.clone())),
+                )
+                .push(
                     button(text("连接").size(12.5).font(theme::FONT_MEDIUM))
                         .padding([7, 16])
                         .style(btn_style)
@@ -827,6 +1143,47 @@ fn view_recent_list(app: &EntangleApp) -> Element<'_, Message> {
                 .push(text("·").size(12).color(theme::TEXT_MUTED))
                 .push(text(rel_time).size(12).color(theme::TEXT_MUTED));
         }
+        let mut actions = Row::new().spacing(6).align_y(Alignment::Center);
+        if let Some(mac) = &peer.mac_address {
+            actions = actions.push(
+                button(
+                    row![
+                        icons::icon(icons::POWER, 12.0, theme::ACCENT_AMBER),
+                        text("唤醒").size(11.5),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .style(theme::secondary_button)
+                .on_press(Message::WakeOnLanSend {
+                    name: peer.name.clone(),
+                    mac: mac.clone(),
+                    broadcast: None,
+                }),
+            );
+        }
+        actions = actions
+            .push(
+                button(
+                    row![
+                        icons::icon(icons::BOOKMARK, 12.0, theme::TEXT_SECONDARY),
+                        text("收藏").size(11.5),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .style(theme::secondary_button)
+                .on_press(Message::AddressBookSaveFromRecent(peer.clone())),
+            )
+            .push(
+                button(text("填入地址").size(12).font(theme::FONT_MEDIUM))
+                    .padding([7, 14])
+                    .style(theme::secondary_button)
+                    .on_press(Message::SelectRecentAddr(peer.addr.clone())),
+            );
+
         list = list.push(
             container(
                 row![
@@ -847,10 +1204,7 @@ fn view_recent_list(app: &EntangleApp) -> Element<'_, Message> {
                     ]
                     .spacing(4),
                     Space::new().width(Length::Fill),
-                    button(text("填入地址").size(12).font(theme::FONT_MEDIUM))
-                        .padding([7, 14])
-                        .style(theme::secondary_button)
-                        .on_press(Message::SelectRecentAddr(peer.addr.clone())),
+                    actions,
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
@@ -873,12 +1227,18 @@ fn view_trusted_list(app: &EntangleApp) -> Element<'_, Message> {
     }
     let mut list = Column::new().spacing(10);
     for dev in &app.config.trusted_devices {
+        let presence = app.peer_online_state(Some(&dev.device_id), "");
+        let dot_color = match presence {
+            PeerOnlineState::LanOnline | PeerOnlineState::WanOnline => theme::ACCENT_GREEN,
+            PeerOnlineState::Offline | PeerOnlineState::Unknown => theme::TEXT_MUTED,
+        };
         list = list.push(
             container(
                 row![
                     os_avatar(dev.os),
                     column![
                         row![
+                            status_dot(dot_color, 7.0),
                             text(&dev.name)
                                 .size(14.5)
                                 .font(theme::FONT_SEMIBOLD)
@@ -896,6 +1256,17 @@ fn view_trusted_list(app: &EntangleApp) -> Element<'_, Message> {
                     ]
                     .spacing(4),
                     Space::new().width(Length::Fill),
+                    button(
+                        row![
+                            icons::icon(icons::BOOKMARK, 12.0, theme::TEXT_SECONDARY),
+                            text("收藏").size(12),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 11])
+                    .style(theme::secondary_button)
+                    .on_press(Message::AddressBookSaveFromTrusted(dev.clone())),
                     button(
                         row![
                             icons::icon(

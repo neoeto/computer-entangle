@@ -55,6 +55,7 @@ pub struct WanAgent {
     stun_servers: Arc<RwLock<Vec<String>>>,
     signal_out_tx: mpsc::Sender<ClientSignalMessage>,
     pending_offers: Arc<Mutex<HashMap<String, PendingOfferAnswer>>>,
+    peer_presence: Arc<RwLock<HashMap<DeviceId, bool>>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -75,6 +76,8 @@ impl WanAgent {
         let stun_servers = Arc::new(RwLock::new(settings.stun_servers));
         let pending_offers: Arc<Mutex<HashMap<String, PendingOfferAnswer>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let peer_presence: Arc<RwLock<HashMap<DeviceId, bool>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let agent = Arc::new(Self {
@@ -84,6 +87,7 @@ impl WanAgent {
             stun_servers: stun_servers.clone(),
             signal_out_tx: signal_out_tx.clone(),
             pending_offers: pending_offers.clone(),
+            peer_presence: peer_presence.clone(),
             shutdown: shutdown.clone(),
         });
 
@@ -171,6 +175,29 @@ impl WanAgent {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
         *self.status.write() = WanSignalingStatus::Disabled;
+        self.peer_presence.write().clear();
+    }
+
+    /// Ask the Cloudflare signaling server for the online/offline status of each target device.
+    /// Results arrive asynchronously via `ServerSignalMessage::OnlineStatus` and are cached in
+    /// `peer_presence_snapshot()`.
+    pub fn query_online_peers(&self, device_ids: &[DeviceId]) {
+        if self.status() != WanSignalingStatus::Connected {
+            return;
+        }
+        for id in device_ids {
+            if *id == self.device_id {
+                continue;
+            }
+            let _ = self.signal_out_tx.try_send(ClientSignalMessage::QueryOnline {
+                target_device_id: id.as_str().to_string(),
+            });
+        }
+    }
+
+    /// Snapshot the latest known WAN online/offline states for queried peers.
+    pub fn peer_presence_snapshot(&self) -> HashMap<DeviceId, bool> {
+        self.peer_presence.read().clone()
     }
 
     /// Controller side: coordinate signaling, gather STUN candidates, start encrypted Relay room +
@@ -308,7 +335,15 @@ impl WanAgent {
                         .send(Err(TransportError::WanNotConfigured(message)));
                 }
             }
-            ServerSignalMessage::Candidate { .. } | ServerSignalMessage::OnlineStatus { .. } => {}
+            ServerSignalMessage::OnlineStatus {
+                target_device_id,
+                online,
+            } => {
+                self.peer_presence
+                    .write()
+                    .insert(DeviceId(target_device_id), online);
+            }
+            ServerSignalMessage::Candidate { .. } => {}
         }
     }
 

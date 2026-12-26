@@ -63,6 +63,37 @@ export default {
         return stub.fetch(request);
       }
 
+      // Batch online-presence check for address books (up to 100 devices per call)
+      if (url.pathname === "/api/status/batch" && request.method === "POST") {
+        let body: { device_ids?: unknown };
+        try {
+          body = (await request.json()) as { device_ids?: unknown };
+        } catch {
+          return Response.json({ error: "invalid JSON body" }, { status: 400 });
+        }
+        if (!Array.isArray(body.device_ids)) {
+          return Response.json({ error: "device_ids must be an array" }, { status: 400 });
+        }
+        const uniqueIds = Array.from(
+          new Set(
+            body.device_ids
+              .filter((id): id is string => typeof id === "string" && isValidDeviceId(id))
+              .slice(0, 100),
+          ),
+        );
+        const entries = await Promise.all(
+          uniqueIds.map(async (deviceId) => {
+            const stub = env.DEVICE_PRESENCE.getByName(deviceId);
+            const online = await stub.isOnline(deviceId);
+            return [deviceId, online] as const;
+          }),
+        );
+        return Response.json({
+          statuses: Object.fromEntries(entries),
+          checked_at_ms: Date.now(),
+        });
+      }
+
       // Lightweight online-presence check
       if (url.pathname.startsWith("/api/status/")) {
         const deviceId = decodeURIComponent(url.pathname.slice("/api/status/".length));

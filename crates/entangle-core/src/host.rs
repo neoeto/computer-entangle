@@ -8,7 +8,7 @@ use entangle_identity::{
     AppConfig, ConfigStore, DeviceId, generate_salt, generate_six_digit_pin, verify_pin_proof,
     verify_session_challenge,
 };
-use entangle_input::{ClipboardBridge, NativeInputInjector};
+use entangle_input::{ClipboardBridge, NativeCursorTracker, NativeInputInjector};
 use entangle_media::{
     AbrController, CaptureStream, DisplayModeManager, NativeScreenCapturer, NextFrame,
     ScreenCapturer, SystemAudioCapturer, codec::lossless::LosslessRgbaEncoder,
@@ -1023,6 +1023,23 @@ async fn handle_incoming_session(
         }
     });
 
+    // Remote cursor shape sync tracker (polls host OS cursor at ~25Hz, sends only on change)
+    let cur_running = running.clone();
+    let cur_tx = ctrl_out_tx.clone();
+    let cursor_task = tokio::spawn(async move {
+        if !enable_native_input {
+            return;
+        }
+        let mut tracker = NativeCursorTracker::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(40));
+        while cur_running.load(Ordering::Relaxed) {
+            tick.tick().await;
+            if let Some((visible, shape)) = tracker.poll() {
+                let _ = cur_tx.try_send(ControlMessage::CursorUpdate { visible, shape });
+            }
+        }
+    });
+
     // Native input injector (created lazily when enabled)
     let mut injector = if enable_native_input {
         NativeInputInjector::new(controller_os).ok()
@@ -1123,6 +1140,7 @@ async fn handle_incoming_session(
     audio_task.abort();
     file_task.abort();
     clipboard_task.abort();
+    cursor_task.abort();
     ctrl_writer.abort();
 
     let mut active = state.active_session.write();
