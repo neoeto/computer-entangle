@@ -114,7 +114,15 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 echo "==> Code-signing bundle (identity: ${CODESIGN_IDENTITY})..."
-codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --sign "-" "$APP_DIR"
+elif [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+  codesign --force --deep --timestamp=none --keychain "$CODESIGN_KEYCHAIN" --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+else
+  codesign --force --deep --timestamp=none --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+fi
+codesign -dvv "$APP_DIR" 2>&1 | grep -E "Identifier=|Authority=|Signature=|TeamIdentifier=" || true
+codesign -d -r - "$APP_DIR" 2>&1 || true
 
 echo "==> Creating DMG installer (${DMG_NAME})..."
 mkdir -p "$DMG_STAGING"

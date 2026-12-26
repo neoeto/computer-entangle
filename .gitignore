@@ -5,6 +5,11 @@
 .DS_Store
 *.entangle.part
 .env
+*.p12
+*.pem
+*.key
+*.crt
+*.cer
 node_modules/
 .wrangler/
 .dev.vars
