@@ -15,10 +15,11 @@
 
 | 阶段 | 版本目标 | 主题 | 核心价值 |
 | --- | --- | --- | --- |
-| **Phase 1** | `v0.2` | 性能与交互补齐（Quick Wins） | 补齐协议/底层已预留的高频能力，显著提升 Windows 性能与操作手感 |
-| **Phase 2** | `v0.3` | 无人值守与稳定性 | 托盘常驻、开机自启、自动重连、地址簿在线态、WoL，满足日常主力远控 |
-| **Phase 3** | `v0.4` | 进阶远控与生产力 | 隐私防窥、多屏分窗、只读观摩、快捷截屏/录屏、应用内检查更新 |
-| **Phase 4** | `v0.5+` | 多端生态与扩展 | 虚拟显示器、Linux 端支持、Web 免安装主控端 |
+| **Phase 1** | `v0.2` | 性能与交互补齐（Quick Wins） | 补齐协议/底层已预留的高频能力，显著提升 Windows 性能与操作手感（已完成） |
+| **Phase 2** | `v0.3` | 无人值守与稳定性 | 托盘常驻、开机自启、自动重连、地址簿在线态、WoL，满足日常主力远控（核心已完成） |
+| **Phase 3** | `v0.4` | 进阶远控与生产力 | 隐私防窥、多屏分窗、只读观摩、快捷截屏/录屏、应用内检查更新（核心已完成） |
+| **Phase 4** | `v0.5` | 极致生产力与零门槛访问 | 跨端文件剪贴板、Web 免安装主控端、纯文件/终端直连、120Hz/HDR、安全权限闭环 |
+| **Phase 5** | `v0.6+` | 专业交互与全平台生态 | 系统级锁屏/UAC 穿透、独享虚拟屏与 Windows IDD、相对鼠标/手势、双向语音/批注、Linux 端 |
 
 ---
 
@@ -145,15 +146,95 @@
 
 ---
 
-## Phase 4（`v0.5+`）：多端生态与扩展
+## Phase 4（`v0.5`）：极致生产力与零门槛访问
 
-> 拓展使用边界与平台覆盖面。
+> 聚焦高频办公爽感、画质上限与免安装应急远控能力。
 
-### 4.1 虚拟显示器支持（Headless / 完美分辨率匹配）
-- **优先级**：`P2` ｜ **涉及模块**：`entangle-media`、`entangle-core`
-- **目标**：针对无外接显示器的 Mac mini / 笔记本合盖 / 服务器场景，以及主被控屏幕比例完全不一致的场景，通过虚拟显示器（macOS VirtualDisplay API / Windows Indirect Display Driver）按主控视口动态创建 1:1 高刷虚拟屏，断开后自动销毁。
+### 4.1 跨端文件剪贴板（直接 `Cmd+C` / `Ctrl+V` 复制粘贴文件）
+- **优先级**：`P0` ｜ **涉及模块**：`entangle-proto`、`entangle-input`、`entangle-files`、`entangle-core`、`entangle-app`
+- **当前基线**：`ClipboardPayload` 仅支持纯文本与 PNG 图片同步；传输文件需手动打开双栏文件管理器或拖拽。
+- **开发任务**：
+  - [ ] 协议层扩展 `ClipboardPayload::FileList { files: Vec<ClipboardFileEntry> }` 与文件剪贴板同步元数据（含内容哈希防回环）。
+  - [ ] 实现 macOS（`NSPasteboard` `NSFilenamesPboardType` / `NSURL`）与 Windows（`CF_HDROP`）原生系统文件剪贴板读取与写入。
+  - [ ] 复用现有 `BiStreamKind::FileTransfer` QUIC 独立通道与 `.entangle.part` 断点续传/BLAKE3 校验，按需将对端复制的文件/文件夹自动拉取至本地临时暂存目录并写入本机系统文件剪贴板（支持大小上限保护与去重缓存清理）。
+  - [ ] 会话顶部/状态栏展示文件剪贴板同步进度提示与设置开关。
+- **验收标准**：在 macOS Finder（或 Windows 资源管理器）中选中文件 `Cmd+C`/`Ctrl+C`，切到远端桌面（或本机反向）直接 `Ctrl+V`/`Cmd+V` 即可无感粘贴落地。
 
-### 4.2 Linux 桌面端支持
+### 4.2 轻量 Web 免安装主控端（浏览器快速操控）
+- **优先级**：`P0` ｜ **涉及模块**：`server/cloudflare-signaling`、`entangle-core`、`entangle-transport`、新增 `web-client/`
+- **目标**：复用现有 Cloudflare Workers 信令与 WSS 加密中继基础设施，无需安装桌面客户端，通过现代浏览器（桌面端 / iPad）直接输入设备码与连接码即可安全远程操控。
+- **开发任务**：
+  - [ ] 在 `server/cloudflare-signaling` 与 `entangle-core` 之间补齐面向浏览器 WebSocket 通道的轻量端到端加密桥接协议（X25519 + AES-256-GCM 应用层端到端加密 + 绑定会话密钥的 Argon2/PIN 校验，确保中继服务器始终零明文可见）。
+  - [ ] 基于 Vite + TypeScript + `WebCodecs`（H.264/H.265 硬件解码）+ `Canvas 2D / WebGPU` 构建现代暗色极简 Web 主控端 `web-client/`。
+  - [ ] 支持跨系统键鼠输入、快捷组合键、多显示器切换、画质档位切换、双向文本剪贴板与实时遥测 HUD，支持由 Cloudflare Workers Assets / Pages 一键同域托管。
+- **验收标准**：通过浏览器访问 Web 主控端，输入在线被控端设备码与 6 位连接码（或固定密码），端到端加密握手成功后流畅渲染远端桌面并可实时键鼠操作。
+
+### 4.3 「纯文件传输」免画面直连 & 轻量远程终端
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-proto`、`entangle-core`、`entangle-files`、`entangle-app`
+- **开发任务**：
+  - [ ] 首页与地址簿卡片新增「仅传文件」快捷按钮，握手后跳过屏幕采集与视频编码，直接打开双栏文件管理器（零 GPU/视频带宽开销，不干扰被控端当前桌面用户）。
+  - [ ] 新增独立 QUIC 双向流 `BiStreamKind::Terminal` 与跨平台 PTY（ConPTY / Unix PTY），提供会话内/免画面轻量远程 Shell 面板，方便运维与开发者快速排障。
+
+### 4.4 120Hz 高刷档位 & HDR 自动色调映射
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-media`、`entangle-core`、`entangle-app`
+- **当前基线**：底层采集已支持 120fps，但 `host.rs` / `abr.rs` 上限锁定在 60fps；Windows 开启 HDR 时远程画面存在发灰/过曝问题。
+- **开发任务**：
+  - [ ] 放开局域网与超清档 90/120fps 帧率上限，动态匹配主控高刷屏（ProMotion / 120Hz+）。
+  - [ ] 在采集或 `nv12.wgsl` 渲染管线中补齐 HDR10/scRGB → SDR 色调映射（Tone Mapping），防止 HDR 被控端画面偏色。
+
+### 4.5 安全权限细粒度控制、断开自动锁屏与审计日志
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-identity`、`entangle-proto`、`entangle-core`、`entangle-app`
+- **开发任务**：
+  - [ ] 新增「主控断开连接后自动锁定被控端系统」安全开关。
+  - [ ] 为可信设备与人工确认弹窗支持细粒度能力授权（仅观看 / 允许键鼠 / 允许文件传输 / 允许剪贴板 / 允许音频）。
+  - [ ] 本地持久化安全审计日志（记录接入设备、路由方式 LAN/P2P/Relay、起止时间与文件传输明细），在设置页支持查阅与导出。
+
+### 4.6 应用内一键自动更新安装
+- **优先级**：`P2` ｜ **涉及模块**：`entangle-app`、`.github/workflows/release.yml`
+- **开发任务**：
+  - [ ] 发布流水线自动生成 `SHA256SUMS` 校验清单。
+  - [ ] 补齐应用内下载安装包、校验 SHA-256 哈希并引导/执行一键覆盖重启。
+
+---
+
+## Phase 5（`v0.6+`）：专业交互与全平台生态
+
+> 面向无人值守深度集成、专业创作/协作以及 Linux 跨平台生态。
+
+### 5.1 系统级服务模式（穿透 Windows 锁屏 / UAC 与 macOS 登录前界面）
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-core`、`entangle-input`、`entangle-app`、`scripts/`
+- **开发任务**：
+  - [ ] 实现 Windows Service 守护进程（支持 `WTS` 会话切换、UAC 安全桌面采集/注入与 `SendSAS` 触发 `Ctrl+Alt+Del`）。
+  - [ ] 实现 macOS `LaunchDaemon` 登录前代理，支持重启未登录状态下远程连接并输入系统登录密码。
+
+### 5.2 虚拟显示器增强（独享虚拟屏 + Windows IDD）
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-media`、`entangle-core`、`entangle-app`
+- **当前基线**：已支持 macOS 无物理显示器时自动创建 `CGVirtualDisplay` 虚拟屏（`v0.2+`）。
+- **开发任务**：
+  - [x] macOS 无屏被控端自动创建 GPU 虚拟显示器并在断连时自动销毁。
+  - [ ] macOS 支持「主动独享虚拟屏」模式：即使已连接物理显示器，也按主控端视口精确分辨率/HiDPI 动态创建虚拟屏，不打乱物理屏窗口排布。
+  - [ ] Windows 支持虚拟显示器驱动（IDD）检测、安装引导与自动创建，解决 Windows 笔记本合盖与无头主机黑屏问题。
+
+### 5.3 多显示器「全景拼接视图」与鼠标贴边切屏
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-core`、`entangle-app`
+- **开发任务**：
+  - [ ] 提供按 `DisplayInfo` 物理拓扑排布的「全景拼接总览」视图，单屏主控可同时看到所有远端屏幕并自由跨屏移动鼠标。
+  - [ ] 支持单屏浏览时「鼠标触及屏幕边缘自动切换相邻显示器」。
+
+### 5.4 相对鼠标模式（Pointer Lock）与触控板原生手势
+- **优先级**：`P2` ｜ **涉及模块**：`entangle-proto`、`entangle-input`、`entangle-app`
+- **开发任务**：
+  - [ ] 协议与注入层新增 `InputEvent::MouseDelta { dx, dy }` 与窗口光标锁定，适配 3D 建模（Blender/CAD）与全屏游戏。
+  - [ ] 支持 macOS / Windows 触控板双指捏合缩放、平滑惯性滚动与侧键手势透传。
+
+### 5.5 双向语音 / 麦克风转发、屏幕批注与一控多观
+- **优先级**：`P2` ｜ **涉及模块**：`entangle-proto`、`entangle-media`、`entangle-core`、`entangle-app`
+- **开发任务**：
+  - [ ] 复用 `rusty-opus` + QUIC Datagram 通道支持主控端麦克风回传 / 一键对讲（Push-to-Talk）。
+  - [ ] 增加会话内快捷聊天/发链接气泡与被控端屏幕自动渐隐批注画笔（红圈/箭头），方便远程技术支持。
+  - [ ] 将 `HostService` 扩展为支持 `1 主控 + N 只读观摩者` 并发接入，满足结对编程与远程演示需求。
+
+### 5.6 Linux 桌面端与无头工作站支持
 - **优先级**：`P2` ｜ **涉及模块**：`entangle-media`、`entangle-input`、`entangle-core`、`scripts/`
 - **目标**：
   - 采集：Wayland（`xdg-desktop-portal` + `PipeWire`）与 X11（`XShm`）。
@@ -161,23 +242,20 @@
   - 输入与音频：XTest / `uinput` / `libei` 键鼠注入，PipeWire / PulseAudio 环回音频。
   - 打包：提供 `.deb` / `AppImage` 自动构建流程。
 
-### 4.3 轻量 Web 主控端（浏览器免安装访问）
-- **优先级**：`P2` ｜ **涉及模块**：`server/cloudflare-signaling`、新增 `web-client/`
-- **目标**：复用现有 Cloudflare Workers 信令与 WSS 中继（或 WebRTC DataChannel 桥接），使用浏览器原生 `WebCodecs` 解码 H.264/H.265 + `Canvas/WebGPU` 渲染，实现临时借用他人电脑或平板浏览器即可快速操控，同时保持端到端加密。
-
 ---
 
 ## 推荐推进顺序
 
 ```mermaid
 flowchart LR
-    P1A["v0.2 Windows MFT 硬编"] --> P2A["v0.3 托盘常驻 + 开机自启"]
-    P1B["v0.2 光标同步 + IME"] --> P2B["v0.3 断线自动重连"]
-    P1C["v0.2 文件管理目录递归"] --> P2C["v0.3 地址簿 + 在线态"]
-    P2A --> P3A["v0.4 隐私防窥 + 多屏分窗"]
-    P2B --> P3B["v0.4 只读 + 截屏录屏 + 自动更新"]
-    P3A --> P4["v0.5+ 虚拟屏 / Linux / Web 端"]
-    P3B --> P4
+    P1["v0.2~v0.4 基线（已完成）"] --> P4A["4.1 跨端文件剪贴板"]
+    P1 --> P4B["4.2 Web 免安装主控端"]
+    P4A --> P4C["4.3 纯文件/终端直连 + 4.4 120Hz/HDR"]
+    P4B --> P4D["4.5 细粒度权限/自动锁屏/审计"]
+    P4C --> P5A["5.1 系统服务（锁屏/UAC 穿透）"]
+    P4D --> P5B["5.2 独享虚拟屏/Windows IDD + 5.3 全景多屏"]
+    P5A --> P5C["5.4 相对鼠标 + 5.5 双向语音/批注 + 5.6 Linux"]
+    P5B --> P5C
 ```
 
-> **建议排期原则**：每个子特性拆分为独立分支与 PR，优先保证 `cargo test --workspace` 全部通过且 macOS（`arm64` + `x86_64`）/ Windows 双平台编译零警告。
+> **建议排期原则**：每个子特性拆分为独立提交/分支，优先保证 `cargo test --workspace` 与前端测试全部通过，且 macOS（`arm64` + `x86_64`）/ Windows 双平台编译零警告。
