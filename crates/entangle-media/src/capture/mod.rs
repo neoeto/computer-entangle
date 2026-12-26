@@ -5,10 +5,12 @@ pub mod display_mode;
 mod macos_legacy;
 pub mod mock;
 pub mod native;
+pub mod virtual_display;
 
 pub use display_mode::{DisplayModeCandidate, DisplayModeManager, select_best_display_mode};
 pub use mock::MockScreenCapturer;
 pub use native::NativeScreenCapturer;
+pub use virtual_display::{DEFAULT_VIRTUAL_DISPLAY_MODES, VirtualDisplayGuard};
 
 use std::time::Duration;
 
@@ -64,6 +66,12 @@ pub trait ScreenCapturer: Send + Sync {
         _display_id: u32,
         _max_fps: u8,
     ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+        Ok(None)
+    }
+
+    /// Create a temporary OS virtual display when running headless (no active displays found).
+    /// Returns `Ok(None)` on platforms or mock capturers that do not support built-in virtual displays.
+    fn create_virtual_display(&self) -> Result<Option<VirtualDisplayGuard>, MediaError> {
         Ok(None)
     }
 }

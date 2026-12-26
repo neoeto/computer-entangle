@@ -12,11 +12,11 @@ use entangle_input::{
     ClipboardBridge, NativeCursorTracker, NativeInputInjector, PrivacyModeGuard,
 };
 use entangle_media::{
-    AbrController, CaptureStream, DisplayModeManager, EncodedPacket, NativeScreenCapturer,
-    NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
-    codec::lossless::LosslessRgbaEncoder, codec::openh264_codec::OpenH264Encoder,
-    compute_viewport_target_dims, create_video_encoder, frame_fingerprint, scale_rgba_cow,
-    supported_video_codecs,
+    AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError,
+    NativeScreenCapturer, NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
+    VirtualDisplayGuard, codec::lossless::LosslessRgbaEncoder,
+    codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims, create_video_encoder,
+    frame_fingerprint, scale_rgba_cow, supported_video_codecs,
 };
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, HostCapabilities,
@@ -426,8 +426,39 @@ async fn handle_incoming_session(
         let _ = state.store.save(&cfg);
     }
 
-    let displays = capturer.list_displays().unwrap_or_else(|_| {
-        vec![DisplayInfo {
+    let mut initial_virtual_display: Option<VirtualDisplayGuard> = None;
+    let mut displays = capturer.list_displays().unwrap_or_default();
+    if displays.is_empty() {
+        match capturer.create_virtual_display() {
+            Ok(Some(guard)) => {
+                tracing::info!(
+                    "headless host detected: auto-created virtual display (id={})",
+                    guard.display_id()
+                );
+                let v_id = guard.display_id();
+                initial_virtual_display = Some(guard);
+                displays = capturer.list_displays().unwrap_or_default();
+                if displays.is_empty() {
+                    displays = vec![DisplayInfo {
+                        id: v_id,
+                        name: "Entangle Virtual Display".into(),
+                        is_primary: true,
+                        origin_x: 0,
+                        origin_y: 0,
+                        width: 1920,
+                        height: 1080,
+                        scale_factor: 1.0,
+                    }];
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("headless virtual display auto-creation failed: {e}");
+            }
+        }
+    }
+    if displays.is_empty() {
+        displays = vec![DisplayInfo {
             id: 1,
             name: "Primary Display".into(),
             is_primary: true,
@@ -436,8 +467,9 @@ async fn handle_incoming_session(
             width: 1920,
             height: 1080,
             scale_factor: 1.0,
-        }]
-    });
+        }];
+    }
+    let virtual_display_slot = Arc::new(parking_lot::Mutex::new(initial_virtual_display));
 
     let caps = HostCapabilities {
         os: OsKind::current(),
@@ -587,6 +619,7 @@ async fn handle_incoming_session(
     let vid_viewport_slot = viewport_slot.clone();
     let vid_chroma_slot = chroma_mode_slot.clone();
     let vid_mode_mgr = display_mode_mgr.clone();
+    let vid_virtual_display = virtual_display_slot.clone();
 
     let video_task = tokio::task::spawn_blocking(move || {
         let mut frame_id: u64 = 1;
@@ -695,6 +728,53 @@ async fn handle_incoming_session(
                             stream_fps_cap = fps;
                         }
                         Ok(None) => {
+                            streaming_supported = false;
+                        }
+                        Err(MediaError::DisplayNotFound(_)) => {
+                            // Physical display was unplugged mid-session: switch to another
+                            // remaining display or spin up a headless virtual display on macOS.
+                            let mut current_displays =
+                                vid_capturer.list_displays().unwrap_or_default();
+                            if current_displays.is_empty()
+                                && vid_virtual_display.lock().is_none()
+                                && let Ok(Some(guard)) = vid_capturer.create_virtual_display()
+                            {
+                                let v_id = guard.display_id();
+                                tracing::info!(
+                                    "last monitor unplugged mid-session: auto-created virtual display (id={v_id})"
+                                );
+                                *vid_virtual_display.lock() = Some(guard);
+                                current_displays = vid_capturer.list_displays().unwrap_or_default();
+                                if current_displays.is_empty() {
+                                    current_displays = vec![DisplayInfo {
+                                        id: v_id,
+                                        name: "Entangle Virtual Display".into(),
+                                        is_primary: true,
+                                        origin_x: 0,
+                                        origin_y: 0,
+                                        width: 1920,
+                                        height: 1080,
+                                        scale_factor: 1.0,
+                                    }];
+                                }
+                            }
+                            if let Some(target) = current_displays
+                                .iter()
+                                .find(|d| d.is_primary)
+                                .or_else(|| current_displays.first())
+                            {
+                                let next_id = target.id;
+                                vid_display.store(next_id, Ordering::Relaxed);
+                                *vid_displays.write() = current_displays.clone();
+                                let _ = vid_ctrl_tx
+                                    .try_send(ControlMessage::DisplayList(current_displays));
+                                vid_force_kf.store(true, Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                            tracing::warn!(
+                                "display {display_id} unavailable and no fallback display found"
+                            );
                             streaming_supported = false;
                         }
                         Err(e) => {
@@ -1205,9 +1285,12 @@ async fn handle_incoming_session(
         handle.abort();
     }
     video_send_task.abort();
-    video_task.abort();
+    // Allow the blocking capture worker to stop its active stream cleanly before tearing down
+    // any temporarily created virtual display or restoring display modes.
+    let _ = tokio::time::timeout(Duration::from_millis(400), video_task).await;
     // Deterministically restore any temporarily switched host display mode immediately on disconnect
     display_mode_mgr.lock().restore_all();
+    virtual_display_slot.lock().take();
     audio_task.abort();
     file_task.abort();
     clipboard_task.abort();
