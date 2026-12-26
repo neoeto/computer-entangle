@@ -1,0 +1,1699 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Computer Entangle — 远程控制技术架构与实现原理文档</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --surface-code: #0f172a;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --accent-border: #bfdbfe;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --cyan: #0891b2;
+      --cyan-soft: #ecfeff;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.06);
+      --radius: 12px;
+      --radius-sm: 8px;
+      --sidebar-w: 280px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-alt: #1e293b;
+      --surface-code: #020617;
+      --border: #1f2937;
+      --border-strong: #334155;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent: #60a5fa;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --accent-border: rgba(96, 165, 250, 0.3);
+      --green: #34d399;
+      --green-soft: rgba(16, 185, 129, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(139, 92, 246, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(244, 63, 94, 0.14);
+      --cyan: #22d3ee;
+      --cyan-soft: rgba(6, 182, 212, 0.14);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.35);
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-size: 15px;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Layout */
+    .layout {
+      display: flex;
+      min-height: 100vh;
+    }
+
+    /* Sidebar */
+    .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: var(--sidebar-w);
+      height: 100vh;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      z-index: 40;
+      transition: transform 0.22s ease;
+    }
+
+    .sidebar-header {
+      padding: 20px 20px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #2563eb, #0891b2);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .brand-sub {
+      margin-top: 4px;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    .nav-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 12px 24px;
+    }
+
+    .nav-group-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      padding: 10px 10px 4px;
+    }
+
+    .nav-link {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 0.88rem;
+      font-weight: 500;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .nav-link:hover {
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+
+    .nav-link.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .nav-num {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      opacity: 0.65;
+      min-width: 18px;
+    }
+
+    .sidebar-footer {
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .theme-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--surface-alt);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      cursor: pointer;
+      font-family: inherit;
+      transition: border-color 0.15s;
+    }
+
+    .theme-btn:hover {
+      border-color: var(--accent);
+    }
+
+    .mobile-menu-btn {
+      display: none;
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      z-index: 60;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--shadow-md);
+    }
+
+    /* Main Content */
+    .main {
+      margin-left: var(--sidebar-w);
+      flex: 1;
+      min-width: 0;
+    }
+
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 40px 44px 96px;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 34px 36px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 34px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 4px;
+      background: linear-gradient(90deg, #2563eb, #0891b2, #059669, #7c3aed);
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    .hero h1 {
+      margin: 0 0 12px;
+      font-size: 2rem;
+      line-height: 1.25;
+      letter-spacing: -0.025em;
+    }
+
+    .hero-desc {
+      margin: 0 0 22px;
+      font-size: 1rem;
+      color: var(--text-secondary);
+      max-width: 820px;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+    }
+
+    .pill strong { color: var(--text); font-weight: 600; }
+
+    /* Sections */
+    section {
+      margin-bottom: 48px;
+      scroll-margin-top: 24px;
+    }
+
+    h2 {
+      font-size: 1.48rem;
+      letter-spacing: -0.02em;
+      margin: 0 0 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    h2 .sec-tag {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+
+    h3 {
+      font-size: 1.12rem;
+      margin: 26px 0 10px;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    h4 {
+      font-size: 0.96rem;
+      margin: 18px 0 6px;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--text-secondary);
+    }
+
+    ul, ol {
+      margin: 0 0 14px;
+      padding-left: 22px;
+      color: var(--text-secondary);
+    }
+
+    li { margin-bottom: 6px; }
+    li strong { color: var(--text); }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: var(--text);
+    }
+
+    pre {
+      background: var(--surface-code);
+      color: #e2e8f0;
+      border-radius: var(--radius-sm);
+      padding: 16px 18px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      line-height: 1.6;
+      margin: 14px 0 18px;
+      border: 1px solid #1e293b;
+    }
+
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-size: inherit;
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin: 16px 0;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin: 16px 0;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin: 16px 0;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 0.96rem;
+      margin: 0 0 8px;
+      color: var(--text);
+    }
+
+    .card p:last-child, .card ul:last-child { margin-bottom: 0; }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .badge-blue { background: var(--accent-soft); color: var(--accent); }
+    .badge-green { background: var(--green-soft); color: var(--green); }
+    .badge-amber { background: var(--amber-soft); color: var(--amber); }
+    .badge-purple { background: var(--purple-soft); color: var(--purple); }
+    .badge-rose { background: var(--rose-soft); color: var(--rose); }
+    .badge-cyan { background: var(--cyan-soft); color: var(--cyan); }
+
+    /* Callouts */
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+      padding: 14px 18px;
+      margin: 16px 0;
+      font-size: 0.92rem;
+    }
+
+    .callout.green { border-left-color: var(--green); background: var(--green-soft); }
+    .callout.amber { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.purple { border-left-color: var(--purple); background: var(--purple-soft); }
+
+    .callout-title {
+      font-weight: 700;
+      color: var(--text);
+      margin-bottom: 4px;
+    }
+
+    .callout p { margin: 0; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      margin: 14px 0 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+
+    th {
+      text-align: left;
+      background: var(--surface-alt);
+      color: var(--text);
+      font-weight: 600;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-secondary);
+      vertical-align: top;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    /* Diagram Frames */
+    .diagram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin: 18px 0 22px;
+      box-shadow: var(--shadow-sm);
+      overflow-x: auto;
+    }
+
+    .diagram-caption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .diagram-card svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 720px;
+    }
+
+    /* Interactive Tabs */
+    .tabs {
+      margin: 16px 0 20px;
+    }
+
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      margin-bottom: 14px;
+    }
+
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      padding: 6px 13px;
+      border-radius: 7px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      transition: all 0.15s;
+    }
+
+    .tab-btn:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* Timeline / Steps */
+    .steps {
+      border-left: 2px solid var(--border-strong);
+      margin: 16px 0 20px 10px;
+      padding-left: 22px;
+    }
+
+    .step-item {
+      position: relative;
+      margin-bottom: 18px;
+    }
+
+    .step-item:last-child { margin-bottom: 0; }
+
+    .step-item::before {
+      content: attr(data-step);
+      position: absolute;
+      left: -34px;
+      top: 1px;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+
+    .step-title {
+      font-weight: 700;
+      color: var(--text);
+      margin-bottom: 4px;
+      font-size: 0.96rem;
+    }
+
+    /* Search filter for Source Index */
+    .filter-bar {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .filter-input {
+      flex: 1;
+      padding: 8px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.88rem;
+      font-family: inherit;
+      outline: none;
+    }
+
+    .filter-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    /* SVG Text Adaptation */
+    .svg-bg { fill: var(--surface-alt); stroke: var(--border-strong); }
+    .svg-box { fill: var(--surface); stroke: var(--border-strong); }
+    .svg-text { fill: var(--text); font-family: var(--font-sans); }
+    .svg-sub { fill: var(--text-muted); font-family: var(--font-sans); }
+    .svg-mono { fill: var(--text-secondary); font-family: var(--font-mono); }
+    .svg-line { stroke: var(--border-strong); }
+
+    @media (max-width: 960px) {
+      .sidebar { transform: translateX(-100%); }
+      .sidebar.open { transform: translateX(0); box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25); }
+      .mobile-menu-btn { display: inline-flex; }
+      .main { margin-left: 0; }
+      .container { padding: 64px 20px 72px; }
+      .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <button class="mobile-menu-btn" id="menuToggle" type="button">☰ 目录</button>
+
+  <div class="layout">
+    <!-- Sidebar TOC -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-icon">CE</div>
+          <div>Computer Entangle</div>
+        </div>
+        <div class="brand-sub">远程控制技术架构与实现原理</div>
+      </div>
+
+      <nav class="nav-scroll" aria-label="文档目录">
+        <div class="nav-group-label">总览与架构</div>
+        <a class="nav-link active" href="#overview"><span class="nav-num">01</span>总体技术架构</a>
+        <a class="nav-link" href="#lifecycle"><span class="nav-num">02</span>端到端交互全流程</a>
+
+        <div class="nav-group-label">网络与安全</div>
+        <a class="nav-link" href="#transport"><span class="nav-num">03</span>传输层与公网穿透</a>
+        <a class="nav-link" href="#security"><span class="nav-num">04</span>身份与端到端认证</a>
+
+        <div class="nav-group-label">核心功能实现</div>
+        <a class="nav-link" href="#video"><span class="nav-num">05</span>视频采集编码与渲染</a>
+        <a class="nav-link" href="#input"><span class="nav-num">06</span>键鼠注入与隐私保护</a>
+        <a class="nav-link" href="#audio"><span class="nav-num">07</span>系统音频环回回传</a>
+        <a class="nav-link" href="#sync-files"><span class="nav-num">08</span>剪贴板与文件传输</a>
+
+        <div class="nav-group-label">参考索引</div>
+        <a class="nav-link" href="#protocol"><span class="nav-num">09</span>协议与源码索引</a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span>Protocol v1 · Rust 2024</span>
+        <button class="theme-btn" id="themeToggle" type="button">切换深色</button>
+      </div>
+    </aside>
+
+    <!-- Main Documentation Body -->
+    <main class="main">
+      <div class="container">
+
+        <!-- Hero -->
+        <header class="hero">
+          <div class="hero-eyebrow">TECHNICAL ARCHITECTURE SPECIFICATION</div>
+          <h1>Computer Entangle 远程控制技术原理说明</h1>
+          <p class="hero-desc">
+            本文档系统阐述 <strong>Computer Entangle</strong> 的整体技术架构、局域网/公网建连与认证交互流程，以及视频串流、GPU 着色器渲染、键鼠输入注入、隐私模式、音频环回、双向剪贴板和文件传输等全部核心功能点的底层实现原理。
+          </p>
+          <div class="meta-strip">
+            <span class="pill"><strong>技术栈</strong> Rust + Iced 0.14 + wgpu + Quinn (QUIC/TLS 1.3)</span>
+            <span class="pill"><strong>支持平台</strong> macOS 11+ &amp; Windows</span>
+            <span class="pill"><strong>公网中继</strong> Cloudflare Workers + Durable Objects</span>
+            <span class="pill"><strong>部署形态</strong> 主控 / 被控二合一节点</span>
+          </div>
+        </header>
+
+        <!-- Section 1: Overview & Architecture -->
+        <section id="overview">
+          <h2><span class="sec-tag">01</span>总体技术架构</h2>
+          <p>
+            Computer Entangle 采用<strong>对等二合一（Dual-Role）</strong>架构：每个桌面实例同时运行被控端服务（<code>HostServiceHandle</code>，监听传入 QUIC 连接）与主控端客户端（<code>ClientSessionHandle</code>，主动发起连接），底层共用同一个绑定到 <code>MagicUdpSocket</code> 的双角色 <code>QuicTransport</code> 端点。
+          </p>
+
+          <!-- Architecture SVG Diagram -->
+          <div class="diagram-card">
+            <div class="diagram-caption">
+              <span>图 1-1 · Computer Entangle 分层架构与四通道数据流全景</span>
+              <span>8 Rust Crates + 1 Cloudflare Worker</span>
+            </div>
+            <svg viewBox="0 0 960 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="系统总体技术架构图">
+              <defs>
+                <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+                </marker>
+                <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+                </marker>
+                <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+                </marker>
+                <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+                </marker>
+              </defs>
+
+              <!-- Host Column -->
+              <rect x="16" y="16" width="320" height="352" rx="12" class="svg-bg" stroke-width="1.5"/>
+              <text x="34" y="42" font-size="14" font-weight="700" class="svg-text">被控端 (HostServiceHandle)</text>
+              <text x="34" y="59" font-size="11" class="svg-sub">crates/entangle-core/src/host.rs</text>
+
+              <!-- Host Video -->
+              <rect x="30" y="74" width="292" height="72" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="30" y="74" width="5" height="72" rx="2" fill="#2563eb"/>
+              <text x="45" y="95" font-size="12.5" font-weight="700" class="svg-text">桌面采集 + 硬/软编码 + ABR</text>
+              <text x="45" y="113" font-size="11" class="svg-sub">SCKit / CGDisplayStream / DXGI + FrameBufferPool</text>
+              <text x="45" y="131" font-size="11" class="svg-sub">VideoToolbox / MFT / OpenH264 + 静止 4:4:4 无损细化</text>
+
+              <!-- Host Audio -->
+              <rect x="30" y="156" width="292" height="54" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="30" y="156" width="5" height="54" rx="2" fill="#059669"/>
+              <text x="45" y="177" font-size="12.5" font-weight="700" class="svg-text">系统音频环回 + Opus 编码</text>
+              <text x="45" y="195" font-size="11" class="svg-sub">cpal (CoreAudio Tap / WASAPI) → rusty-opus 48kHz/20ms</text>
+
+              <!-- Host Input -->
+              <rect x="30" y="220" width="292" height="68" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="30" y="220" width="5" height="68" rx="2" fill="#d97706"/>
+              <text x="45" y="241" font-size="12.5" font-weight="700" class="svg-text">键鼠注入 / 光标追踪 / 隐私守卫</text>
+              <text x="45" y="259" font-size="11" class="svg-sub">NativeInputInjector (enigo: CGEvent / SendInput)</text>
+              <text x="45" y="276" font-size="11" class="svg-sub">NativeCursorTracker (25Hz) · PrivacyModeGuard</text>
+
+              <!-- Host Files & Clipboard -->
+              <rect x="30" y="298" width="292" height="56" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="30" y="298" width="5" height="56" rx="2" fill="#7c3aed"/>
+              <text x="45" y="319" font-size="12.5" font-weight="700" class="svg-text">剪贴板桥接 &amp; 文件服务端</text>
+              <text x="45" y="337" font-size="11" class="svg-sub">SHA-256 去重 · 256KiB 分块续传 · BLAKE3 校验</text>
+
+              <!-- Middle QUIC Channels -->
+              <rect x="364" y="16" width="232" height="352" rx="12" fill="rgba(37,99,235,0.06)" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="5 3"/>
+              <text x="480" y="42" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2563eb">QUIC (TLS 1.3 mTLS)</text>
+              <text x="480" y="59" text-anchor="middle" font-size="10.5" class="svg-sub">单连接四通道多路复用 · 无 HoL 阻塞</text>
+
+              <!-- Channel Arrows -->
+              <!-- Video UniStream -->
+              <line x1="336" y1="110" x2="616" y2="110" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+              <rect x="380" y="88" width="200" height="40" rx="6" class="svg-box" stroke="#2563eb"/>
+              <text x="480" y="105" text-anchor="middle" font-size="11.5" font-weight="700" fill="#2563eb">VideoFrame (UniStream)</text>
+              <text x="480" y="121" text-anchor="middle" font-size="10" class="svg-sub">每帧独立流 · 关键帧 P80 / 普通 P50</text>
+
+              <!-- Audio Datagram -->
+              <line x1="336" y1="183" x2="616" y2="183" stroke="#059669" stroke-width="2.2" stroke-dasharray="4 3" marker-end="url(#arrowGreen)"/>
+              <rect x="380" y="161" width="200" height="40" rx="6" class="svg-box" stroke="#059669"/>
+              <text x="480" y="178" text-anchor="middle" font-size="11.5" font-weight="700" fill="#059669">AudioDatagram (不可靠报)</text>
+              <text x="480" y="194" text-anchor="middle" font-size="10" class="svg-sub">丢包不重传 · 最低延迟</text>
+
+              <!-- Control BiStream -->
+              <line x1="344" y1="254" x2="616" y2="254" stroke="#d97706" stroke-width="2.2" marker-start="url(#arrowAmber)" marker-end="url(#arrowAmber)"/>
+              <rect x="380" y="232" width="200" height="40" rx="6" class="svg-box" stroke="#d97706"/>
+              <text x="480" y="249" text-anchor="middle" font-size="11.5" font-weight="700" fill="#d97706">Control (BiStream · P100)</text>
+              <text x="480" y="265" text-anchor="middle" font-size="10" class="svg-sub">认证 / 键鼠 / 视口 / 光标 / 剪贴板</text>
+
+              <!-- File BiStream -->
+              <line x1="344" y1="326" x2="616" y2="326" stroke="#7c3aed" stroke-width="2.2" marker-start="url(#arrowPurple)" marker-end="url(#arrowPurple)"/>
+              <rect x="380" y="304" width="200" height="40" rx="6" class="svg-box" stroke="#7c3aed"/>
+              <text x="480" y="321" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7c3aed">FileControl / Transfer (Bi)</text>
+              <text x="480" y="337" text-anchor="middle" font-size="10" class="svg-sub">低优先级 P20 / P0 · 不阻塞控制</text>
+
+              <!-- Client Column -->
+              <rect x="624" y="16" width="320" height="352" rx="12" class="svg-bg" stroke-width="1.5"/>
+              <text x="642" y="42" font-size="14" font-weight="700" class="svg-text">主控端 (ClientSessionHandle)</text>
+              <text x="642" y="59" font-size="11" class="svg-sub">crates/entangle-core/src/client.rs + entangle-app</text>
+
+              <!-- Client Video -->
+              <rect x="638" y="74" width="292" height="72" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="638" y="74" width="5" height="72" rx="2" fill="#2563eb"/>
+              <text x="653" y="95" font-size="12.5" font-weight="700" class="svg-text">硬件解码 + GPU 着色器直出 + 录屏</text>
+              <text x="653" y="113" font-size="11" class="svg-sub">FrameBufferSlot 双缓冲 · 零重编码 MP4 旁路</text>
+              <text x="653" y="131" font-size="11" class="svg-sub">Iced shader::Primitive + wgpu (nv12.wgsl + CAS)</text>
+
+              <!-- Client Audio -->
+              <rect x="638" y="156" width="292" height="54" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="638" y="156" width="5" height="54" rx="2" fill="#059669"/>
+              <text x="653" y="177" font-size="12.5" font-weight="700" class="svg-text">Opus 解码 (PLC) + 无锁环形缓冲</text>
+              <text x="653" y="195" font-size="11" class="svg-sub">~120ms ringbuf 抖动缓冲 → cpal 输出播放</text>
+
+              <!-- Client Input -->
+              <rect x="638" y="220" width="292" height="68" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="638" y="220" width="5" height="68" rx="2" fill="#d97706"/>
+              <text x="653" y="241" font-size="12.5" font-weight="700" class="svg-text">画布输入捕获 &amp; 原生 IME 封装</text>
+              <text x="653" y="259" font-size="11" class="svg-sub">VideoCanvasProgram 反算 [0,1] 归一化坐标</text>
+              <text x="653" y="276" font-size="11" class="svg-sub">ImeCanvas · 远端光标渲染 · 多屏独立弹窗</text>
+
+              <!-- Client Files & Clipboard -->
+              <rect x="638" y="298" width="292" height="56" rx="8" class="svg-box" stroke-width="1.2"/>
+              <rect x="638" y="298" width="5" height="56" rx="2" fill="#7c3aed"/>
+              <text x="653" y="319" font-size="12.5" font-weight="700" class="svg-text">双向剪贴板 &amp; 双栏文件管理器</text>
+              <text x="653" y="337" font-size="11" class="svg-sub">400ms 轮询 · 画布拖放快捷上传 · 递归目录传输</text>
+
+              <!-- Bottom Transport / MagicUdpSocket Layer -->
+              <rect x="16" y="388" width="928" height="116" rx="12" class="svg-bg" stroke-width="1.5"/>
+              <text x="34" y="413" font-size="13.5" font-weight="700" class="svg-text">统一底层网络与身份底座（MagicUdpSocket + MagicRouter + Ed25519 Identity）</text>
+
+              <rect x="34" y="427" width="280" height="62" rx="8" class="svg-box"/>
+              <text x="48" y="448" font-size="12" font-weight="700" fill="#059669">路径 1 · 局域网直连 UDP</text>
+              <text x="48" y="466" font-size="10.8" class="svg-sub">mDNS (_entangle._udp.local.) 自动发现</text>
+              <text x="48" y="481" font-size="10.8" class="svg-sub">支持 IP:Port 直连 &amp; Wake-on-LAN 唤醒</text>
+
+              <rect x="340" y="427" width="280" height="62" rx="8" class="svg-box"/>
+              <text x="354" y="448" font-size="12" font-weight="700" fill="#2563eb">路径 2 · 公网 P2P NAT 打洞</text>
+              <text x="354" y="466" font-size="10.8" class="svg-sub">RFC 5389 STUN + ENTP/ENTA 并发打洞</text>
+              <text x="354" y="481" font-size="10.8" class="svg-sub">成功后会话内无感切换为公网 P2P 直连</text>
+
+              <rect x="646" y="427" width="280" height="62" rx="8" class="svg-box"/>
+              <text x="660" y="448" font-size="12" font-weight="700" fill="#7c3aed">路径 3 · Cloudflare WSS 加密中继</text>
+              <text x="660" y="466" font-size="10.8" class="svg-sub">DevicePresenceDO (休眠信令) + RelayRoomDO</text>
+              <text x="660" y="481" font-size="10.8" class="svg-sub">443 端口穿透防火墙 · 零解密端到端盲转发</text>
+            </svg>
+          </div>
+
+          <h3>Workspace 模块拆分与职责边界</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Crate / 服务</th>
+                  <th>核心职责</th>
+                  <th>关键依赖 / 原生能力</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>entangle-proto</code></td>
+                  <td>跨端线协议定义：控制消息、输入事件、视频帧头、音频报头、文件指令、长度前缀 <code>postcard</code> 编解码</td>
+                  <td><code>serde</code>, <code>postcard</code></td>
+                </tr>
+                <tr>
+                  <td><code>entangle-identity</code></td>
+                  <td>Ed25519 设备身份、<code>DeviceId</code> 派生、自签名 X.509 mTLS 证书、TLS Exporter 通道绑定签名与 Argon2id 密码学证明</td>
+                  <td><code>ed25519-dalek</code>, <code>rcgen</code>, <code>rustls</code>, <code>argon2</code>, <code>hmac</code></td>
+                </tr>
+                <tr>
+                  <td><code>entangle-transport</code></td>
+                  <td>双角色 QUIC 端点、<code>MagicUdpSocket</code>/<code>MagicRouter</code> 虚拟路由、mDNS 局域网发现、WoL、STUN、Cloudflare 信令与中继客户端</td>
+                  <td><code>quinn</code>, <code>mdns-sd</code>, <code>tokio-tungstenite</code>, <code>blake3</code></td>
+                </tr>
+                <tr>
+                  <td><code>entangle-media</code></td>
+                  <td>跨平台屏幕流式采集、分辨率切换、硬/软视频编解码、静止 4:4:4 无损细化、ABR 拥塞控制、Opus 音频环回与无锁播放、零重编码 MP4 录屏</td>
+                  <td><code>xcap</code>, VideoToolbox, Media Foundation, <code>openh264</code>, <code>cpal</code>, <code>rusty-opus</code>, <code>ringbuf</code></td>
+                </tr>
+                <tr>
+                  <td><code>entangle-input</code></td>
+                  <td>跨 DPI 坐标映射、跨系统快捷键互换、<code>enigo</code> 键鼠与 Unicode 文本注入、防卡键状态机、25Hz 光标形态追踪、双向剪贴板、隐私模式守卫</td>
+                  <td><code>enigo</code>, <code>arboard</code>, CoreGraphics / Win32 FFI</td>
+                </tr>
+                <tr>
+                  <td><code>entangle-files</code></td>
+                  <td>远端目录浏览、256 KiB 分块流式上传/下载、<code>.entangle.part</code> 断点续传与 BLAKE3 完整性校验</td>
+                  <td><code>tokio::fs</code>, <code>blake3</code></td>
+                </tr>
+                <tr>
+                  <td><code>entangle-core</code></td>
+                  <td>会话编排层：整合认证、音视频管线、输入分发、多屏 Worker、剪贴板与文件服务为 <code>HostServiceHandle</code> 和 <code>ClientSessionHandle</code></td>
+                  <td>编排以上所有基础 Crate + macOS TCC 权限检测</td>
+                </tr>
+                <tr>
+                  <td><code>entangle-app</code></td>
+                  <td>桌面 GUI 应用、系统托盘、自启动、多窗口会话视图、<code>wgpu</code> 着色器渲染管线（<code>nv12.wgsl</code>）与原生 IME 捕获封装</td>
+                  <td><code>iced 0.14</code>, <code>wgpu</code>, <code>tray-icon</code></td>
+                </tr>
+                <tr>
+                  <td><code>server/cloudflare-signaling</code></td>
+                  <td>公网无服务器信令与加密中继：按 <code>DeviceId</code> 1:1 分片的 <code>DevicePresenceDO</code> 与按 <code>session_id</code> 创建的 <code>RelayRoomDO</code></td>
+                  <td>Cloudflare Workers, Durable Objects, WebSocket Hibernation API</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Section 2: End-to-End Interaction Flow -->
+        <section id="lifecycle">
+          <h2><span class="sec-tag">02</span>端到端交互全流程</h2>
+          <p>
+            一次完整的远程控制会话（以最复杂的<strong>跨公网连接</strong>为例，局域网连接则直接跳过信令与中继阶段，从第 2 步 QUIC 握手开始）会经历五个严格有序的阶段：<strong>在线发现与信令协商 → 传输打通与 P2P 竞速 → mTLS + 通道绑定认证 → 多通道并发运行 → 安全清理与自动重连</strong>。
+          </p>
+
+          <!-- Sequence Diagram SVG -->
+          <div class="diagram-card">
+            <div class="diagram-caption">
+              <span>图 2-1 · 跨公网建连、认证、会话运行与断连恢复时序图</span>
+              <span>端到端 TLS 1.3 始终终止在两端设备之间</span>
+            </div>
+            <svg viewBox="0 0 960 640" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="端到端交互时序图">
+              <defs>
+                <marker id="seqArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+                </marker>
+                <marker id="seqGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+                </marker>
+                <marker id="seqAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+                </marker>
+                <marker id="seqPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+                </marker>
+              </defs>
+
+              <!-- Actor Headers -->
+              <rect x="44" y="14" width="168" height="44" rx="8" class="svg-box" stroke="#2563eb" stroke-width="1.6"/>
+              <text x="128" y="34" text-anchor="middle" font-size="12.5" font-weight="700" class="svg-text">主控端 (Controller)</text>
+              <text x="128" y="49" text-anchor="middle" font-size="10" class="svg-sub">ClientSession + MagicRouter</text>
+
+              <rect x="386" y="14" width="188" height="44" rx="8" class="svg-box" stroke="#7c3aed" stroke-width="1.6"/>
+              <text x="480" y="34" text-anchor="middle" font-size="12.5" font-weight="700" class="svg-text">Cloudflare 信令 / 中继</text>
+              <text x="480" y="49" text-anchor="middle" font-size="10" class="svg-sub">DevicePresenceDO + RelayRoomDO</text>
+
+              <rect x="748" y="14" width="168" height="44" rx="8" class="svg-box" stroke="#059669" stroke-width="1.6"/>
+              <text x="832" y="34" text-anchor="middle" font-size="12.5" font-weight="700" class="svg-text">被控端 (Host)</text>
+              <text x="832" y="49" text-anchor="middle" font-size="10" class="svg-sub">HostService + MagicRouter</text>
+
+              <!-- Lifelines -->
+              <line x1="128" y1="58" x2="128" y2="622" class="svg-line" stroke-width="1.4" stroke-dasharray="5 4"/>
+              <line x1="480" y1="58" x2="480" y2="622" class="svg-line" stroke-width="1.4" stroke-dasharray="5 4"/>
+              <line x1="832" y1="58" x2="832" y2="622" class="svg-line" stroke-width="1.4" stroke-dasharray="5 4"/>
+
+              <!-- Phase 1 Band -->
+              <rect x="20" y="72" width="920" height="132" rx="8" fill="rgba(124,58,237,0.05)" stroke="rgba(124,58,237,0.25)"/>
+              <text x="32" y="90" font-size="11" font-weight="700" fill="#7c3aed">阶段 1 · 信令协商与候选地址收集（局域网模式跳过此阶段）</text>
+
+              <line x1="128" y1="112" x2="472" y2="112" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#seqPurple)"/>
+              <text x="300" y="106" text-anchor="middle" font-size="10.8" class="svg-text">1. STUN 探测后发送 Offer(session_id, target_id, LAN+STUN 候选)</text>
+
+              <line x1="480" y1="138" x2="824" y2="138" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#seqPurple)"/>
+              <text x="656" y="132" text-anchor="middle" font-size="10.8" class="svg-text">2. DO RPC 转发 Offer + 签发 HMAC relay_token &amp; relay_url</text>
+
+              <line x1="832" y1="166" x2="488" y2="166" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#seqPurple)"/>
+              <text x="656" y="160" text-anchor="middle" font-size="10.8" class="svg-text">3. 被控端先连入 RelayRoomDO + 启动打洞，再回发 Answer(候选地址)</text>
+
+              <line x1="480" y1="190" x2="136" y2="190" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#seqPurple)"/>
+              <text x="300" y="184" text-anchor="middle" font-size="10.8" class="svg-text">4. 转发 Answer；主控端接入 RelayRoomDO 并注册虚拟地址 198.18.x.y</text>
+
+              <!-- Phase 2 Band -->
+              <rect x="20" y="216" width="920" height="86" rx="8" fill="rgba(37,99,235,0.05)" stroke="rgba(37,99,235,0.25)"/>
+              <text x="32" y="234" font-size="11" font-weight="700" fill="#2563eb">阶段 2 · QUIC mTLS 建连与 UDP 打洞并发竞速</text>
+
+              <line x1="136" y1="258" x2="824" y2="258" stroke="#2563eb" stroke-width="2" marker-start="url(#seqArrow)" marker-end="url(#seqArrow)"/>
+              <text x="480" y="252" text-anchor="middle" font-size="10.8" font-weight="600" class="svg-text">5. QUIC + TLS 1.3 双向 mTLS 握手（先经 WSS 盲转发秒连，校验自签名 Ed25519 证书）</text>
+
+              <line x1="136" y1="286" x2="824" y2="286" stroke="#059669" stroke-width="1.8" stroke-dasharray="5 3" marker-start="url(#seqGreen)" marker-end="url(#seqGreen)"/>
+              <text x="480" y="280" text-anchor="middle" font-size="10.5" fill="#059669">6. 后台 6 轮 ENTP/ENTA UDP 打洞 → 收到即在 MagicRouter 无感切换为公网 P2P 直连</text>
+
+              <!-- Phase 3 Band -->
+              <rect x="20" y="314" width="920" height="126" rx="8" fill="rgba(217,119,6,0.05)" stroke="rgba(217,119,6,0.28)"/>
+              <text x="32" y="332" font-size="11" font-weight="700" fill="#d97706">阶段 3 · 应用层通道绑定认证（BiStreamKind::Control）</text>
+
+              <line x1="128" y1="354" x2="824" y2="354" stroke="#d97706" stroke-width="1.8" marker-end="url(#seqAmber)"/>
+              <text x="480" y="348" text-anchor="middle" font-size="10.8" class="svg-text">7. AuthHello { protocol_version, device_id, device_name, os, public_key }</text>
+
+              <line x1="832" y1="378" x2="136" y2="378" stroke="#d97706" stroke-width="1.8" marker-end="url(#seqAmber)"/>
+              <text x="480" y="372" text-anchor="middle" font-size="10.8" class="svg-text">8. AuthChallenge { method(Trusted / PIN / Manual), 32B salt, host_info }</text>
+
+              <line x1="128" y1="402" x2="824" y2="402" stroke="#d97706" stroke-width="1.8" marker-end="url(#seqAmber)"/>
+              <text x="480" y="396" text-anchor="middle" font-size="10.8" class="svg-text">9. AuthResponse { Ed25519Sign(tls_exporter||salt), HMAC(Argon2id(pin,salt), tls_exporter) }</text>
+
+              <line x1="832" y1="426" x2="136" y2="426" stroke="#059669" stroke-width="2" marker-end="url(#seqGreen)"/>
+              <text x="480" y="420" text-anchor="middle" font-size="10.8" font-weight="600" fill="#059669">10. AuthResult { accepted: true, HostCapabilities, Vec&lt;DisplayInfo&gt; }（含可选人工同意）</text>
+
+              <!-- Phase 4 Band -->
+              <rect x="20" y="452" width="920" height="104" rx="8" fill="rgba(5,150,105,0.05)" stroke="rgba(5,150,105,0.28)"/>
+              <text x="32" y="470" font-size="11" font-weight="700" fill="#059669">阶段 4 · 多通道实时远程控制运行态</text>
+
+              <line x1="128" y1="494" x2="824" y2="494" stroke="#d97706" stroke-width="1.8" marker-end="url(#seqAmber)"/>
+              <text x="480" y="488" text-anchor="middle" font-size="10.8" class="svg-text">SelectDisplay / ViewportUpdate / Input(键鼠/文本) / PrivacyMode / ClipboardSync / FileControl</text>
+
+              <line x1="832" y1="520" x2="136" y2="520" stroke="#2563eb" stroke-width="2" marker-end="url(#seqArrow)"/>
+              <text x="480" y="514" text-anchor="middle" font-size="10.8" class="svg-text">VideoFrame (UniStream: H.265/H.264 + 静止 EL44 无损帧) · CursorUpdate (25Hz) · DisplayList</text>
+
+              <line x1="832" y1="544" x2="136" y2="544" stroke="#059669" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#seqGreen)"/>
+              <text x="480" y="538" text-anchor="middle" font-size="10.8" class="svg-text">AudioDatagram (QUIC Datagram: 48kHz Stereo Opus 20ms)</text>
+
+              <!-- Phase 5 Band -->
+              <rect x="20" y="568" width="920" height="46" rx="8" class="svg-box"/>
+              <text x="480" y="588" text-anchor="middle" font-size="11.2" font-weight="700" class="svg-text">阶段 5 · 断连保护与状态恢复</text>
+              <text x="480" y="605" text-anchor="middle" font-size="10.5" class="svg-sub">Host 自动 release_all() 防卡键 + 还原隐私模式 + 恢复原始显示器分辨率 ｜ Client 区分 UserClosed / RemoteClosed / NetworkLost（指数退避重连）</text>
+            </svg>
+          </div>
+
+          <div class="callout green">
+            <div class="callout-title">会话独占与异常自愈设计</div>
+            <p>
+              被控端同一时刻只允许一个活跃主控会话（新会话认证通过后会自动优雅关闭旧会话并通知 UI）；断连时被控端确定性地执行 <code>privacy_guard.restore()</code>、<code>injector.release_all()</code>、<code>display_mode_mgr.restore_all()</code>，杜绝黑屏/锁键/分辨率残留。主控端则通过 <code>DisconnectKind</code> 精确区分主动断开、被控端踢出和网络闪断，仅对 <code>NetworkLost</code> 触发指数退避自动重连。
+            </p>
+          </div>
+        </section>
+
+        <!-- Section 3: Transport & NAT Traversal -->
+        <section id="transport">
+          <h2><span class="sec-tag">03</span>传输层、局域网发现与公网穿透原理</h2>
+
+          <h3>3.1 单 QUIC 连接的四通道多路复用设计</h3>
+          <p>
+            在 <code>crates/entangle-transport/src/quic.rs</code> 中，传输配置针对远程桌面低延迟调优：初始 RTT 设 <code>20ms</code>、保活 <code>5s</code>、空闲超时 <code>20s</code>、数据报收发缓冲各 <code>256 KiB</code>、最大并发单向流 <code>256</code> / 双向流 <code>64</code>。所有业务流首字节均携带通道类型标识（<code>BiStreamKind</code> 或 <code>UniStreamKind</code>）：
+          </p>
+
+          <div class="grid-4">
+            <div class="card">
+              <div class="card-title">Control <span class="badge badge-amber">Bi · P100</span></div>
+              <p>可靠双向流，最高发送优先级。传输认证、键鼠输入、视口变更、光标形态与剪贴板消息。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">VideoFrame <span class="badge badge-blue">Uni · P80/50</span></div>
+              <p>每帧视频独立打开一条单向流并合并写入（kind + header + payload 单次 flush），关键帧优先级 80，普通帧 50，彻底避免帧间 HoL 阻塞。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">Audio <span class="badge badge-green">Datagram</span></div>
+              <p>QUIC 不可靠数据报（<code>postcard</code> 序列化 20ms Opus 帧），丢包不触发重传，交由主控端 PLC 隐藏。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">File <span class="badge badge-purple">Bi · P20/0</span></div>
+              <p>目录指令（<code>FileControl</code>，P20）与文件块传输（<code>FileTransfer</code>，P0），在带宽饱和时自动让路给键鼠和画面。</p>
+            </div>
+          </div>
+
+          <h3>3.2 MagicUdpSocket：一套 QUIC 端点无缝兼容三种路径</h3>
+          <p>
+            公网穿透最大的工程难题在于：<strong>如何在不中断已有 QUIC/TLS 连接的前提下，完成从“中继通道”到“P2P 直连”的切换</strong>。Computer Entangle 通过实现 <code>quinn::AsyncUdpSocket</code> 的抽象套接字 <code>MagicUdpSocket</code> 与共享路由表 <code>MagicRouter</code> 优雅地解决了这个问题：
+          </p>
+
+          <!-- MagicUdpSocket SVG -->
+          <div class="diagram-card">
+            <div class="diagram-caption">
+              <span>图 3-1 · MagicUdpSocket 虚拟地址映射与三路径热切换机制</span>
+              <span>crates/entangle-transport/src/wan/magic_socket.rs</span>
+            </div>
+            <svg viewBox="0 0 960 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MagicUdpSocket 路由机制图">
+              <defs>
+                <marker id="mBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+                </marker>
+                <marker id="mGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+                </marker>
+                <marker id="mPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+                </marker>
+              </defs>
+
+              <!-- Quinn Endpoint -->
+              <rect x="24" y="96" width="186" height="128" rx="10" class="svg-box" stroke="#2563eb" stroke-width="1.8"/>
+              <text x="117" y="128" text-anchor="middle" font-size="13" font-weight="700" class="svg-text">quinn::Endpoint</text>
+              <text x="117" y="148" text-anchor="middle" font-size="10.8" class="svg-sub">始终只看到稳定地址：</text>
+              <text x="117" y="168" text-anchor="middle" font-size="10.8" class="svg-mono">LAN: 192.168.x.y:port</text>
+              <text x="117" y="186" text-anchor="middle" font-size="10.8" fill="#2563eb" font-family="monospace" font-weight="700">WAN: 198.18.x.y:40001</text>
+              <text x="117" y="206" text-anchor="middle" font-size="10" class="svg-sub">(RFC 2544 虚拟地址段)</text>
+
+              <!-- MagicRouter -->
+              <rect x="266" y="34" width="290" height="252" rx="12" class="svg-bg" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="411" y="60" text-anchor="middle" font-size="13" font-weight="700" class="svg-text">MagicUdpSocket / MagicRouter</text>
+              <text x="411" y="78" text-anchor="middle" font-size="10.5" class="svg-sub">发包决策 (try_send) &amp; 收包解复用 (poll_recv)</text>
+
+              <rect x="284" y="94" width="254" height="50" rx="7" class="svg-box"/>
+              <text x="296" y="113" font-size="11.2" font-weight="700" class="svg-text">1. 收包拦截器 (UDP 入站)</text>
+              <text x="296" y="131" font-size="10.2" class="svg-sub">拦截 STUN 响应 &amp; ENTP/ENTA 打洞包，不交给 quinn</text>
+
+              <rect x="284" y="154" width="254" height="56" rx="7" class="svg-box"/>
+              <text x="296" y="173" font-size="11.2" font-weight="700" class="svg-text">2. 路由表 WanPeerRoute</text>
+              <text x="296" y="190" font-size="10.2" class="svg-sub">virtual_addr ↔ direct_addr (12s 活性窗口)</text>
+              <text x="296" y="204" font-size="10.2" class="svg-sub">session_digest = blake3(session_id)[..16]</text>
+
+              <rect x="284" y="220" width="254" height="50" rx="7" class="svg-box"/>
+              <text x="296" y="239" font-size="11.2" font-weight="700" class="svg-text">3. 中继注入队列 + Waker</text>
+              <text x="296" y="257" font-size="10.2" class="svg-sub">WSS 二进制帧入队并唤醒 quinn poll_recv</text>
+
+              <!-- Bi-arrow Quinn <-> MagicRouter -->
+              <line x1="214" y1="160" x2="262" y2="160" stroke="#2563eb" stroke-width="2.2" marker-start="url(#mBlue)" marker-end="url(#mBlue)"/>
+
+              <!-- 3 Output Paths -->
+              <!-- Path 1 LAN -->
+              <rect x="646" y="24" width="290" height="74" rx="8" class="svg-box" stroke="#059669" stroke-width="1.5"/>
+              <text x="662" y="47" font-size="12" font-weight="700" fill="#059669">非虚拟 IP → 真实 UDP Socket 直发</text>
+              <text x="662" y="66" font-size="10.5" class="svg-sub">局域网内零额外封装开销，直接收发原始 QUIC 包</text>
+              <text x="662" y="83" font-size="10.2" class="svg-mono">route_kind = LanDirect</text>
+
+              <!-- Path 2 WAN P2P -->
+              <rect x="646" y="122" width="290" height="78" rx="8" class="svg-box" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="662" y="145" font-size="12" font-weight="700" fill="#2563eb">虚拟 IP + 打洞存活 (≤12s) → P2P 直发</text>
+              <text x="662" y="164" font-size="10.5" class="svg-sub">出站改写目标为 direct_addr；入站还原为 virtual_addr</text>
+              <text x="662" y="182" font-size="10.2" class="svg-mono">route_kind = WanP2pDirect</text>
+
+              <!-- Path 3 Relay -->
+              <rect x="646" y="222" width="290" height="76" rx="8" class="svg-box" stroke="#7c3aed" stroke-width="1.5"/>
+              <text x="662" y="245" font-size="12" font-weight="700" fill="#7c3aed">虚拟 IP (未打通或超时) → WSS 中继</text>
+              <text x="662" y="264" font-size="10.5" class="svg-sub">通过 relay_tx 封装为二进制 WebSocket 帧经 443 转发</text>
+              <text x="662" y="282" font-size="10.2" class="svg-mono">route_kind = WanRelayed</text>
+
+              <!-- Connecting lines -->
+              <line x1="558" y1="100" x2="642" y2="62" stroke="#059669" stroke-width="2" marker-end="url(#mGreen)"/>
+              <line x1="558" y1="160" x2="642" y2="160" stroke="#2563eb" stroke-width="2" marker-end="url(#mBlue)"/>
+              <line x1="558" y1="224" x2="642" y2="260" stroke="#7c3aed" stroke-width="2" marker-end="url(#mPurple)"/>
+            </svg>
+          </div>
+
+          <ul>
+            <li><strong>打洞协议细节</strong>：探针包固定 28 字节：<code>4B Magic ("ENTP" / "ENTA") + 16B blake3(session_id) + 8B Nonce</code>。会话发起后后台连续发送 6 轮（每轮间隔 400ms）到对方所有 LAN + STUN 候选地址；收到合法 <code>ENTP</code> 立即回 <code>ENTA</code> 并记录对方真实公网源地址 <code>direct_addr</code>，后续 12 秒内所有 QUIC 包自动切走直连 UDP；若 P2P 链路断流超过 12 秒，无缝回退至中继。</li>
+            <li><strong>Cloudflare Workers 零空载计费信令</strong>：<code>DevicePresenceDO</code> 按 <code>DeviceId</code> 1:1 分片，启用 <strong>WebSocket Hibernation API</strong> 并配置 <code>setWebSocketAutoResponse("ping", "pong")</code>，空闲设备保活不唤醒 Durable Object，近乎零成本；发起会话时由 DO 签发一次性 HMAC 令牌授权双方加入临时 <code>RelayRoomDO</code> 房间。</li>
+          </ul>
+
+          <h3>3.3 局域网自动发现（mDNS）与远程唤醒（Wake-on-LAN）</h3>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">mDNS 自动发现 <span class="badge badge-green">discovery.rs</span></div>
+              <p>注册并浏览 <code>_entangle._udp.local.</code> 服务，TXT 属性携带 <code>id</code>（设备码）、<code>name</code>、<code>os</code>、<code>ver</code> 与本机主网卡 <code>mac</code>（供后续 WoL 使用），优先选取 IPv4 局域网地址确保 UDP 连通性。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">Wake-on-LAN 唤醒 <span class="badge badge-cyan">wol.rs</span></div>
+              <p>构造标准 102 字节 Magic Packet（<code>6 × 0xFF</code> + 16 次重复目标 6 字节 MAC），同时向 <code>255.255.255.255</code> 及本机所有非回环 IPv4 网卡的子网定向广播地址的 <strong>UDP 9 与 UDP 7</strong> 端口发送，最大化网卡与路由器兼容性。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 4: Identity & Security -->
+        <section id="security">
+          <h2><span class="sec-tag">04</span>身份体系与端到端安全认证原理</h2>
+          <p>
+            系统采用“<strong>零中心信任 + 双向 mTLS + TLS 通道绑定认证</strong>”三层纵深防御，确保即使在不可信的公网或第三方自建中继节点环境下，也无法被窃听、伪造或中间人重放。
+          </p>
+
+          <div class="steps">
+            <div class="step-item" data-step="1">
+              <div class="step-title">Ed25519 设备身份与确定性 DeviceId</div>
+              <p>首次启动在本地生成 Ed25519 密钥对，公钥经哈希编码生成易读设备码（如 <code>ENT-482-917-305</code>），并动态签发自签名 X.509 证书用于 QUIC mTLS 握手。两端建连后从对端证书链叶子节点直接提取 32 字节 Ed25519 公钥（<code>extract_ed25519_pubkey</code>）。</p>
+            </div>
+            <div class="step-item" data-step="2">
+              <div class="step-title">证书公钥与协议身份强绑定</div>
+              <p>在 <code>AuthHello</code> 与 <code>AuthChallenge</code> 阶段，双方强制校验声明的 <code>public_key</code> 必须等于 mTLS 证书中的公钥，且由该公钥派生的 <code>DeviceId</code> 必须与声明值完全一致，杜绝身份冒充。</p>
+            </div>
+            <div class="step-item" data-step="3">
+              <div class="step-title">TLS 1.3 Exporter 通道绑定（抗中继 MITM 与重放）</div>
+              <p>双方从当前 QUIC TLS 1.3 会话导出 32 字节唯一会话密钥材料 <code>tls_exporter</code>（标签 <code>EXPORTER-entangle-auth-v1</code>），被控端再生成 32 字节随机挑战盐 <code>salt</code>：</p>
+              <ul>
+                <li><strong>设备签名证明</strong>：主控端用私钥对 <code>(tls_exporter || salt)</code> 做 Ed25519 签名，证明自己同时拥有证书私钥且处于当前 TLS 通道；</li>
+                <li><strong>连接码 / 固定密码证明</strong>：绝不明文传输 6 位动态连接码或固定密码，而是计算 <code>HMAC-SHA256(Argon2id(secret, salt), tls_exporter)</code>（内存 16 MiB、2 轮迭代、恒定时间比对），攻击者即使截获证明也无法在另一条 TLS 连接上重放。</li>
+              </ul>
+            </div>
+            <div class="step-item" data-step="4">
+              <div class="step-title">分级授权模式</div>
+              <p>支持三种认证策略：<strong>TrustedKey</strong>（已信任公钥免密直连）、<strong>PinOrPassword</strong>（校验 6 位随机动态码或固定访问密码）、<strong>PinAndManualApproval</strong>（校验密码后额外弹出 30 秒倒计时的本地人工同意确认框）。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 5: Video Streaming & GPU Rendering -->
+        <section id="video">
+          <h2><span class="sec-tag">05</span>桌面视频采集、编码、ABR 与 GPU 渲染原理</h2>
+          <p>
+            远程桌面对清晰度（代码/UI 小字锐利）与低延迟（操作跟手）的要求与普通电影流媒体截然不同。本项目构建了一条<strong>三段解耦流水线 + 静止 4:4:4 无损细化 + 自定义 GPU 着色器直出</strong>的视频引擎。
+          </p>
+
+          <!-- Video Pipeline SVG -->
+          <div class="diagram-card">
+            <div class="diagram-caption">
+              <span>图 5-1 · 端到端视频采集、编码、传输、解码与 GPU 渲染管线</span>
+              <span>零显存抖动 · 静止文字 4:4:4 无损锐利</span>
+            </div>
+            <svg viewBox="0 0 960 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="视频流管线图">
+              <defs>
+                <marker id="vBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+                </marker>
+                <marker id="vGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+                </marker>
+                <marker id="vAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+                </marker>
+              </defs>
+
+              <!-- Stage 1 -->
+              <rect x="16" y="24" width="164" height="126" rx="10" class="svg-box" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="98" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#2563eb">1. 硬件流式采集</text>
+              <text x="98" y="69" text-anchor="middle" font-size="10.5" class="svg-text">macOS: SCKit / CGStream</text>
+              <text x="98" y="86" text-anchor="middle" font-size="10.5" class="svg-text">Windows: DXGI Duplication</text>
+              <text x="98" y="106" text-anchor="middle" font-size="10" class="svg-sub">FrameBufferPool(3) 复用</text>
+              <text x="98" y="122" text-anchor="middle" font-size="10" class="svg-sub">try_recv 丢弃旧帧保最新</text>
+              <text x="98" y="138" text-anchor="middle" font-size="10" class="svg-sub">首帧静态桌面快照兜底</text>
+
+              <!-- Stage 2 -->
+              <rect x="206" y="24" width="176" height="126" rx="10" class="svg-box" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="294" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#2563eb">2. 缩放 + 硬件编码</text>
+              <text x="294" y="69" text-anchor="middle" font-size="10.5" class="svg-text">scale_rgba_cow 零拷贝借用</text>
+              <text x="294" y="86" text-anchor="middle" font-size="10.5" class="svg-text">VT (macOS) / MFT (Win)</text>
+              <text x="294" y="103" text-anchor="middle" font-size="10.5" class="svg-sub">软编兜底: OpenH264</text>
+              <rect x="218" y="114" width="152" height="26" rx="5" fill="rgba(5,150,105,0.12)" stroke="#059669"/>
+              <text x="294" y="131" text-anchor="middle" font-size="10" font-weight="700" fill="#059669">静止 140~280ms 补发 EL44</text>
+
+              <!-- Stage 3 -->
+              <rect x="408" y="24" width="144" height="126" rx="10" class="svg-bg" stroke="#d97706" stroke-width="1.5"/>
+              <text x="480" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#d97706">3. QUIC 发送</text>
+              <text x="480" y="72" text-anchor="middle" font-size="10.5" class="svg-text">mpsc(3) 有界背压</text>
+              <text x="480" y="92" text-anchor="middle" font-size="10.5" class="svg-text">每帧独立 UniStream</text>
+              <text x="480" y="112" text-anchor="middle" font-size="10" class="svg-sub">合并写减少 syscall</text>
+              <text x="480" y="132" text-anchor="middle" font-size="10" class="svg-sub">1Hz 遥测反馈至 ABR</text>
+
+              <!-- Stage 4 -->
+              <rect x="578" y="24" width="166" height="126" rx="10" class="svg-box" stroke="#059669" stroke-width="1.5"/>
+              <text x="661" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#059669">4. 独立线程解码</text>
+              <text x="661" y="69" text-anchor="middle" font-size="10.5" class="svg-text">按 display_id 独立实例</text>
+              <text x="661" y="86" text-anchor="middle" font-size="10.5" class="svg-text">硬解异常透明降级软解</text>
+              <text x="661" y="103" text-anchor="middle" font-size="10.5" class="svg-sub">EL44 无损帧不重置解码器</text>
+              <text x="661" y="122" text-anchor="middle" font-size="10" class="svg-sub">解码失败请求关键帧</text>
+              <text x="661" y="138" text-anchor="middle" font-size="10" class="svg-sub">→ FrameBufferSlot 双缓冲</text>
+
+              <!-- Stage 5 -->
+              <rect x="770" y="24" width="174" height="126" rx="10" class="svg-box" stroke="#7c3aed" stroke-width="1.5"/>
+              <text x="857" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#7c3aed">5. wgpu 着色器直出</text>
+              <text x="857" y="69" text-anchor="middle" font-size="10.5" class="svg-text">持久化 Y / UV / RGBA 纹理</text>
+              <text x="857" y="86" text-anchor="middle" font-size="10.5" class="svg-text">整数物理像素对齐</text>
+              <text x="857" y="103" text-anchor="middle" font-size="10" class="svg-sub">1:1 / Catmull-Rom / 4×4 超采样</text>
+              <text x="857" y="120" text-anchor="middle" font-size="10" class="svg-sub">BT.709 YUV→sRGB + CAS 锐化</text>
+              <text x="857" y="138" text-anchor="middle" font-size="10" class="svg-sub">60 FPS 零显存分配抖动</text>
+
+              <!-- Arrows between stages -->
+              <line x1="180" y1="87" x2="202" y2="87" stroke="#2563eb" stroke-width="2" marker-end="url(#vBlue)"/>
+              <line x1="382" y1="87" x2="404" y2="87" stroke="#2563eb" stroke-width="2" marker-end="url(#vBlue)"/>
+              <line x1="552" y1="87" x2="574" y2="87" stroke="#059669" stroke-width="2" marker-end="url(#vGreen)"/>
+              <line x1="744" y1="87" x2="766" y2="87" stroke="#059669" stroke-width="2" marker-end="url(#vGreen)"/>
+
+              <!-- Feedback loop: ABR -->
+              <path d="M 480 150 L 480 218 L 294 218 L 294 154" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#vAmber)"/>
+              <rect x="296" y="198" width="182" height="38" rx="6" class="svg-box" stroke="#d97706"/>
+              <text x="387" y="214" text-anchor="middle" font-size="10.5" font-weight="700" fill="#d97706">ABR 闭环控制 (1 Hz)</text>
+              <text x="387" y="229" text-anchor="middle" font-size="9.8" class="svg-sub">动态调节 bitrate / fps / scale</text>
+
+              <!-- Side tap: MP4 Recorder -->
+              <path d="M 615 150 L 615 218 L 650 218" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#vGreen)"/>
+              <rect x="654" y="196" width="290" height="44" rx="6" class="svg-box" stroke="#059669"/>
+              <text x="799" y="214" text-anchor="middle" font-size="10.8" font-weight="700" fill="#059669">旁路：零重编码 MP4 录屏 (recorder.rs)</text>
+              <text x="799" y="230" text-anchor="middle" font-size="9.8" class="svg-sub">直接封装 Annex-B H.264/H.265 NALU 为 ISO-BMFF，~0% CPU</text>
+            </svg>
+          </div>
+
+          <div class="tabs" data-tab-group="video">
+            <div class="tab-bar">
+              <button class="tab-btn active" type="button" data-tab="vid-capture">采集与分辨率适配</button>
+              <button class="tab-btn" type="button" data-tab="vid-codec">编码与 4:4:4 静止细化</button>
+              <button class="tab-btn" type="button" data-tab="vid-abr">ABR 拥塞控制</button>
+              <button class="tab-btn" type="button" data-tab="vid-render">wgpu 着色器与录屏</button>
+            </div>
+
+            <div class="tab-panel active" id="vid-capture">
+              <div class="card">
+                <ul>
+                  <li><strong>多代 macOS 与 Windows 硬件流式采集</strong>（<code>crates/entangle-media/src/capture/native.rs</code>）：macOS 12.3+ 自动启用 <code>ScreenCaptureKit</code>；macOS 11.x~12.2 自动回退至基于 <code>IOSurface</code> 的 <code>CGDisplayStream</code>（<code>macos_legacy.rs</code>）；Windows 启用 <code>DXGI Desktop Duplication</code>。使用 <code>FrameBufferPool(3)</code> 循环复用像素缓冲，取帧时用 <code>try_recv()</code> 排干积压旧帧只保留最新帧；对于连接瞬间完全静止的 Windows 桌面，超时 120ms 自动补抓一次单帧快照保证秒出画面。</li>
+                  <li><strong>分辨率适配双模式</strong>（<code>crates/entangle-media/src/capture/display_mode.rs</code>）：
+                    <ul>
+                      <li><code>ViewportScale</code>：按主控端物理视口等比缩放编码尺寸，尺寸一致时经 <code>scale_rgba_cow</code> 零拷贝借用；</li>
+                      <li><code>MatchDisplay</code>：主控窗口尺寸稳定 400ms 后（防抖），对被控端可用显示模式综合打分（优先像素精确匹配、宽高比、≥59Hz 与 HiDPI），临时切换 OS 分辨率（macOS <code>CGConfigureDisplayWithDisplayMode(..., kCGConfigureForSession)</code> / Windows <code>ChangeDisplaySettingsExW</code>），并自动重启采集流与同步 <code>DisplayList</code>；退出或断连时自动恢复原分辨率。</li>
+                    </ul>
+                  </li>
+                  <li><strong>多屏独立弹窗推流</strong>：主控端可通过 <code>SubscribeDisplays</code> 订阅副屏，被控端为每个副屏派生独立的 <code>run_secondary_display_worker</code> 线程，帧指纹去重后共享同一个视频发送通道。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="vid-codec">
+              <div class="card">
+                <ul>
+                  <li><strong>硬件优先编码矩阵</strong>（<code>crates/entangle-media/src/codec/mod.rs</code>）：建连后取两端交集协商编码器（macOS 优先 <code>VideoToolbox</code> H.265/H.264，Windows 优先 <code>Media Foundation MFT</code> NVENC/QSV/AMF，均不可用时透明回退跨平台 <code>OpenH264</code> 软编）。主控端硬解出错时亦能运行时无缝切换至 <code>OpenH264Decoder</code>。</li>
+                  <li><strong>静态画面无损 4:4:4 细化（EL44）</strong>（<code>crates/entangle-media/src/codec/lossless.rs</code>）：
+                    传统硬件 H.264/H.265 为 4:2:0 色度子采样，代码编辑器里的彩色细字容易发虚。当画面静止 <code>140ms</code>（4:4:4 模式）或 <code>280ms</code>（常规模式且 RTT &lt; 60ms）后，被控端对保留的最新原始帧执行 <strong>PNG 风格水平 Sub 差分预滤波（4 字节 RGBA 步长）+ fast zlib 压缩</strong>（魔数 <code>EL44</code>，桌面 UI 典型压缩率 15×~40×，耗时 10~25ms），作为单帧 <code>VideoCodecKind::LosslessRgba</code> 插队发送。主控端单独解码并直接覆盖画布，<strong>不重置主 H.264/H.265 解码器状态</strong>。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="vid-abr">
+              <div class="card">
+                <ul>
+                  <li><strong>按分辨率像素加权的码率预算</strong>（<code>crates/entangle-media/src/abr.rs</code>）：根据编码尺寸按 <code>(pixels / 1080p)^0.75</code> 动态放缩目标码率（范围 2~50 Mbps），确保 2K/4K/Retina 屏幕文字清晰。</li>
+                  <li><strong>面向远程桌面的“保清晰度优先”阶梯策略</strong>（每秒读取 QUIC <code>rtt_ms</code>、<code>lost_packets</code> 与 <code>congestion_events</code>）：
+                    <ul>
+                      <li><strong>轻度拥塞</strong>（RTT &gt; 90ms 或丢包 ≥ 6 或拥塞 ≥ 2）：码率 ×0.88，RTT &gt; 120ms 时先降帧率至 30 FPS，保持 100% 空间分辨率；</li>
+                      <li><strong>重度拥塞</strong>（RTT &gt; 180ms 或丢包 ≥ 25 或拥塞 ≥ 4）：码率 ×0.72，先压至 30 FPS；仅当已在 30 FPS 且仍严重拥塞（RTT &gt; 220ms 或丢包 ≥ 40）时才将分辨率降至 75%；</li>
+                      <li><strong>公网友好恢复</strong>：只要连续 3 秒零丢包且零拥塞，即使在公网 45ms~110ms RTT 下也立即优先恢复 100% 分辨率，再逐步拉升码率，RTT &lt; 60ms 时恢复 60 FPS。</li>
+                    </ul>
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="vid-render">
+              <div class="card">
+                <ul>
+                  <li><strong>持久化纹理复用与零显存抖动</strong>（<code>crates/entangle-app/src/renderer/pipeline.rs</code>）：每个会话在 GPU 端常驻 <code>tex_y (R8Unorm)</code>、<code>tex_uv (Rg8Unorm)</code> 和 <code>tex_rgba (Rgba8Unorm)</code>，每帧仅当 <code>frame_id</code> 变化时通过 <code>queue.write_texture</code> 增量更新像素。</li>
+                  <li><strong>智能重采样与锐化着色器</strong>（<code>crates/entangle-app/src/renderer/nv12.wgsl</code>）：
+                    画布顶点和 UV 均对齐到<strong>整数物理像素</strong>消除半像素模糊，并按源/目标缩放比自动切换 3 种滤波：<code>1:1 点对点直采</code>、<code>9-tap Catmull-Rom 双三次插值</code>（中等缩放保文字边缘）、<code>4×4 超采样抗锯齿</code>（大幅缩小时防摩尔纹）；内置 BT.709 YUV→sRGB 转换及 <strong>FidelityFX CAS</strong> 自适应对比度锐化。</li>
+                  <li><strong>零重编码 MP4 录屏</strong>（<code>crates/entangle-media/src/recorder.rs</code>）：主控端解码线程旁路截取压缩后的 Annex-B H.264/H.265 数据包，提取 SPS/PPS/VPS 参数集后由纯 Rust ISO-BMFF 封装器直接写入 <code>ftyp</code>/<code>mdat</code>(64-bit 扩展头支持 &gt;4 GiB)/<code>moov</code>，几乎零额外 CPU 开销，并自动忽略插队的 <code>EL44</code> 无损帧。</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 6: Input Injection & Privacy Mode -->
+        <section id="input">
+          <h2><span class="sec-tag">06</span>键鼠输入控制、IME、光标同步与隐私保护</h2>
+          <p>
+            键鼠链路跨越主控端 UI、QUIC 控制流、被控端坐标与键位转换、原生输入注入与隐私钩子五大组件，既要保证多屏高分屏下的像素级精准点击，也要在跨系统和异常断连时保持稳定安全。
+          </p>
+
+          <!-- Input & Privacy Flow SVG -->
+          <div class="diagram-card">
+            <div class="diagram-caption">
+              <span>图 6-1 · 键鼠命令从主控画布到被控端操作系统的全链路与隐私拦截分流</span>
+              <span>entangle-app → entangle-proto → entangle-input</span>
+            </div>
+            <svg viewBox="0 0 960 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="键鼠输入注入与隐私守卫流程图">
+              <defs>
+                <marker id="iAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+                </marker>
+                <marker id="iGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+                </marker>
+                <marker id="iRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48"/>
+                </marker>
+              </defs>
+
+              <!-- Controller Capture -->
+              <rect x="16" y="22" width="194" height="122" rx="10" class="svg-box" stroke="#d97706" stroke-width="1.5"/>
+              <text x="113" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#d97706">主控端画布捕获</text>
+              <text x="113" y="66" text-anchor="middle" font-size="10.5" class="svg-text">VideoCanvasProgram</text>
+              <text x="113" y="83" text-anchor="middle" font-size="10" class="svg-sub">扣除留白 + UV 裁剪反算</text>
+              <text x="113" y="100" text-anchor="middle" font-size="10.5" class="svg-mono">(nx, ny) ∈ [0.0, 1.0]</text>
+              <text x="113" y="120" text-anchor="middle" font-size="10" class="svg-sub">ImeCanvas 捕获原生中文/日文组合</text>
+              <text x="113" y="135" text-anchor="middle" font-size="10" class="svg-sub">1:1 模式支持边缘 10% 自动平移</text>
+
+              <!-- Mapping & Translation -->
+              <rect x="242" y="22" width="218" height="122" rx="10" class="svg-box" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="351" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#2563eb">被控端转换与状态追踪</text>
+              <text x="351" y="66" text-anchor="middle" font-size="10.5" class="svg-text">map_normalized_to_display_coords</text>
+              <text x="351" y="83" text-anchor="middle" font-size="10" class="svg-sub">macOS 逻辑点 / Win 虚拟物理像素</text>
+              <text x="351" y="101" text-anchor="middle" font-size="10.5" class="svg-text">translate_key (Cmd ↔ Ctrl 智能互换)</text>
+              <text x="351" y="118" text-anchor="middle" font-size="10" class="svg-sub">TextInput 按 ≤16 UTF-16 码元切片</text>
+              <text x="351" y="135" text-anchor="middle" font-size="10" class="svg-sub">记录 pressed_keys / buttons 防卡键</text>
+
+              <!-- Enigo Injection -->
+              <rect x="492" y="22" width="186" height="122" rx="10" class="svg-box" stroke="#059669" stroke-width="1.5"/>
+              <text x="585" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#059669">enigo 0.6 原生注入</text>
+              <text x="585" y="69" text-anchor="middle" font-size="10.5" class="svg-text">macOS: CoreGraphics</text>
+              <text x="585" y="85" text-anchor="middle" font-size="10" class="svg-mono">CGEventPost (需辅助功能)</text>
+              <text x="585" y="108" text-anchor="middle" font-size="10.5" class="svg-text">Windows: Win32 API</text>
+              <text x="585" y="124" text-anchor="middle" font-size="10" class="svg-mono">SendInput (带 INJECTED 标记)</text>
+
+              <!-- OS Event Queue / Privacy Filter -->
+              <rect x="710" y="22" width="234" height="224" rx="10" class="svg-bg" stroke="#7c3aed" stroke-width="1.5"/>
+              <text x="827" y="46" text-anchor="middle" font-size="12" font-weight="700" fill="#7c3aed">OS 事件队列 &amp; 隐私守卫</text>
+
+              <rect x="724" y="60" width="206" height="72" rx="7" class="svg-box" stroke="#059669"/>
+              <text x="736" y="79" font-size="11" font-weight="700" fill="#059669">✓ 远程注入事件：放行</text>
+              <text x="736" y="96" font-size="10" class="svg-sub">macOS: src_pid == own_pid</text>
+              <text x="736" y="112" font-size="10" class="svg-sub">Win: flags &amp; LL*HF_INJECTED != 0</text>
+              <text x="736" y="126" font-size="10" class="svg-sub">正常投递到目标桌面窗口</text>
+
+              <rect x="724" y="144" width="206" height="88" rx="7" class="svg-box" stroke="#e11d48"/>
+              <text x="736" y="163" font-size="11" font-weight="700" fill="#e11d48">✕ 本地物理键鼠：拦截</text>
+              <text x="736" y="180" font-size="10" class="svg-sub">macOS: CGEventTap 返回 NULL</text>
+              <text x="736" y="196" font-size="10" class="svg-sub">Win: WH_KEYBOARD/MOUSE_LL 返回 1</text>
+              <text x="736" y="212" font-size="10" font-weight="600" class="svg-text">紧急逃生：1.5s 连按 3 次 Esc 解锁</text>
+
+              <!-- Arrows -->
+              <line x1="210" y1="83" x2="238" y2="83" stroke="#d97706" stroke-width="2" marker-end="url(#iAmber)"/>
+              <line x1="460" y1="83" x2="488" y2="83" stroke="#059669" stroke-width="2" marker-end="url(#iGreen)"/>
+              <line x1="678" y1="83" x2="720" y2="94" stroke="#059669" stroke-width="2" marker-end="url(#iGreen)"/>
+
+              <!-- Local Physical Input box -->
+              <rect x="492" y="176" width="186" height="62" rx="8" class="svg-box" stroke="#e11d48" stroke-dasharray="4 3"/>
+              <text x="585" y="199" text-anchor="middle" font-size="11.2" font-weight="700" fill="#e11d48">被控端本地物理键鼠</text>
+              <text x="585" y="218" text-anchor="middle" font-size="10" class="svg-sub">隐私屏蔽开启时由钩子拦截</text>
+              <line x1="678" y1="204" x2="720" y2="196" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#iRose)"/>
+
+              <!-- Reverse Cursor Feedback -->
+              <rect x="16" y="176" width="444" height="62" rx="8" class="svg-box"/>
+              <text x="32" y="199" font-size="11.2" font-weight="700" class="svg-text">反向同步：远端光标形态追踪（NativeCursorTracker · 25 Hz）</text>
+              <text x="32" y="219" font-size="10.2" class="svg-sub">macOS: CGCursorIsVisible + NSCursor TIFF/HotSpot SHA-256 匹配 ｜ Win: GetCursorInfo 句柄比对（仅变更发送）</text>
+            </svg>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">坐标、键位与防卡键细节 <span class="badge badge-amber">injector.rs</span></div>
+              <ul>
+                <li><strong>主控端归一化反算</strong>（<code>crates/entangle-app/src/renderer/mod.rs</code>）：与 GPU 渲染共用 <code>compute_video_layout</code>，精确扣除黑边（<code>pad_x/pad_y</code>）并叠加 1:1 裁剪窗口 <code>uv_rect</code>，算出 <code>[0.0, 1.0]</code> 坐标。</li>
+                <li><strong>长 Unicode / Emoji 切片</strong>：<code>chunk_unicode_for_os(..., 16)</code> 保证单次不超过 16 个 UTF-16 码元且不截断代理对，兼容 macOS 20-UniChar 限制与 Windows <code>KEYEVENTF_UNICODE</code>。</li>
+                <li><strong>防卡键机制</strong>：<code>pressed_keys</code> / <code>pressed_buttons</code> 集合实时追踪按压态；窗口失焦（<code>ReleaseAll</code>）、会话断开或 <code>Drop</code> 均执行 <code>release_all()</code>。</li>
+                <li><strong>用户态注入边界</strong>：<code>enigo</code> 基于用户态 API（<code>CGEvent</code> / <code>SendInput</code>），Windows 下受 UIPI 限制无法直接操作 UAC/管理员窗口（需提权运行），macOS 下依赖 TCC 辅助功能权限（<code>crates/entangle-core/src/permissions.rs</code>）。</li>
+              </ul>
+            </div>
+            <div class="card">
+              <div class="card-title">隐私黑屏与物理输入屏蔽 <span class="badge badge-rose">privacy.rs</span></div>
+              <ul>
+                <li><strong>macOS 硬件黑屏</strong>：通过 <code>CGSetDisplayTransferByFormula</code> 将所有在线显示器的硬件 Gamma LUT 置零（物理屏幕全黑，而 <code>ScreenCaptureKit</code> 采集的是显存合成帧，主控端画面完全不受影响）；恢复时调用 <code>CGDisplayRestoreColorSyncSettings</code>。</li>
+                <li><strong>Windows 无感黑幕</strong>：覆盖整个虚拟桌面的顶层透明穿透窗口，并设置 <code>SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)</code>，令物理屏幕变黑但 DXGI/WGC 采集自动忽略该黑幕。</li>
+                <li><strong>三重安全解锁保障</strong>：会话断开立即恢复、<code>Drop</code> 析构兜底、以及物理键盘 1.5 秒内连按 3 次 <code>Esc</code> 触发紧急本地解锁。</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 7: System Audio Loopback -->
+        <section id="audio">
+          <h2><span class="sec-tag">07</span>远程系统音频环回与无锁播放原理</h2>
+          <p>
+            音频管线实现在 <code>crates/entangle-media/src/audio.rs</code>，全链路纯 Rust 实现，<strong>无需安装任何第三方虚拟声卡驱动</strong>。
+          </p>
+
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-title">1. 系统环回采集 <span class="badge badge-green">cpal 0.18</span></div>
+              <p>直接打开默认输出设备的环回输入流（Windows <code>WASAPI Loopback</code>，macOS 14.2+ <code>CoreAudio Process Tap</code>），实时重采样并混音为统一的 <strong>48 kHz 立体声 f32</strong>。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">2. Opus 编码 &amp; Datagram <span class="badge badge-blue">rusty-opus</span></div>
+              <p>每凑齐 <strong>20ms（960 样本/声道）</strong>编码为一帧 96 kbps Opus 数据包（单包 &lt; 1200 字节），封装为 <code>AudioDatagram</code> 经 QUIC 不可靠数据报直发，避免 TCP/流重传引发的延迟雪球。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">3. 无锁环形抖动缓冲 <span class="badge badge-purple">ringbuf</span></div>
+              <p>主控端解码后写入约 <strong>120ms（6 帧）</strong>容量的单生产者单消费者无锁环形缓冲 <code>HeapRb&lt;f32&gt;</code>，音频回调线程无锁消费并动态重采样至本地声卡采样率，支持静音、0~150% 增益及丢包 PLC 隐藏。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 8: Clipboard & File Transfer -->
+        <section id="sync-files">
+          <h2><span class="sec-tag">08</span>双向剪贴板同步与双栏文件传输</h2>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">双向剪贴板防回环同步 <span class="badge badge-cyan">clipboard.rs</span></div>
+              <ul>
+                <li><strong>支持格式</strong>：纯文本（优先）与 RGBA 编解码后的 PNG 图片（单张上限 <strong>10 MiB</strong>）。</li>
+                <li><strong>SHA-256 去重防回环</strong>：两端每 <code>400ms</code> 轮询本地剪贴板（<code>arboard</code>），对 <code>(type_tag || payload)</code> 计算 SHA-256 并与 <code>last_seen_hash</code> 比对；仅在内容确实变化时发送 <code>ControlMessage::ClipboardSync</code>。对端写入本地剪贴板后立即更新 <code>last_seen_hash</code>，彻底杜绝 A→B→A 死循环回声。</li>
+              </ul>
+            </div>
+            <div class="card">
+              <div class="card-title">多路复用分块文件传输 <span class="badge badge-purple">transfer.rs</span></div>
+              <ul>
+                <li><strong>独立低优先级流</strong>：目录浏览走 <code>BiStreamKind::FileControl</code>，文件上传/下载每次打开独立 <code>BiStreamKind::FileTransfer</code> 流，与画面和键鼠并行不阻塞。</li>
+                <li><strong>256 KiB 分块 + 断点续传</strong>：接收端先写入 <code>&lt;target&gt;.entangle.part</code> 临时文件；重新发起传输时通过 <code>Offer</code>/<code>Accept(offset)</code> 自动从已有长度继续传输。</li>
+                <li><strong>BLAKE3 完整性校验</strong>：传输完成后比对整文件 BLAKE3 摘要，校验通过才原子重命名为正式文件；支持客户端递归目录遍历及画布拖放快捷上传。</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 9: Protocol & Source Reference -->
+        <section id="protocol">
+          <h2><span class="sec-tag">09</span>线协议规范与核心源码索引</h2>
+
+          <h3>9.1 控制/文件帧格式与消息类型</h3>
+          <pre><code>// 所有可靠双向流（Control / FileControl / FileTransfer）的通用长度前缀分帧：
+// [ 4 bytes Big-Endian payload_len ] [ postcard serialized payload (<= MAX_FRAME_BYTES) ]
+
+// 每个 QUIC 双向流首字节标识通道类型：
+enum BiStreamKind  { Control = 1, FileControl = 2, FileTransfer = 3 }
+
+// 每个 QUIC 单向流首字节标识通道类型，随后紧跟 framed VideoFrameHeader + raw encoded bytes：
+enum UniStreamKind { VideoFrame = 1 }
+
+// VideoFrameHeader 关键字段：
+struct VideoFrameHeader {
+    display_id: u32, codec: VideoCodecKind, frame_id: u64, pts_us: u64,
+    width: u32, height: u32, is_keyframe: bool, payload_len: u32,
+}</code></pre>
+
+          <h3>9.2 核心模块源码速查表（支持关键词实时筛选）</h3>
+          <div class="filter-bar">
+            <input type="search" class="filter-input" id="sourceFilter" placeholder="输入关键词筛选模块、功能或路径（如 QUIC、enigo、STUN、ABR、隐私、音频、录屏）..." />
+          </div>
+
+          <div class="table-wrap">
+            <table id="sourceTable">
+              <thead>
+                <tr>
+                  <th>功能领域</th>
+                  <th>文件路径</th>
+                  <th>核心结构体 / 函数与说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><span class="badge badge-blue">被控端编排</span></td>
+                  <td><code>crates/entangle-core/src/host.rs</code></td>
+                  <td><code>HostServiceHandle</code>、<code>handle_incoming_session</code>、三段视频流、多屏 <code>run_secondary_display_worker</code></td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-blue">主控端编排</span></td>
+                  <td><code>crates/entangle-core/src/client.rs</code></td>
+                  <td><code>ClientSessionHandle</code>、<code>FrameBufferSlot</code>、<code>DisconnectKind</code>、控制/音视频/文件客户端调度</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-purple">QUIC 传输</span></td>
+                  <td><code>crates/entangle-transport/src/quic.rs</code></td>
+                  <td><code>QuicTransport</code>、<code>TransportSession</code>、4 类流优先级与 <code>metrics()</code> 遥测</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-purple">公网路由打洞</span></td>
+                  <td><code>crates/entangle-transport/src/wan/magic_socket.rs</code></td>
+                  <td><code>MagicUdpSocket</code>、<code>MagicRouter</code>、<code>198.18.0.0/15</code> 虚拟地址与 <code>ENTP</code>/<code>ENTA</code> 打洞切换</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-purple">信令与中继客户端</span></td>
+                  <td><code>crates/entangle-transport/src/wan/signaling.rs</code></td>
+                  <td><code>WanAgent</code>、STUN 候选收集、WSS 中继桥接与 6 轮并发打洞任务</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-purple">Cloudflare 服务端</span></td>
+                  <td><code>server/cloudflare-signaling/src/device_presence.ts</code><br/><code>server/cloudflare-signaling/src/relay_room.ts</code></td>
+                  <td><code>DevicePresenceDO</code>（休眠 WebSocket 信令）、<code>RelayRoomDO</code>（443 WSS 盲转发房间）</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-green">发现与唤醒</span></td>
+                  <td><code>crates/entangle-transport/src/discovery.rs</code><br/><code>crates/entangle-transport/src/wol.rs</code></td>
+                  <td><code>LanDiscovery</code>（mDNS 发现）、<code>send_wake_on_lan</code>（102B WoL Magic Packet）</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-amber">身份与认证</span></td>
+                  <td><code>crates/entangle-identity/src/auth.rs</code><br/><code>crates/entangle-identity/src/cert.rs</code></td>
+                  <td><code>sign_session_challenge</code>、<code>compute_pin_proof</code>（Argon2id + HMAC-SHA256）、自签名 mTLS 证书</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-blue">屏幕采集与模式</span></td>
+                  <td><code>crates/entangle-media/src/capture/native.rs</code><br/><code>crates/entangle-media/src/capture/display_mode.rs</code></td>
+                  <td><code>NativeScreenCapturer</code>（SCKit / CGDisplayStream / DXGI）、<code>DisplayModeManager</code> 分辨率临时切换</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-blue">编码、细化与 ABR</span></td>
+                  <td><code>crates/entangle-media/src/codec/mod.rs</code><br/><code>crates/entangle-media/src/codec/lossless.rs</code><br/><code>crates/entangle-media/src/abr.rs</code></td>
+                  <td>VideoToolbox / MFT / OpenH264 工厂、<code>LosslessRgbaEncoder</code> (EL44)、<code>AbrController</code></td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-blue">GPU 渲染与录屏</span></td>
+                  <td><code>crates/entangle-app/src/renderer/pipeline.rs</code><br/><code>crates/entangle-app/src/renderer/nv12.wgsl</code><br/><code>crates/entangle-media/src/recorder.rs</code></td>
+                  <td><code>VideoCanvasPipeline</code>、Catmull-Rom / 4×4 超采样 / CAS 着色器、<code>Mp4VideoRecorder</code> 零重编码封装</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-amber">键鼠注入与映射</span></td>
+                  <td><code>crates/entangle-input/src/injector.rs</code><br/><code>crates/entangle-input/src/keymap.rs</code><br/><code>crates/entangle-app/src/renderer/ime.rs</code></td>
+                  <td><code>NativeInputInjector</code>（<code>enigo</code> 注入 + 防卡键）、DPI 坐标映射、<code>Cmd↔Ctrl</code> 互转、<code>ImeCanvas</code></td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-rose">光标、隐私与权限</span></td>
+                  <td><code>crates/entangle-input/src/cursor.rs</code><br/><code>crates/entangle-input/src/privacy.rs</code><br/><code>crates/entangle-core/src/permissions.rs</code></td>
+                  <td><code>NativeCursorTracker</code>、<code>PrivacyModeGuard</code>（Gamma/黑幕 + 事件钩子 + 3×Esc）、macOS TCC 检测</td>
+                </tr>
+                <tr>
+                  <td><span class="badge badge-green">音频、剪贴板与文件</span></td>
+                  <td><code>crates/entangle-media/src/audio.rs</code><br/><code>crates/entangle-input/src/clipboard.rs</code><br/><code>crates/entangle-files/src/transfer.rs</code></td>
+                  <td><code>SystemAudioCapturer</code> / <code>AudioPlayer</code>、<code>ClipboardBridge</code>（SHA-256）、256KiB 断点续传 + BLAKE3</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      // 1. Theme toggle with localStorage persistence
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("themeToggle");
+      const savedTheme = localStorage.getItem("ce-docs-theme");
+      if (savedTheme === "dark" || (!savedTheme && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        root.setAttribute("data-theme", "dark");
+        themeBtn.textContent = "切换浅色";
+      }
+      themeBtn.addEventListener("click", function () {
+        const isDark = root.getAttribute("data-theme") === "dark";
+        if (isDark) {
+          root.removeAttribute("data-theme");
+          localStorage.setItem("ce-docs-theme", "light");
+          themeBtn.textContent = "切换深色";
+        } else {
+          root.setAttribute("data-theme", "dark");
+          localStorage.setItem("ce-docs-theme", "dark");
+          themeBtn.textContent = "切换浅色";
+        }
+      });
+
+      // 2. Mobile sidebar toggle
+      const sidebar = document.getElementById("sidebar");
+      const menuBtn = document.getElementById("menuToggle");
+      menuBtn.addEventListener("click", function () {
+        sidebar.classList.toggle("open");
+      });
+      sidebar.querySelectorAll("a.nav-link").forEach(function (a) {
+        a.addEventListener("click", function () {
+          sidebar.classList.remove("open");
+        });
+      });
+
+      // 3. Interactive tabs
+      document.querySelectorAll(".tabs").forEach(function (group) {
+        const buttons = group.querySelectorAll(".tab-btn");
+        const panels = group.querySelectorAll(".tab-panel");
+        buttons.forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const targetId = btn.getAttribute("data-tab");
+            buttons.forEach(function (b) { b.classList.remove("active"); });
+            panels.forEach(function (p) { p.classList.remove("active"); });
+            btn.classList.add("active");
+            const panel = document.getElementById(targetId);
+            if (panel) panel.classList.add("active");
+          });
+        });
+      });
+
+      // 4. Scrollspy for sidebar navigation
+      const navLinks = Array.from(document.querySelectorAll(".nav-link"));
+      const sections = navLinks
+        .map(function (l) { return document.querySelector(l.getAttribute("href")); })
+        .filter(Boolean);
+
+      function updateActiveNav() {
+        let currentId = sections[0] ? sections[0].id : "";
+        const scrollPos = window.scrollY + 120;
+        for (const sec of sections) {
+          if (sec.offsetTop <= scrollPos) {
+            currentId = sec.id;
+          }
+        }
+        navLinks.forEach(function (link) {
+          link.classList.toggle("active", link.getAttribute("href") === "#" + currentId);
+        });
+      }
+      window.addEventListener("scroll", updateActiveNav, { passive: true });
+      updateActiveNav();
+
+      // 5. Source table filter
+      const filterInput = document.getElementById("sourceFilter");
+      const tableRows = Array.from(document.querySelectorAll("#sourceTable tbody tr"));
+      filterInput.addEventListener("input", function () {
+        const q = filterInput.value.trim().toLowerCase();
+        tableRows.forEach(function (row) {
+          const text = row.textContent.toLowerCase();
+          row.style.display = !q || text.includes(q) ? "" : "none";
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
