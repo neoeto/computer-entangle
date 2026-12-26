@@ -106,25 +106,27 @@ mod tests {
                                             }
                                             if let Ok(sig) = serde_json::from_str::<ClientSignalMessage>(&txt) {
                                                 match sig {
-                                                    ClientSignalMessage::Offer { session_id, target_device_id, candidates } => {
+                                                    ClientSignalMessage::Offer { session_id, target_device_id, candidates, mode } => {
                                                         let fwd = ServerSignalMessage::Offer {
                                                             session_id: session_id.clone(),
                                                             from_device_id: device_id.clone(),
                                                             candidates,
                                                             relay_url: format!("{base}/relay/{session_id}"),
                                                             relay_token: "test-token".into(),
+                                                            mode: mode.unwrap_or_default(),
                                                         };
                                                         if let Some(target_tx) = p_map.lock().get(&target_device_id) {
                                                             let _ = target_tx.send(serde_json::to_string(&fwd).unwrap());
                                                         }
                                                     }
-                                                    ClientSignalMessage::Answer { session_id, target_device_id, candidates } => {
+                                                    ClientSignalMessage::Answer { session_id, target_device_id, candidates, mode } => {
                                                         let fwd = ServerSignalMessage::Answer {
                                                             session_id: session_id.clone(),
                                                             from_device_id: device_id.clone(),
                                                             candidates,
                                                             relay_url: format!("{base}/relay/{session_id}"),
                                                             relay_token: "test-token".into(),
+                                                            mode: mode.unwrap_or_default(),
                                                         };
                                                         if let Some(target_tx) = p_map.lock().get(&target_device_id) {
                                                             let _ = target_tx.send(serde_json::to_string(&fwd).unwrap());

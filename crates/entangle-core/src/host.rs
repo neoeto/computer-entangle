@@ -64,14 +64,31 @@ pub enum HostEvent {
     Error(String),
 }
 
-struct SharedHostState {
-    config: RwLock<AppConfig>,
-    store: ConfigStore,
-    current_pin: RwLock<String>,
-    host_enabled: AtomicBool,
-    active_session: RwLock<Option<(ActiveControllerInfo, TransportSession)>>,
-    pending_approvals: RwLock<std::collections::HashMap<u64, oneshot::Sender<bool>>>,
-    next_id: AtomicU32,
+pub(crate) enum ActiveSessionHandle {
+    Quic(TransportSession),
+    Web(Arc<AtomicBool>, Arc<tokio::sync::Notify>),
+}
+
+impl ActiveSessionHandle {
+    pub(crate) fn close(&self, reason: &str) {
+        match self {
+            Self::Quic(sess) => sess.close(reason),
+            Self::Web(running, notify) => {
+                running.store(false, Ordering::Relaxed);
+                notify.notify_waiters();
+            }
+        }
+    }
+}
+
+pub(crate) struct SharedHostState {
+    pub(crate) config: RwLock<AppConfig>,
+    pub(crate) store: ConfigStore,
+    pub(crate) current_pin: RwLock<String>,
+    pub(crate) host_enabled: AtomicBool,
+    pub(crate) active_session: RwLock<Option<(ActiveControllerInfo, ActiveSessionHandle)>>,
+    pub(crate) pending_approvals: RwLock<std::collections::HashMap<u64, oneshot::Sender<bool>>>,
+    pub(crate) next_id: AtomicU32,
 }
 
 /// Handle for controlling the running `HostService` from any UI or headless daemon.
@@ -114,6 +131,7 @@ impl HostServiceHandle {
         let accept_transport = transport.clone();
         let accept_state = state.clone();
         let accept_events = events_tx.clone();
+        let accept_capturer = capturer.clone();
         tokio::spawn(async move {
             loop {
                 let session = match accept_transport.accept().await {
@@ -129,13 +147,42 @@ impl HostServiceHandle {
                 }
                 let st = accept_state.clone();
                 let ev = accept_events.clone();
-                let cap = capturer.clone();
+                let cap = accept_capturer.clone();
                 tokio::spawn(async move {
                     if let Err(e) =
                         handle_incoming_session(session, st, ev.clone(), cap, enable_native_input)
                             .await
                     {
                         tracing::warn!("host session ended with error: {e}");
+                    }
+                });
+            }
+        });
+
+        // Accept incoming browser Web Client sessions routed over Cloudflare signaling
+        let web_transport = transport.clone();
+        let web_state = state.clone();
+        let web_events = events_tx.clone();
+        let web_capturer = capturer;
+        tokio::spawn(async move {
+            while let Some(incoming) = web_transport.accept_web_session().await {
+                if !web_state.host_enabled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let st = web_state.clone();
+                let ev = web_events.clone();
+                let cap = web_capturer.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::web_bridge::handle_incoming_web_session(
+                        incoming,
+                        st,
+                        ev,
+                        cap,
+                        enable_native_input,
+                    )
+                    .await
+                    {
+                        tracing::warn!("web host session ended with error: {e}");
                     }
                 });
             }
@@ -510,7 +557,7 @@ async fn handle_incoming_session(
     if let Some((prev, prev_sess)) = state
         .active_session
         .write()
-        .replace((ctrl_info.clone(), session.clone()))
+        .replace((ctrl_info.clone(), ActiveSessionHandle::Quic(session.clone())))
     {
         prev_sess.close("replaced by newer session");
         let _ = events_tx.send(HostEvent::ControllerDisconnected {

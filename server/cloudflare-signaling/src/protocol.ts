@@ -8,6 +8,9 @@
 
 export type CandidateKind = "host" | "srflx" | "prflx" | "relay";
 
+/** Transport mode negotiated between controller and host ("quic" for native app, "web" for browser). */
+export type SignalSessionMode = "quic" | "web";
+
 export interface WireCandidate {
   addr: string;
   kind: CandidateKind;
@@ -20,12 +23,14 @@ export type ClientSignalMessage =
       session_id: string;
       target_device_id: string;
       candidates: WireCandidate[];
+      mode?: SignalSessionMode;
     }
   | {
       type: "answer";
       session_id: string;
       target_device_id: string;
       candidates: WireCandidate[];
+      mode?: SignalSessionMode;
     }
   | {
       type: "candidate";
@@ -51,6 +56,7 @@ export type ServerSignalMessage =
       candidates: WireCandidate[];
       relay_url: string;
       relay_token: string;
+      mode?: SignalSessionMode;
     }
   | {
       type: "answer";
@@ -59,6 +65,7 @@ export type ServerSignalMessage =
       candidates: WireCandidate[];
       relay_url: string;
       relay_token: string;
+      mode?: SignalSessionMode;
     }
   | {
       type: "candidate";
@@ -80,6 +87,8 @@ export type ServerSignalMessage =
 export interface Env {
   DEVICE_PRESENCE: DurableObjectNamespace<import("./device_presence").DevicePresenceDO>;
   RELAY_ROOM: DurableObjectNamespace<import("./relay_room").RelayRoomDO>;
+  /** Optional static asset binding serving the built `web-client/dist` SPA on the same origin. */
+  ASSETS?: Fetcher;
   /** Comma-separated STUN server URIs returned to connecting nodes. */
   STUN_SERVERS?: string;
   /** Optional shared secret (configure via `wrangler secret put SIGNALING_TOKEN`). */
@@ -164,4 +173,26 @@ export function buildRelayWsUrl(originUrl: string, sessionId: string): string {
   url.pathname = `/relay/${encodeURIComponent(sessionId)}`;
   url.search = "";
   return url.toString();
+}
+
+export function normalizeSessionMode(mode: unknown): SignalSessionMode {
+  return mode === "web" ? "web" : "quic";
+}
+
+export const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+};
+
+export function withCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }

@@ -17,7 +17,9 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig, VarInt};
 use rustls_pki_types::CertificateDer;
 
-use crate::wan::{MagicRouter, MagicUdpSocket, WanAgent, WanSettings, WanSignalingStatus};
+use crate::wan::{
+    IncomingWebSession, MagicRouter, MagicUdpSocket, WanAgent, WanSettings, WanSignalingStatus,
+};
 use crate::{
     ConnectionMetrics, EndpointLocator, TransportConnector, TransportError, TransportRouteKind,
 };
@@ -29,6 +31,8 @@ pub struct QuicTransport {
     endpoint: Endpoint,
     router: Arc<MagicRouter>,
     wan_agent: Arc<RwLock<Option<Arc<WanAgent>>>>,
+    incoming_web_tx: tokio::sync::mpsc::Sender<IncomingWebSession>,
+    incoming_web_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<IncomingWebSession>>>,
     identity: DeviceIdentity,
     local_addr: SocketAddr,
 }
@@ -75,10 +79,14 @@ impl QuicTransport {
             runtime,
         )?;
 
+        let (incoming_web_tx, incoming_web_rx) = tokio::sync::mpsc::channel(16);
+
         Ok(Self {
             endpoint,
             router,
             wan_agent: Arc::new(RwLock::new(None)),
+            incoming_web_tx,
+            incoming_web_rx: Arc::new(tokio::sync::Mutex::new(incoming_web_rx)),
             identity,
             local_addr,
         })
@@ -91,6 +99,7 @@ impl QuicTransport {
             self.identity.device_id().clone(),
             self.router.clone(),
             settings,
+            self.incoming_web_tx.clone(),
         )?;
         *self.wan_agent.write() = Some(agent);
         Ok(())
@@ -147,6 +156,11 @@ impl QuicTransport {
             conn,
             router: self.router.clone(),
         })
+    }
+
+    /// Accept the next incoming browser Web Client session routed via Cloudflare signaling.
+    pub async fn accept_web_session(&self) -> Option<IncomingWebSession> {
+        self.incoming_web_rx.lock().await.recv().await
     }
 
     /// Gracefully close the endpoint, WAN signaling agent, and all active connections.

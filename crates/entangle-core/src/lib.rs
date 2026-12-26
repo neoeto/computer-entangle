@@ -9,10 +9,12 @@
 pub mod client;
 pub mod host;
 pub mod permissions;
+pub mod web_bridge;
 
 pub use client::*;
 pub use host::*;
 pub use permissions::*;
+pub use web_bridge::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

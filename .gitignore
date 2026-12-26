@@ -11,5 +11,6 @@
 *.crt
 *.cer
 node_modules/
+web-client/dist/
 .wrangler/
 .dev.vars

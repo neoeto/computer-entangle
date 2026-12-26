@@ -4,8 +4,10 @@ import {
   computeRelayToken,
   isValidDeviceId,
   isValidSessionId,
+  normalizeSessionMode,
   parseStunServers,
   timingSafeStringEqual,
+  withCors,
 } from "../src/protocol";
 
 describe("cloudflare signaling protocol helpers", () => {
@@ -42,5 +44,16 @@ describe("cloudflare signaling protocol helpers", () => {
       "stun:a.example:3478",
       "stun:b.example:3478",
     ]);
+  });
+
+  it("normalizes session modes and attaches CORS headers for Web Client", () => {
+    expect(normalizeSessionMode("web")).toBe("web");
+    expect(normalizeSessionMode("quic")).toBe("quic");
+    expect(normalizeSessionMode(undefined)).toBe("quic");
+    expect(normalizeSessionMode("unknown")).toBe("quic");
+
+    const resp = withCors(Response.json({ ok: true }));
+    expect(resp.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(resp.headers.get("Access-Control-Allow-Headers")).toContain("Authorization");
   });
 });

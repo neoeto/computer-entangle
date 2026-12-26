@@ -1422,17 +1422,26 @@ dependencies = [
 name = "entangle-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "bytes",
  "entangle-files",
  "entangle-identity",
  "entangle-input",
  "entangle-media",
  "entangle-proto",
  "entangle-transport",
+ "futures-util",
  "parking_lot",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1444,10 +1453,13 @@ dependencies = [
  "entangle-identity",
  "entangle-proto",
  "entangle-transport",
+ "parking_lot",
+ "sha2",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

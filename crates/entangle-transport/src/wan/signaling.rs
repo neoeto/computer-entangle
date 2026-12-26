@@ -16,9 +16,20 @@ use url::Url;
 
 use crate::discovery::local_lan_ipv4_addrs;
 use crate::wan::magic_socket::MagicRouter;
-use crate::wan::protocol::{ClientSignalMessage, ServerSignalMessage, WireCandidate};
+use crate::wan::protocol::{
+    ClientSignalMessage, ServerSignalMessage, SignalSessionMode, WireCandidate,
+};
 use crate::wan::stun::parse_stun_uri;
 use crate::{IceCandidate, IceCandidateKind, TransportError};
+
+/// Incoming browser Web Client session routed through Cloudflare `RelayRoomDO`.
+#[derive(Debug, Clone)]
+pub struct IncomingWebSession {
+    pub session_id: String,
+    pub from_device_id: String,
+    pub relay_url: String,
+    pub relay_token: String,
+}
 
 /// Live connection state of the background Cloudflare signaling uplink.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +67,7 @@ pub struct WanAgent {
     signal_out_tx: mpsc::Sender<ClientSignalMessage>,
     pending_offers: Arc<Mutex<HashMap<String, PendingOfferAnswer>>>,
     peer_presence: Arc<RwLock<HashMap<DeviceId, bool>>>,
+    incoming_web_tx: mpsc::Sender<IncomingWebSession>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -65,6 +77,7 @@ impl WanAgent {
         device_id: DeviceId,
         router: Arc<MagicRouter>,
         settings: WanSettings,
+        incoming_web_tx: mpsc::Sender<IncomingWebSession>,
     ) -> Result<Arc<Self>, TransportError> {
         let ws_url = build_signaling_ws_url(
             &settings.signaling_url,
@@ -88,6 +101,7 @@ impl WanAgent {
             signal_out_tx: signal_out_tx.clone(),
             pending_offers: pending_offers.clone(),
             peer_presence: peer_presence.clone(),
+            incoming_web_tx,
             shutdown: shutdown.clone(),
         });
 
@@ -227,6 +241,7 @@ impl WanAgent {
                 session_id: session_id.clone(),
                 target_device_id: target_device_id.as_str().to_string(),
                 candidates: wire_candidates,
+                mode: Some(SignalSessionMode::Quic),
             })
             .await
             .map_err(|_| TransportError::WanNotConfigured("信令通道已关闭".into()))?;
@@ -267,8 +282,36 @@ impl WanAgent {
                 candidates,
                 relay_url,
                 relay_token,
+                mode,
             } => {
-                // Host side: gather our candidates, answer via Cloudflare DO, join Relay room + punch!
+                // Browser Web Client mode: reply with Answer immediately and hand the relay room
+                // details to `HostService` so it runs the E2EE WebSocket bridge instead of QUIC.
+                if mode == SignalSessionMode::Web {
+                    let agent = self.clone();
+                    tokio::spawn(async move {
+                        let _ = agent
+                            .incoming_web_tx
+                            .send(IncomingWebSession {
+                                session_id: session_id.clone(),
+                                from_device_id: from_device_id.clone(),
+                                relay_url,
+                                relay_token,
+                            })
+                            .await;
+                        let _ = agent
+                            .signal_out_tx
+                            .send(ClientSignalMessage::Answer {
+                                session_id,
+                                target_device_id: from_device_id,
+                                candidates: vec![],
+                                mode: Some(SignalSessionMode::Web),
+                            })
+                            .await;
+                    });
+                    return;
+                }
+
+                // Native QUIC mode: gather candidates, answer via Cloudflare DO, join Relay + punch!
                 let agent = self.clone();
                 tokio::spawn(async move {
                     let remote_cands: Vec<IceCandidate> = candidates
@@ -300,6 +343,7 @@ impl WanAgent {
                             session_id,
                             target_device_id: from_device_id,
                             candidates: wire_cands,
+                            mode: Some(SignalSessionMode::Quic),
                         })
                         .await;
                 });

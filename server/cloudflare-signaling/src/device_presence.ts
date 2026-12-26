@@ -5,6 +5,7 @@ import {
   deriveRelayHmacSecret,
   isValidDeviceId,
   isValidSessionId,
+  normalizeSessionMode,
   parseStunServers,
   type ClientSignalMessage,
   type Env,
@@ -154,6 +155,7 @@ export class DevicePresenceDO extends DurableObject<Env> {
           candidates: parsed.candidates,
           relay_url: relayUrl,
           relay_token: relayToken,
+          mode: normalizeSessionMode(parsed.mode),
         });
 
         if (!delivered) {
@@ -184,6 +186,7 @@ export class DevicePresenceDO extends DurableObject<Env> {
           candidates: parsed.candidates,
           relay_url: relayUrl,
           relay_token: relayToken,
+          mode: normalizeSessionMode(parsed.mode),
         });
 
         if (!delivered) {

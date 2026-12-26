@@ -14,7 +14,11 @@ interface RelayWsAttachment {
   sessionId: string;
 }
 
-const MAX_RELAY_DATAGRAM_BYTES = 65_536;
+/**
+ * Maximum binary WebSocket frame forwarded per message (960 KiB, safely below Cloudflare Workers'
+ * 1 MiB per-message limit while accommodating encrypted WebClient H.264/H.265 video chunks).
+ */
+const MAX_RELAY_DATAGRAM_BYTES = 960 * 1024;
 
 /**
  * Per-session Durable Object acting as an opaque encrypted packet relay over WSS (port 443).
