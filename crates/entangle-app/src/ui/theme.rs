@@ -1012,7 +1012,8 @@ pub fn slim_scrollbar() -> scrollable::Direction {
         scrollable::Scrollbar::new()
             .width(6)
             .margin(2)
-            .scroller_width(5),
+            .scroller_width(5)
+            .spacing(8),
     )
 }
 
