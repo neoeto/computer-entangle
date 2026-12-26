@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use entangle_files::{
-    TransferProgress, client_download_file, client_upload_file, request_file_control,
+    ClipboardFileVault, IndexClipboardOutcome, TransferProgress, client_download_file,
+    client_upload_file, create_session_clipboard_staging_dir, fetch_clipboard_file_offer,
+    format_clipboard_offer_summary, request_file_control, serve_clipboard_file_stream,
 };
 use entangle_identity::{
     DeviceId, DeviceIdentity, compute_pin_proof, sign_session_challenge,
 };
-use entangle_input::ClipboardBridge;
+use entangle_input::{ClipboardBridge, LocalClipboardUpdate};
 use entangle_media::{
     AudioPlayer, DecodedFrame, FramePixels, Mp4VideoRecorder, VideoDecoder,
     codec::lossless::LosslessRgbaDecoder, create_video_decoder, supported_video_codecs,
@@ -141,6 +143,7 @@ pub struct ClientSessionHandle {
     audio_muted: Arc<AtomicBool>,
     audio_volume: Arc<RwLock<f32>>,
     clipboard_enabled: Arc<AtomicBool>,
+    clipboard_notice: Arc<RwLock<Option<String>>>,
     running: Arc<AtomicBool>,
     disconnect_kind: Arc<RwLock<DisconnectKind>>,
     recorder: Arc<Mutex<Option<(u32, Mp4VideoRecorder)>>>,
@@ -254,6 +257,9 @@ impl ClientSessionHandle {
         let audio_muted = Arc::new(AtomicBool::new(!req.enable_audio));
         let audio_volume = Arc::new(RwLock::new(1.0f32));
         let clipboard_enabled = Arc::new(AtomicBool::new(req.enable_clipboard));
+        let clipboard_notice: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let clipboard_vault = ClipboardFileVault::new();
+        let clipboard_staging_root = create_session_clipboard_staging_dir();
 
         // Select initial display & codec
         let primary_display = displays
@@ -305,15 +311,38 @@ impl ClientSessionHandle {
             writer_running.store(false, Ordering::Relaxed);
         });
 
-        // 2. Clipboard bridge (optional)
+        // 2. Clipboard bridge (optional: text, PNG images & cross-device files)
         let clipboard = Arc::new(Mutex::new(if req.enable_clipboard {
-            ClipboardBridge::new().ok()
+            ClipboardBridge::new()
+                .ok()
+                .map(|b| b.with_staging_root(clipboard_staging_root.clone()))
         } else {
             None
         }));
+
+        // 2a. Accept incoming `BiStreamKind::ClipboardFile` streams so Host can pull files copied on Controller.
+        let cb_accept_session = session.clone();
+        let cb_accept_running = running.clone();
+        let cb_accept_vault = clipboard_vault.clone();
+        tokio::spawn(async move {
+            while cb_accept_running.load(Ordering::Relaxed) {
+                let Ok((kind, s_send, s_recv)) = cb_accept_session.accept_bi_stream().await else {
+                    break;
+                };
+                if kind == BiStreamKind::ClipboardFile {
+                    let vault = cb_accept_vault.clone();
+                    tokio::spawn(async move {
+                        let _ = serve_clipboard_file_stream(s_send, s_recv, vault).await;
+                    });
+                }
+            }
+        });
+
         let cb_running = running.clone();
         let cb_enabled = clipboard_enabled.clone();
         let cb_bridge = clipboard.clone();
+        let cb_vault = clipboard_vault.clone();
+        let cb_notice = clipboard_notice.clone();
         let cb_tx = ctrl_tx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(400));
@@ -322,15 +351,63 @@ impl ClientSessionHandle {
                 if !cb_enabled.load(Ordering::Relaxed) {
                     continue;
                 }
-                let changed = {
+                let update = {
                     let mut guard = cb_bridge.lock();
-                    guard.as_mut().and_then(|b| b.poll_local_change())
+                    guard.as_mut().and_then(|b| b.poll_local_update())
                 };
-                if let Some((content_hash, payload)) = changed {
-                    let _ = cb_tx.try_send(ControlMessage::ClipboardSync {
+                match update {
+                    Some(LocalClipboardUpdate::Inline {
                         content_hash,
                         payload,
-                    });
+                    }) => {
+                        let _ = cb_tx.try_send(ControlMessage::ClipboardSync {
+                            content_hash,
+                            payload,
+                        });
+                    }
+                    Some(LocalClipboardUpdate::Files { paths }) => {
+                        let vault = cb_vault.clone();
+                        let outcome =
+                            tokio::task::spawn_blocking(move || vault.index_local_paths(&paths))
+                                .await
+                                .unwrap_or(IndexClipboardOutcome::Empty);
+                        match outcome {
+                            IndexClipboardOutcome::Ready {
+                                content_hash,
+                                payload,
+                                ..
+                            } => {
+                                if let entangle_proto::ClipboardPayload::FileOffer {
+                                    ref root_names,
+                                    ref entries,
+                                    total_bytes,
+                                    ..
+                                } = payload
+                                {
+                                    let file_count = entries.iter().filter(|e| !e.is_dir).count();
+                                    let summary = format_clipboard_offer_summary(
+                                        root_names,
+                                        file_count,
+                                        total_bytes,
+                                    );
+                                    *cb_notice.write() =
+                                        Some(format!("已共享剪贴板文件到远端：{summary}"));
+                                }
+                                if let Some(b) = cb_bridge.lock().as_mut() {
+                                    b.remember_local_hash(content_hash);
+                                }
+                                let _ = cb_tx.try_send(ControlMessage::ClipboardSync {
+                                    content_hash,
+                                    payload,
+                                });
+                            }
+                            IndexClipboardOutcome::SkippedLimit { reason } => {
+                                *cb_notice.write() = Some(reason);
+                            }
+                            IndexClipboardOutcome::Empty => {}
+                        }
+                    }
+                    None => {}
                 }
             }
         });
@@ -341,7 +418,11 @@ impl ClientSessionHandle {
         let r_displays = displays_arc.clone();
         let r_cb = clipboard.clone();
         let r_cb_enabled = clipboard_enabled.clone();
+        let r_cb_notice = clipboard_notice.clone();
+        let r_cb_session = session.clone();
+        let r_cb_staging = clipboard_staging_root.clone();
         let r_cursor_tx = cursor_tx.clone();
+        let r_cb_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             let mut remote_closed = false;
             while r_running.load(Ordering::Relaxed) {
@@ -361,10 +442,96 @@ impl ClientSessionHandle {
                         content_hash,
                         payload,
                     } => {
+                        if let Some(prev) = r_cb_cancel.lock().take() {
+                            prev.store(true, Ordering::Relaxed);
+                        }
                         if r_cb_enabled.load(Ordering::Relaxed) {
-                            let mut guard = r_cb.lock();
-                            if let Some(b) = guard.as_mut() {
-                                let _ = b.apply_remote(content_hash, &payload);
+                            match payload {
+                                entangle_proto::ClipboardPayload::FileOffer {
+                                    offer_id,
+                                    root_names,
+                                    entries,
+                                    total_bytes,
+                                } => {
+                                    let should_fetch = {
+                                        let guard = r_cb.lock();
+                                        guard
+                                            .as_ref()
+                                            .is_some_and(|b| !b.has_seen_hash(content_hash))
+                                    };
+                                    if should_fetch {
+                                        let file_count =
+                                            entries.iter().filter(|e| !e.is_dir).count();
+                                        let summary = format_clipboard_offer_summary(
+                                            &root_names,
+                                            file_count,
+                                            total_bytes,
+                                        );
+                                        *r_cb_notice.write() = Some(format!(
+                                            "正在同步远端剪贴板文件：{summary}..."
+                                        ));
+                                        let cancel = Arc::new(AtomicBool::new(false));
+                                        *r_cb_cancel.lock() = Some(cancel.clone());
+                                        let f_session = r_cb_session.clone();
+                                        let f_stage = r_cb_staging.clone();
+                                        let f_cb = r_cb.clone();
+                                        let f_notice = r_cb_notice.clone();
+                                        tokio::spawn(async move {
+                                            match fetch_clipboard_file_offer(
+                                                &f_session,
+                                                &f_stage,
+                                                offer_id,
+                                                &root_names,
+                                                &entries,
+                                                total_bytes,
+                                                cancel.clone(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(staged_roots)
+                                                    if !cancel.load(Ordering::Relaxed) =>
+                                                {
+                                                    let res = {
+                                                        let mut guard = f_cb.lock();
+                                                        guard.as_mut().map(|b| {
+                                                            b.apply_remote_files(
+                                                                content_hash,
+                                                                &staged_roots,
+                                                            )
+                                                        })
+                                                    };
+                                                    match res {
+                                                        Some(Ok(())) => {
+                                                            *f_notice.write() = Some(format!(
+                                                                "远端剪贴板文件已就绪：{summary}（可直接粘贴）"
+                                                            ));
+                                                        }
+                                                        Some(Err(e)) => {
+                                                            *f_notice.write() = Some(format!(
+                                                                "写入本机文件剪贴板失败：{e}"
+                                                            ));
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                Ok(_) => {}
+                                                Err(e) => {
+                                                    if !cancel.load(Ordering::Relaxed) {
+                                                        *f_notice.write() = Some(format!(
+                                                            "同步远端剪贴板文件失败：{e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                other => {
+                                    let mut guard = r_cb.lock();
+                                    if let Some(b) = guard.as_mut() {
+                                        let _ = b.apply_remote(content_hash, &other);
+                                    }
+                                }
                             }
                         }
                     }
@@ -375,6 +542,9 @@ impl ClientSessionHandle {
                     }
                     _ => {}
                 }
+            }
+            if let Some(prev) = r_cb_cancel.lock().take() {
+                prev.store(true, Ordering::Relaxed);
             }
             if !remote_closed {
                 mark_network_lost(&r_disc);
@@ -613,6 +783,7 @@ impl ClientSessionHandle {
             audio_muted,
             audio_volume,
             clipboard_enabled,
+            clipboard_notice,
             running,
             disconnect_kind,
             recorder,
@@ -750,6 +921,11 @@ impl ClientSessionHandle {
 
     pub fn set_clipboard_enabled(&self, enabled: bool) {
         self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Take the latest pending file-clipboard sync status message (if any) for UI toast display.
+    pub fn take_clipboard_notice(&self) -> Option<String> {
+        self.clipboard_notice.write().take()
     }
 
     pub async fn file_control(

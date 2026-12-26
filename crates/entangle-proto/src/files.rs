@@ -86,3 +86,11 @@ pub enum FileTransferMessage {
         transfer_id: u64,
     },
 }
+
+/// Request sent at the start of a `BiStreamKind::ClipboardFile` bidirectional stream to pull
+/// one file from the peer's active clipboard offer vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileRequest {
+    pub offer_id: u64,
+    pub rel_path: String,
+}

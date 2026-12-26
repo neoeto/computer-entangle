@@ -955,6 +955,9 @@ impl EntangleApp {
                         s.session_notice_at = None;
                     }
                     if s.handle.is_connected() {
+                        if let Some(cb_msg) = s.handle.take_clipboard_notice() {
+                            s.set_notice(cb_msg);
+                        }
                         if let Some(frame) = s.handle.latest_frame_for_display(s.active_display_id)
                         {
                             s.last_frame_id = frame.frame_id;

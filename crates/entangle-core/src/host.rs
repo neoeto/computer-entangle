@@ -3,13 +3,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use entangle_files::{serve_file_control_stream, serve_file_transfer_stream};
+use entangle_files::{
+    ClipboardFileVault, IndexClipboardOutcome, create_session_clipboard_staging_dir,
+    fetch_clipboard_file_offer, serve_clipboard_file_stream, serve_file_control_stream,
+    serve_file_transfer_stream,
+};
 use entangle_identity::{
     AppConfig, ConfigStore, DeviceId, generate_salt, generate_six_digit_pin, verify_pin_proof,
     verify_session_challenge,
 };
 use entangle_input::{
-    ClipboardBridge, NativeCursorTracker, NativeInputInjector, PrivacyModeGuard,
+    ClipboardBridge, LocalClipboardUpdate, NativeCursorTracker, NativeInputInjector,
+    PrivacyModeGuard,
 };
 use entangle_media::{
     AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError,
@@ -565,14 +570,20 @@ async fn handle_incoming_session(
         }
     });
 
-    // Spawn file control / file transfer stream acceptor
+    // Per-session file clipboard vault (authorizes only files copied by this host)
+    let clipboard_vault = ClipboardFileVault::new();
+    let clipboard_staging_root = create_session_clipboard_staging_dir();
+
+    // Spawn file control / file transfer / clipboard file stream acceptor
     let file_session = session.clone();
     let file_running = running.clone();
+    let file_cb_vault = clipboard_vault.clone();
     let file_task = tokio::spawn(async move {
         while file_running.load(Ordering::Relaxed) {
             let Ok((stream_kind, s_send, s_recv)) = file_session.accept_bi_stream().await else {
                 break;
             };
+            let vault = file_cb_vault.clone();
             tokio::spawn(async move {
                 match stream_kind {
                     BiStreamKind::FileControl => {
@@ -580,6 +591,9 @@ async fn handle_incoming_session(
                     }
                     BiStreamKind::FileTransfer => {
                         let _ = serve_file_transfer_stream(s_send, s_recv).await;
+                    }
+                    BiStreamKind::ClipboardFile => {
+                        let _ = serve_clipboard_file_stream(s_send, s_recv, vault).await;
                     }
                     BiStreamKind::Control => {}
                 }
@@ -1081,27 +1095,63 @@ async fn handle_incoming_session(
     // Clipboard sync bridge on host (only if enabled & available)
     let clipboard_enabled = state.config.read().clipboard_sync_enabled;
     let clipboard = Arc::new(parking_lot::Mutex::new(if clipboard_enabled && enable_native_input {
-        ClipboardBridge::new().ok()
+        ClipboardBridge::new()
+            .ok()
+            .map(|b| b.with_staging_root(clipboard_staging_root.clone()))
     } else {
         None
     }));
+    let active_cb_file_cancel: Arc<parking_lot::Mutex<Option<Arc<AtomicBool>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
     let cb_poll_running = running.clone();
     let cb_poll_bridge = clipboard.clone();
+    let cb_poll_vault = clipboard_vault.clone();
     let cb_poll_tx = ctrl_out_tx.clone();
     let clipboard_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         while cb_poll_running.load(Ordering::Relaxed) {
             tick.tick().await;
-            let changed = {
+            let update = {
                 let mut guard = cb_poll_bridge.lock();
-                guard.as_mut().and_then(|b| b.poll_local_change())
+                guard.as_mut().and_then(|b| b.poll_local_update())
             };
-            if let Some((content_hash, payload)) = changed {
-                let _ = cb_poll_tx
-                    .try_send(ControlMessage::ClipboardSync {
+            match update {
+                Some(LocalClipboardUpdate::Inline {
+                    content_hash,
+                    payload,
+                }) => {
+                    let _ = cb_poll_tx.try_send(ControlMessage::ClipboardSync {
                         content_hash,
                         payload,
                     });
+                }
+                Some(LocalClipboardUpdate::Files { paths }) => {
+                    let vault = cb_poll_vault.clone();
+                    let outcome =
+                        tokio::task::spawn_blocking(move || vault.index_local_paths(&paths))
+                            .await
+                            .unwrap_or(IndexClipboardOutcome::Empty);
+                    match outcome {
+                        IndexClipboardOutcome::Ready {
+                            content_hash,
+                            payload,
+                            ..
+                        } => {
+                            if let Some(b) = cb_poll_bridge.lock().as_mut() {
+                                b.remember_local_hash(content_hash);
+                            }
+                            let _ = cb_poll_tx.try_send(ControlMessage::ClipboardSync {
+                                content_hash,
+                                payload,
+                            });
+                        }
+                        IndexClipboardOutcome::SkippedLimit { reason } => {
+                            tracing::info!("host clipboard file sync skipped: {reason}");
+                        }
+                        IndexClipboardOutcome::Empty => {}
+                    }
+                }
+                None => {}
             }
         }
     });
@@ -1257,9 +1307,68 @@ async fn handle_incoming_session(
                 content_hash,
                 payload,
             } => {
-                let mut guard = clipboard.lock();
-                if let Some(b) = guard.as_mut() {
-                    let _ = b.apply_remote(content_hash, &payload);
+                // Cancel any older in-flight remote clipboard file download so stale offers never overwrite newer clipboard data.
+                if let Some(prev) = active_cb_file_cancel.lock().take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+                match payload {
+                    entangle_proto::ClipboardPayload::FileOffer {
+                        offer_id,
+                        root_names,
+                        entries,
+                        total_bytes,
+                    } => {
+                        let should_fetch = {
+                            let guard = clipboard.lock();
+                            guard
+                                .as_ref()
+                                .is_some_and(|b| !b.has_seen_hash(content_hash))
+                        };
+                        if should_fetch {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            *active_cb_file_cancel.lock() = Some(cancel.clone());
+                            let cb_session = session.clone();
+                            let cb_stage = clipboard_staging_root.clone();
+                            let cb_bridge = clipboard.clone();
+                            tokio::spawn(async move {
+                                match fetch_clipboard_file_offer(
+                                    &cb_session,
+                                    &cb_stage,
+                                    offer_id,
+                                    &root_names,
+                                    &entries,
+                                    total_bytes,
+                                    cancel.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(staged_roots) if !cancel.load(Ordering::Relaxed) => {
+                                        let mut guard = cb_bridge.lock();
+                                        if let Some(b) = guard.as_mut()
+                                            && let Err(e) =
+                                                b.apply_remote_files(content_hash, &staged_roots)
+                                        {
+                                            tracing::warn!(
+                                                "failed to apply remote clipboard files on host: {e}"
+                                            );
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "host failed to fetch clipboard file offer {offer_id}: {e}"
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    other => {
+                        let mut guard = clipboard.lock();
+                        if let Some(b) = guard.as_mut() {
+                            let _ = b.apply_remote(content_hash, &other);
+                        }
+                    }
                 }
             }
             ControlMessage::Ping { seq, sent_at_us } => {
@@ -1293,6 +1402,9 @@ async fn handle_incoming_session(
     virtual_display_slot.lock().take();
     audio_task.abort();
     file_task.abort();
+    if let Some(prev) = active_cb_file_cancel.lock().take() {
+        prev.store(true, Ordering::Relaxed);
+    }
     clipboard_task.abort();
     cursor_task.abort();
     ctrl_writer.abort();

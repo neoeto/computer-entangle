@@ -1015,7 +1015,7 @@ fn view_input_popover<'a>(
                         .size(12)
                         .font(theme::FONT_SEMIBOLD)
                         .color(theme::TEXT_PRIMARY),
-                    text("本机与远端自动同步复制的文本")
+                    text("本机与远端自动同步文本、图片与文件")
                         .size(10.5)
                         .color(theme::TEXT_SECONDARY),
                 ]

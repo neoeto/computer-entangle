@@ -303,7 +303,7 @@ pub async fn client_download_file(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_file_chunks<W, R>(
+pub(crate) async fn send_file_chunks<W, R>(
     send: &mut W,
     recv: &mut R,
     transfer_id: u64,
@@ -426,7 +426,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn receive_chunks_into_part<W, R>(
+pub(crate) async fn receive_chunks_into_part<W, R>(
     send: &mut W,
     recv: &mut R,
     transfer_id: u64,

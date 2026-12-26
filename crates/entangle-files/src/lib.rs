@@ -1,9 +1,11 @@
 //! Dual-pane remote file browser and resumable chunked file transfer over QUIC streams.
 
 pub mod browser;
+pub mod clipboard;
 pub mod transfer;
 
 pub use browser::*;
+pub use clipboard::*;
 pub use transfer::*;
 
 #[derive(Debug, thiserror::Error)]

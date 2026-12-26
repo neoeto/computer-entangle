@@ -185,7 +185,7 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
             ),
             toggle_row(
                 "默认开启双向剪贴板同步",
-                "自动同步两端文本与 PNG 图片剪贴板（基于 SHA-256 防回环）",
+                "自动同步两端文本、PNG 图片与复制的文件/文件夹（支持 Cmd+C / Ctrl+V 直接粘贴，BLAKE3 校验）",
                 app.config.clipboard_sync_enabled,
                 Message::SettingToggleDefaultClipboard,
             ),

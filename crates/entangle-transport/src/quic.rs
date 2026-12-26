@@ -287,6 +287,7 @@ impl TransportSession {
         let priority = match kind {
             BiStreamKind::Control => 100,
             BiStreamKind::FileControl => 20,
+            BiStreamKind::ClipboardFile => 5,
             BiStreamKind::FileTransfer => 0,
         };
         let _ = send.set_priority(priority);

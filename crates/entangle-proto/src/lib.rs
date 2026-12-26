@@ -86,6 +86,7 @@ pub enum BiStreamKind {
     Control = 0x01,
     FileControl = 0x02,
     FileTransfer = 0x03,
+    ClipboardFile = 0x04,
 }
 
 impl TryFrom<u8> for BiStreamKind {
@@ -96,6 +97,7 @@ impl TryFrom<u8> for BiStreamKind {
             0x01 => Ok(Self::Control),
             0x02 => Ok(Self::FileControl),
             0x03 => Ok(Self::FileTransfer),
+            0x04 => Ok(Self::ClipboardFile),
             other => Err(ProtoError::UnknownStreamKind(other)),
         }
     }

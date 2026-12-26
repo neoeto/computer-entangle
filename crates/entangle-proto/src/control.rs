@@ -41,12 +41,38 @@ pub struct HostCapabilities {
     pub supports_clipboard: bool,
 }
 
+/// Metadata for a single file or directory included in a cross-device clipboard file offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileEntry {
+    /// Relative POSIX `/` path under the clipboard staging root (e.g., `"notes.txt"` or `"folder/a.png"`).
+    pub rel_path: String,
+    /// `true` when this entry represents a directory (including empty directories).
+    pub is_dir: bool,
+    /// File size in bytes (`0` for directories).
+    pub size: u64,
+    /// Source modification timestamp in Unix seconds (informational / change tracking).
+    pub modified_unix_secs: u64,
+}
+
 /// Clipboard content synchronized between peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {
     Text(String),
     /// PNG-encoded RGBA image bytes.
     ImagePng(Vec<u8>),
+    /// Cross-device file/directory clipboard offer. The receiver pulls referenced files over
+    /// dedicated `BiStreamKind::ClipboardFile` QUIC streams into a local staging directory
+    /// and writes the staged paths into its OS file clipboard (`NSPasteboard` / `CF_HDROP`).
+    FileOffer {
+        /// Monotonic offer ID assigned by the sender's `ClipboardFileVault`.
+        offer_id: u64,
+        /// Top-level entry names (files or directories) to place on the receiver's OS clipboard.
+        root_names: Vec<String>,
+        /// Flattened list of directories and files to materialize under the staging directory.
+        entries: Vec<ClipboardFileEntry>,
+        /// Aggregate byte size of all files in `entries`.
+        total_bytes: u64,
+    },
 }
 
 /// Remote cursor shape hint.

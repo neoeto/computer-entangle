@@ -154,10 +154,10 @@
 - **优先级**：`P0` ｜ **涉及模块**：`entangle-proto`、`entangle-input`、`entangle-files`、`entangle-core`、`entangle-app`
 - **当前基线**：`ClipboardPayload` 仅支持纯文本与 PNG 图片同步；传输文件需手动打开双栏文件管理器或拖拽。
 - **开发任务**：
-  - [ ] 协议层扩展 `ClipboardPayload::FileList { files: Vec<ClipboardFileEntry> }` 与文件剪贴板同步元数据（含内容哈希防回环）。
-  - [ ] 实现 macOS（`NSPasteboard` `NSFilenamesPboardType` / `NSURL`）与 Windows（`CF_HDROP`）原生系统文件剪贴板读取与写入。
-  - [ ] 复用现有 `BiStreamKind::FileTransfer` QUIC 独立通道与 `.entangle.part` 断点续传/BLAKE3 校验，按需将对端复制的文件/文件夹自动拉取至本地临时暂存目录并写入本机系统文件剪贴板（支持大小上限保护与去重缓存清理）。
-  - [ ] 会话顶部/状态栏展示文件剪贴板同步进度提示与设置开关。
+  - [x] 协议层扩展 `ClipboardPayload::FileOffer { offer_id, root_names, entries, total_bytes }` 与 `BiStreamKind::ClipboardFile` 同步流（含内容哈希防回环）。
+  - [x] 实现 macOS（`NSPasteboard` `NSURL`）与 Windows（`CF_HDROP`）原生系统文件剪贴板读取与写入（优先于文件名文本检测，杜绝 Finder 文本覆盖）。
+  - [x] 复用现有分块传输与 BLAKE3 校验，按需通过 `ClipboardFileVault` 授权拉取对端复制的文件/文件夹至本地隔离暂存目录并写入本机系统文件剪贴板（支持 500 项 / 256 MiB 上限保护与过期清理）。
+  - [x] 会话浮层实时展示文件剪贴板同步状态提示并更新设置/工具栏说明。
 - **验收标准**：在 macOS Finder（或 Windows 资源管理器）中选中文件 `Cmd+C`/`Ctrl+C`，切到远端桌面（或本机反向）直接 `Ctrl+V`/`Cmd+V` 即可无感粘贴落地。
 
 ### 4.2 轻量 Web 免安装主控端（浏览器快速操控）
