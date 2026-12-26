@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::autostart;
 use crate::keymap::physical_to_canonical;
-use crate::message::{ConnectedSessionPayload, HomeTab, Message, next_quality_preset};
+use crate::message::{ConnectedSessionPayload, HomeTab, Message, SessionToolbarMenu};
 use crate::renderer::pipeline::ViewScaleMode;
 use crate::tray::{AppTray, TrayAction};
 use crate::ui::{files, home, session, theme};
@@ -150,6 +150,7 @@ pub struct SessionWindowState {
     pub session_notice: Option<String>,
     pub session_notice_at: Option<Instant>,
     pub toolbar_visible: bool,
+    pub open_toolbar_menu: Option<SessionToolbarMenu>,
     pub last_frame_id: u64,
     pub reconnect: Option<ReconnectState>,
 }
@@ -504,6 +505,7 @@ impl EntangleApp {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::NoOp => Task::none(),
             Message::MainWindowOpened(id) => {
                 apply_macos_dock_icon();
                 self.ensure_tray_initialized();
@@ -556,6 +558,7 @@ impl EntangleApp {
                         session_notice: None,
                         session_notice_at: None,
                         toolbar_visible: true,
+                        open_toolbar_menu: None,
                         last_frame_id: 0,
                         reconnect: None,
                     };
@@ -726,6 +729,13 @@ impl EntangleApp {
                                     ));
                                 }
                             }
+                            if sess.open_toolbar_menu.is_some() {
+                                if key == CanonicalKey::Escape {
+                                    sess.open_toolbar_menu = None;
+                                }
+                                sess.suppressed_keys.insert(key);
+                                return Task::none();
+                            }
                             if sess.view_only {
                                 return Task::none();
                             }
@@ -774,6 +784,7 @@ impl EntangleApp {
                         }
                     }
                     Event::Window(window::Event::Unfocused) => {
+                        sess.open_toolbar_menu = None;
                         sess.ime_preedit.clear();
                         sess.suppressed_keys.clear();
                         sess.handle.send_input(InputEvent::ReleaseAll);
@@ -1208,8 +1219,27 @@ impl EntangleApp {
             Message::SessionInput(win_id, event) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get(&win_id)
                     && !s.view_only
+                    && s.open_toolbar_menu.is_none()
                 {
                     s.handle.send_input(event);
+                }
+                Task::none()
+            }
+            Message::SessionToggleToolbarMenu(win_id, menu) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if s.open_toolbar_menu == Some(menu) {
+                        s.open_toolbar_menu = None;
+                    } else {
+                        s.open_toolbar_menu = Some(menu);
+                        s.ime_preedit.clear();
+                        s.handle.send_input(InputEvent::ReleaseAll);
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionCloseToolbarMenu(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
                 }
                 Task::none()
             }
@@ -1228,10 +1258,12 @@ impl EntangleApp {
                 Task::none()
             }
             Message::SessionPopOutDisplay(win_id, display_id) => {
-                let Some(WindowKind::Session(s)) = self.windows.get(&win_id) else {
+                let handle = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
+                    s.handle.clone()
+                } else {
                     return Task::none();
                 };
-                let handle = s.handle.clone();
                 let session_key = self.next_session_key;
                 self.next_session_key += 1;
                 self.pending_sessions
@@ -1248,9 +1280,11 @@ impl EntangleApp {
                     session_key,
                 })
             }
-            Message::SessionCycleQuality(win_id) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.quality = next_quality_preset(s.quality);
+            Message::SessionSetQuality(win_id, quality) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                    && s.quality != quality
+                {
+                    s.quality = quality;
                     s.handle.select_display(
                         s.active_display_id,
                         Some(self.config.preferred_codec),
@@ -1259,9 +1293,11 @@ impl EntangleApp {
                 }
                 Task::none()
             }
-            Message::SessionCycleScaleMode(win_id) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.scale_mode = s.scale_mode.next();
+            Message::SessionSetScaleMode(win_id, mode) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                    && s.scale_mode != mode
+                {
+                    s.scale_mode = mode;
                     s.pan = (0.5, 0.5);
                 }
                 Task::none()
@@ -1272,9 +1308,11 @@ impl EntangleApp {
                 }
                 Task::none()
             }
-            Message::SessionCycleAdaptMode(win_id) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.adapt_mode = s.adapt_mode.next();
+            Message::SessionSetAdaptMode(win_id, mode) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                    && s.adapt_mode != mode
+                {
+                    s.adapt_mode = mode;
                     s.sync_viewport_to_host();
                 }
                 Task::none()
@@ -1285,15 +1323,18 @@ impl EntangleApp {
                 }
                 Task::none()
             }
-            Message::SessionToggleChromaMode(win_id) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.chroma_mode = s.chroma_mode.toggle();
+            Message::SessionSetChromaMode(win_id, mode) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                    && s.chroma_mode != mode
+                {
+                    s.chroma_mode = mode;
                     s.handle.set_chroma_mode(s.chroma_mode);
                 }
                 Task::none()
             }
             Message::SessionToggleFullscreen(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
                     s.fullscreen = !s.fullscreen;
                     let mode = if s.fullscreen {
                         window::Mode::Fullscreen
@@ -1325,18 +1366,17 @@ impl EntangleApp {
                 }
                 Task::none()
             }
-            Message::SessionToggleKeyMapMode(win_id) => {
+            Message::SessionSetKeyMapMode(win_id, mode) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.keymap_mode = match s.keymap_mode {
-                        KeyMapMode::SmartCrossOs => KeyMapMode::Raw,
-                        KeyMapMode::Raw => KeyMapMode::SmartCrossOs,
-                    };
+                    s.keymap_mode = mode;
                 }
                 Task::none()
             }
-            Message::SessionToggleImePassthrough(win_id) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    s.ime_passthrough = !s.ime_passthrough;
+            Message::SessionSetImePassthrough(win_id, enabled) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                    && s.ime_passthrough != enabled
+                {
+                    s.ime_passthrough = enabled;
                     s.ime_preedit.clear();
                     s.suppressed_keys.clear();
                     // Release any held keys cleanly when switching input mode
@@ -1372,6 +1412,7 @@ impl EntangleApp {
             }
             Message::SessionTakeScreenshot(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
                     if let Some(frame) = s.handle.latest_frame_for_display(s.active_display_id) {
                         match save_screenshot_and_copy(&frame, &s.handle.host_name) {
                             Ok((path, copied_cb)) => {
@@ -1397,6 +1438,7 @@ impl EntangleApp {
             }
             Message::SessionToggleRecording(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
                     if s.recording_started_at.is_some() {
                         s.recording_started_at = None;
                         match s.handle.stop_recording() {
@@ -1448,26 +1490,29 @@ impl EntangleApp {
                 Task::none()
             }
             Message::SessionSendSpecial(win_id, combo) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id)
-                    && !s.view_only
-                {
-                    s.handle.send_input(InputEvent::SpecialCombo(combo));
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
+                    if !s.view_only {
+                        s.handle.send_input(InputEvent::SpecialCombo(combo));
+                    }
                 }
                 Task::none()
             }
             Message::SessionToggleToolbar(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
                     s.toolbar_visible = !s.toolbar_visible;
                     s.sync_viewport_to_host();
                 }
                 Task::none()
             }
             Message::SessionOpenFileManager(win_id) => {
-                let Some(WindowKind::Session(s)) = self.windows.get(&win_id) else {
+                let (key, handle) = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
+                    (s.session_key, s.handle.clone())
+                } else {
                     return Task::none();
                 };
-                let key = s.session_key;
-                let handle = s.handle.clone();
                 self.pending_files.insert(key, handle);
                 let (_id, open_task) = window::open(window::Settings {
                     size: Size::new(980.0, 620.0),
@@ -1482,6 +1527,7 @@ impl EntangleApp {
             }
             Message::SessionReconnectNow(win_id) => {
                 let req = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
                     if let Some(rc) = &mut s.reconnect {
                         if rc.in_flight {
                             return Task::none();

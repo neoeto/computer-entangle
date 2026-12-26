@@ -2,10 +2,14 @@ use std::path::PathBuf;
 
 use entangle_core::ClientSessionHandle;
 use entangle_identity::{DeviceId, RecentPeer, TrustedDevice};
-use entangle_proto::{FileEntry, InputEvent, QualityPreset, SpecialCombo, VideoCodecKind};
+use entangle_proto::{
+    ChromaMode, FileEntry, InputEvent, KeyMapMode, QualityPreset, ResolutionAdaptMode,
+    SpecialCombo, VideoCodecKind,
+};
 use entangle_transport::DiscoveredPeer;
 use iced::{Event, window};
 
+use crate::renderer::pipeline::ViewScaleMode;
 use crate::tray::TrayAction;
 use crate::updater::ReleaseUpdateInfo;
 
@@ -18,8 +22,18 @@ pub enum HomeTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionToolbarMenu {
+    Display,
+    Input,
+    Audio,
+    Tools,
+    Telemetry,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
+    NoOp,
     // Window lifecycle
     MainWindowOpened(window::Id),
     SessionWindowOpened {
@@ -76,20 +90,22 @@ pub enum Message {
 
     // Active Remote Desktop Session controls
     SessionInput(window::Id, InputEvent),
+    SessionToggleToolbarMenu(window::Id, SessionToolbarMenu),
+    SessionCloseToolbarMenu(window::Id),
     SessionSelectDisplay(window::Id, u32),
     SessionPopOutDisplay(window::Id, u32),
-    SessionCycleQuality(window::Id),
-    SessionCycleScaleMode(window::Id),
+    SessionSetQuality(window::Id, QualityPreset),
+    SessionSetScaleMode(window::Id, ViewScaleMode),
     SessionSetPan(window::Id, (f32, f32)),
-    SessionCycleAdaptMode(window::Id),
+    SessionSetAdaptMode(window::Id, ResolutionAdaptMode),
     SessionToggleSharpen(window::Id),
-    SessionToggleChromaMode(window::Id),
+    SessionSetChromaMode(window::Id, ChromaMode),
     SessionToggleFullscreen(window::Id),
     SessionToggleAudioMute(window::Id),
     SessionAudioVolume(window::Id, f32),
     SessionToggleClipboard(window::Id),
-    SessionToggleKeyMapMode(window::Id),
-    SessionToggleImePassthrough(window::Id),
+    SessionSetKeyMapMode(window::Id, KeyMapMode),
+    SessionSetImePassthrough(window::Id, bool),
     SessionToggleViewOnly(window::Id),
     SessionTogglePrivacyMode(window::Id),
     SessionTakeScreenshot(window::Id),
@@ -226,14 +242,5 @@ impl std::fmt::Debug for ConnectedSessionPayload {
         f.debug_struct("ConnectedSessionPayload")
             .field("host_name", &self.handle.host_name)
             .finish()
-    }
-}
-
-pub fn next_quality_preset(current: QualityPreset) -> QualityPreset {
-    match current {
-        QualityPreset::Auto => QualityPreset::Ultra,
-        QualityPreset::Ultra => QualityPreset::Balanced,
-        QualityPreset::Balanced => QualityPreset::LowLatency,
-        QualityPreset::LowLatency => QualityPreset::Auto,
     }
 }

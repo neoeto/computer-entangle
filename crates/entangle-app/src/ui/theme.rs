@@ -321,6 +321,24 @@ pub fn toolbar_container(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn toolbar_popover_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgba(0.047, 0.078, 0.149, 0.98).into()),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_STRONG,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
+        },
+        snap: true,
+    }
+}
+
 pub fn floating_pill_container(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Color::from_rgba(0.047, 0.078, 0.149, 0.95).into()),
@@ -654,6 +672,105 @@ pub fn toolbar_button(active: bool) -> impl Fn(&Theme, button::Status) -> button
                     color: border_color,
                     width: 1.0,
                     radius: 7.0.into(),
+                },
+                snap: true,
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn toolbar_alert_button(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let alpha = match status {
+            button::Status::Hovered => 0.28,
+            button::Status::Pressed => 0.34,
+            _ => 0.18,
+        };
+        button::Style {
+            background: Some(Color { a: alpha, ..accent }.into()),
+            text_color: accent,
+            border: Border {
+                color: Color { a: 0.55, ..accent },
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn telemetry_pill_button(
+    color: Color,
+    open: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let alpha = if open {
+            0.24
+        } else {
+            match status {
+                button::Status::Hovered => 0.22,
+                button::Status::Pressed => 0.28,
+                _ => 0.14,
+            }
+        };
+        let border_alpha = if open || matches!(status, button::Status::Hovered) {
+            0.60
+        } else {
+            0.36
+        };
+        button::Style {
+            background: Some(Color { a: alpha, ..color }.into()),
+            text_color: color,
+            border: Border {
+                color: Color {
+                    a: border_alpha,
+                    ..color
+                },
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn popover_toggle_card(
+    active: bool,
+    accent: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        if active {
+            let alpha = match status {
+                button::Status::Hovered => 0.22,
+                _ => 0.14,
+            };
+            button::Style {
+                background: Some(Color { a: alpha, ..accent }.into()),
+                text_color: TEXT_PRIMARY,
+                border: Border {
+                    color: Color { a: 0.52, ..accent },
+                    width: 1.0,
+                    radius: 9.0.into(),
+                },
+                snap: true,
+                ..Default::default()
+            }
+        } else {
+            let (bg, border) = match status {
+                button::Status::Hovered => (Color::from_rgb(0.106, 0.161, 0.275), BORDER_STRONG),
+                button::Status::Pressed => (Color::from_rgb(0.067, 0.102, 0.180), BORDER_SUBTLE),
+                _ => (BG_ROW_ALT, BORDER_SUBTLE),
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color: TEXT_PRIMARY,
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 9.0.into(),
                 },
                 snap: true,
                 ..Default::default()
