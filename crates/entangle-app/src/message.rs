@@ -124,6 +124,7 @@ pub enum Message {
     SessionDisconnect(window::Id),
 
     // File Transfer Window controls
+    FilesClose(window::Id),
     FilesLocalNavigate(window::Id, PathBuf),
     FilesLocalUp(window::Id),
     FilesLocalRefresh(window::Id),

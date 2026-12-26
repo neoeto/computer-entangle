@@ -16,11 +16,58 @@ pub fn view_files<'a>(
     window_id: window::Id,
     state: &'a FilesWindowState,
 ) -> Element<'a, Message> {
+    let shortcut_hint = if cfg!(target_os = "macos") {
+        "Esc / ⌘W 关闭"
+    } else {
+        "Esc / Ctrl+W 关闭"
+    };
+
+    let header_bar = container(
+        row![
+            icons::icon(icons::FOLDER, 16.0, theme::ACCENT_SKY),
+            text("文件传输")
+                .size(14)
+                .font(theme::FONT_SEMIBOLD)
+                .color(theme::TEXT_PRIMARY),
+            container(
+                text(format!(
+                    "{} ({})",
+                    state.handle.host_name, state.handle.host_device_id
+                ))
+                .size(11.5)
+                .font(theme::FONT_MONO)
+                .color(theme::TEXT_SECONDARY)
+            )
+            .padding([3, 9])
+            .style(theme::neutral_pill_container),
+            Space::new().width(Length::Fill),
+            text(shortcut_hint)
+                .size(11)
+                .color(theme::TEXT_MUTED),
+            button(
+                row![
+                    icons::icon(icons::CLOSE, 13.0, Color::from_rgb(0.99, 0.58, 0.58)),
+                    text("关闭").size(12).font(theme::FONT_SEMIBOLD),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 12])
+            .style(theme::danger_ghost_button)
+            .on_press(Message::FilesClose(window_id)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 16])
+    .width(Length::Fill)
+    .style(theme::toolbar_container);
+
     let local_pane = view_local_pane(window_id, state);
     let remote_pane = view_remote_pane(window_id, state);
     let queue_pane = view_transfer_queue(window_id, state);
 
-    let layout = column![
+    let body = column![
         row![local_pane, remote_pane]
             .spacing(14)
             .height(Length::FillPortion(3)),
@@ -30,7 +77,7 @@ pub fn view_files<'a>(
     .padding(16)
     .height(Length::Fill);
 
-    container(layout)
+    container(column![header_bar, body].height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::root_container)

@@ -691,11 +691,38 @@ impl EntangleApp {
                     self.last_permission_check = Instant::now();
                 }
 
-                // Support dropping files OR folders directly onto a Files window
-                if let Event::Window(window::Event::FileDropped(local_path)) = &event
-                    && matches!(self.windows.get(&window_id), Some(WindowKind::Files(_)))
-                {
-                    return self.enqueue_local_upload_path(window_id, local_path.clone());
+                // Files window events: drag-and-drop uploads & Esc / Cmd+W / Ctrl+W close shortcuts
+                if matches!(self.windows.get(&window_id), Some(WindowKind::Files(_))) {
+                    match event {
+                        Event::Window(window::Event::FileDropped(local_path)) => {
+                            return self.enqueue_local_upload_path(window_id, local_path);
+                        }
+                        Event::Keyboard(keyboard::Event::KeyPressed {
+                            physical_key,
+                            modifiers,
+                            ..
+                        }) => {
+                            if let Some(key) = physical_to_canonical(physical_key) {
+                                if key == CanonicalKey::KeyW
+                                    && (modifiers.logo() || modifiers.control())
+                                {
+                                    return window::close(window_id);
+                                }
+                                if key == CanonicalKey::Escape {
+                                    if let Some(WindowKind::Files(f)) =
+                                        self.windows.get_mut(&window_id)
+                                        && f.dialog.is_some()
+                                    {
+                                        f.dialog = None;
+                                        return Task::none();
+                                    }
+                                    return window::close(window_id);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Task::none();
                 }
 
                 let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
@@ -1513,6 +1540,11 @@ impl EntangleApp {
                 } else {
                     return Task::none();
                 };
+                if let Some((&existing_id, _)) = self.windows.iter().find(|(_, kind)| {
+                    matches!(kind, WindowKind::Files(f) if f.handle.host_device_id == handle.host_device_id)
+                }) {
+                    return window::gain_focus(existing_id);
+                }
                 self.pending_files.insert(key, handle);
                 let (_id, open_task) = window::open(window::Settings {
                     size: Size::new(980.0, 620.0),
@@ -1597,6 +1629,7 @@ impl EntangleApp {
             }
 
             // --- File Manager Window ---
+            Message::FilesClose(win_id) => window::close(win_id),
             Message::FilesLocalNavigate(win_id, path) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id)
                     && let Ok(entries) = list_dir(&path)
