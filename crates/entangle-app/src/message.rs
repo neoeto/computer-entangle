@@ -7,6 +7,7 @@ use entangle_transport::DiscoveredPeer;
 use iced::{Event, window};
 
 use crate::tray::TrayAction;
+use crate::updater::ReleaseUpdateInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeTab {
@@ -76,6 +77,7 @@ pub enum Message {
     // Active Remote Desktop Session controls
     SessionInput(window::Id, InputEvent),
     SessionSelectDisplay(window::Id, u32),
+    SessionPopOutDisplay(window::Id, u32),
     SessionCycleQuality(window::Id),
     SessionCycleScaleMode(window::Id),
     SessionSetPan(window::Id, (f32, f32)),
@@ -88,6 +90,10 @@ pub enum Message {
     SessionToggleClipboard(window::Id),
     SessionToggleKeyMapMode(window::Id),
     SessionToggleImePassthrough(window::Id),
+    SessionToggleViewOnly(window::Id),
+    SessionTogglePrivacyMode(window::Id),
+    SessionTakeScreenshot(window::Id),
+    SessionToggleRecording(window::Id),
     SessionImePreedit(window::Id, String),
     SessionImeCommit(window::Id, String),
     SessionImeClosed(window::Id),
@@ -183,12 +189,21 @@ pub enum Message {
         broadcast: Option<String>,
     },
 
-    // Settings
+    // Settings & Updates
     SettingDeviceNameChanged(String),
     SettingFixedPasswordChanged(String),
     SettingToggleManualApproval(bool),
     SettingToggleMinimizeToTray(bool),
     SettingToggleAutoStart(bool),
+    SettingToggleAllowPrivacyMode(bool),
+    SettingToggleCheckUpdatesOnStartup(bool),
+    CheckForUpdatesManual,
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<Option<ReleaseUpdateInfo>, String>,
+    },
+    OpenUpdateDownload(String),
+    DismissUpdateBanner,
     SettingSelectCodec(VideoCodecKind),
     SettingToggleDefaultAudio(bool),
     SettingToggleDefaultClipboard(bool),

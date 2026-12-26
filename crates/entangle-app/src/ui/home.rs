@@ -683,6 +683,53 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
     .style(theme::card_container);
 
     let mut right_col = column![connect_card].spacing(14).height(Length::Fill);
+    if let Some(upd) = &app.available_update
+        && !app.update_banner_dismissed
+    {
+        let download_url = upd.asset_url.clone().unwrap_or_else(|| upd.html_url.clone());
+        right_col = right_col.push(
+            container(
+                row![
+                    icons::icon(icons::SPARKLES, 15.0, theme::ACCENT_GREEN),
+                    column![
+                        text(format!("发现新版本 {}", upd.latest_tag))
+                            .size(12.5)
+                            .font(theme::FONT_SEMIBOLD)
+                            .color(theme::TEXT_PRIMARY),
+                        text(if upd.notes_summary.is_empty() {
+                            "点击右侧按钮前往 GitHub Releases 获取最新版".to_string()
+                        } else {
+                            upd.notes_summary.clone()
+                        })
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(
+                        row![
+                            icons::icon(icons::DOWNLOAD, 12.0, Color::WHITE),
+                            text("前往下载").size(11.5).font(theme::FONT_MEDIUM),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 11])
+                    .style(theme::primary_button)
+                    .on_press(Message::OpenUpdateDownload(download_url)),
+                    button(icons::icon(icons::CLOSE, 13.0, theme::TEXT_SECONDARY))
+                        .padding([3, 6])
+                        .style(theme::ghost_button)
+                        .on_press(Message::DismissUpdateBanner),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([9, 12])
+            .width(Length::Fill)
+            .style(theme::alert_card_container(theme::ACCENT_GREEN)),
+        );
+    }
     if let Some(err) = &app.connect_error {
         right_col = right_col.push(
             container(

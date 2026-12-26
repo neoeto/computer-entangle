@@ -4,11 +4,13 @@ pub mod clipboard;
 pub mod cursor;
 pub mod injector;
 pub mod keymap;
+pub mod privacy;
 
 pub use clipboard::*;
 pub use cursor::*;
 pub use injector::*;
 pub use keymap::*;
+pub use privacy::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {

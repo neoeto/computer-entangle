@@ -26,6 +26,78 @@ pub struct DecodedFrame {
     pub pixels: FramePixels,
 }
 
+impl DecodedFrame {
+    /// Convert this decoded frame (RGBA, NV12, or YUV444) into tightly packed RGBA8 pixels
+    /// using BT.709 limited-range conversion (used for crisp 1:1 native screenshots).
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        match &self.pixels {
+            FramePixels::Rgba(rgba) => rgba.clone(),
+            FramePixels::Nv12 { y, uv } => nv12_to_rgba(y, uv, w, h),
+            FramePixels::Yuv444 { y, uv } => yuv444_to_rgba(y, uv, w, h),
+        }
+    }
+}
+
+/// Convert tightly packed BT.709 limited-range NV12 `(y, uv)` into RGBA8 (`w * h * 4`).
+pub fn nv12_to_rgba(y_plane: &[u8], uv_plane: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![255u8; width * height * 4];
+    out.par_chunks_exact_mut(width * 4)
+        .enumerate()
+        .for_each(|(row, dst_row)| {
+            let y_row = &y_plane[row * width..(row + 1) * width];
+            let uv_row = &uv_plane[(row / 2) * width..((row / 2) + 1) * width];
+            for (col, &y_byte) in y_row.iter().enumerate() {
+                let y = y_byte as f32;
+                let uv_idx = (col & !1).min(width.saturating_sub(2));
+                let cb = uv_row[uv_idx] as f32 - 128.0;
+                let cr = uv_row[uv_idx + 1] as f32 - 128.0;
+                let (r, g, b) = bt709_limited_to_rgb(y, cb, cr);
+                let p = col * 4;
+                dst_row[p] = r;
+                dst_row[p + 1] = g;
+                dst_row[p + 2] = b;
+                dst_row[p + 3] = 255;
+            }
+        });
+    out
+}
+
+/// Convert tightly packed BT.709 limited-range YUV 4:4:4 `(y, uv)` into RGBA8 (`w * h * 4`).
+pub fn yuv444_to_rgba(y_plane: &[u8], uv_plane: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![255u8; width * height * 4];
+    out.par_chunks_exact_mut(width * 4)
+        .enumerate()
+        .for_each(|(row, dst_row)| {
+            let y_row = &y_plane[row * width..(row + 1) * width];
+            let uv_row = &uv_plane[row * width * 2..(row + 1) * width * 2];
+            for (col, &y_byte) in y_row.iter().enumerate() {
+                let y = y_byte as f32;
+                let cb = uv_row[col * 2] as f32 - 128.0;
+                let cr = uv_row[col * 2 + 1] as f32 - 128.0;
+                let (r, g, b) = bt709_limited_to_rgb(y, cb, cr);
+                let p = col * 4;
+                dst_row[p] = r;
+                dst_row[p + 1] = g;
+                dst_row[p + 2] = b;
+                dst_row[p + 3] = 255;
+            }
+        });
+    out
+}
+
+#[inline]
+fn bt709_limited_to_rgb(y: f32, cb: f32, cr: f32) -> (u8, u8, u8) {
+    let luma = (y - 16.0) * 1.164_383_5;
+    let r = (luma + 1.792_741 * cr).round().clamp(0.0, 255.0) as u8;
+    let g = (luma - 0.213_248 * cb - 0.532_909 * cr)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (luma + 2.112_402 * cb).round().clamp(0.0, 255.0) as u8;
+    (r, g, b)
+}
+
 /// Convert RGBA8 (`w * h * 4`) to planar I420 (`y`, `u`, `v`) using BT.709 limited-range coefficients.
 /// Dimensions are rounded down to even numbers for 4:2:0 chroma subsampling.
 pub fn rgba_to_i420(rgba: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -524,5 +596,23 @@ mod tests {
         rgba[(10 * 128 + 32) * 4] = 255;
         let h2 = frame_fingerprint(&rgba, 128, 128);
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn nv12_to_rgba_roundtrip_preserves_colors() {
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 60;
+            px[1] = 180;
+            px[2] = 220;
+            px[3] = 255;
+        }
+        let (y, uv) = rgba_to_nv12(&rgba, 16, 16);
+        let back = nv12_to_rgba(&y, &uv, 16, 16);
+        assert_eq!(back.len(), rgba.len());
+        assert!((back[0] as i32 - 60).abs() <= 4);
+        assert!((back[1] as i32 - 180).abs() <= 4);
+        assert!((back[2] as i32 - 220).abs() <= 4);
+        assert_eq!(back[3], 255);
     }
 }

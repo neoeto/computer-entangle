@@ -8,6 +8,7 @@ license.workspace = true
 entangle-proto.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
+tracing.workspace = true
 enigo = "0.6"
 arboard = "3.7"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -23,6 +23,7 @@ pub struct VideoCanvasProgram {
     pub scale_factor: f32,
     pub sharpen_enabled: bool,
     pub remote_cursor: (bool, CursorShape),
+    pub view_only: bool,
 }
 
 #[derive(Default)]
@@ -213,6 +214,10 @@ impl shader::Program<Message> for VideoCanvasProgram {
                     )));
                 }
 
+                if self.view_only {
+                    return None;
+                }
+
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
                 Some(
                     Action::publish(Message::SessionInput(
@@ -242,6 +247,9 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 Some(Action::capture())
             }
             mouse::Event::ButtonPressed(btn) => {
+                if self.view_only {
+                    return None;
+                }
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
                 let button = map_mouse_button(*btn)?;
                 Some(
@@ -259,6 +267,9 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 )
             }
             mouse::Event::ButtonReleased(btn) => {
+                if self.view_only {
+                    return None;
+                }
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
                 let button = map_mouse_button(*btn)?;
                 Some(
@@ -276,7 +287,7 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 )
             }
             mouse::Event::WheelScrolled { delta } => {
-                if !cursor.is_over(bounds) {
+                if self.view_only || !cursor.is_over(bounds) {
                     return None;
                 }
                 let (dx, dy) = match delta {
@@ -307,7 +318,11 @@ impl shader::Program<Message> for VideoCanvasProgram {
         // Host streams cursor-free video frames and sends real-time CursorUpdate events;
         // render one zero-latency local OS cursor shaped to match the remote host pointer.
         if self.cursor_over_video_quad(bounds, cursor) {
-            cursor_shape_to_interaction(self.remote_cursor.0, self.remote_cursor.1)
+            if self.view_only {
+                mouse::Interaction::Idle
+            } else {
+                cursor_shape_to_interaction(self.remote_cursor.0, self.remote_cursor.1)
+            }
         } else {
             mouse::Interaction::default()
         }

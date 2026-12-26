@@ -7,6 +7,7 @@ mod message;
 mod renderer;
 mod tray;
 mod ui;
+mod updater;
 
 use app::{EntangleApp, LaunchArgs};
 

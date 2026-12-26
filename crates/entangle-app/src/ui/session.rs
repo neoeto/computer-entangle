@@ -20,7 +20,7 @@ pub fn view_session<'a>(
 ) -> Element<'a, Message> {
     let displays = state.handle.displays();
     let telemetry = state.handle.telemetry();
-    let frame = state.handle.latest_frame();
+    let frame = state.handle.latest_frame_for_display(state.active_display_id);
     let has_frame = frame.is_some();
 
     let route_label = telemetry.route.map(|r| r.label()).unwrap_or("连接中");
@@ -53,6 +53,7 @@ pub fn view_session<'a>(
         scale_factor: state.scale_factor,
         sharpen_enabled: state.sharpen_enabled,
         remote_cursor: state.handle.remote_cursor(),
+        view_only: state.view_only,
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -198,8 +199,35 @@ pub fn view_session<'a>(
         stack![canvas, waiting_layer].into()
     };
 
-    let canvas_area: Element<'a, Message> =
-        ImeCanvas::new(window_id, state.ime_passthrough, canvas_core).into();
+    let canvas_area: Element<'a, Message> = {
+        let base: Element<'a, Message> = ImeCanvas::new(
+            window_id,
+            state.ime_passthrough && !state.view_only,
+            canvas_core,
+        )
+        .into();
+        if let Some(notice) = &state.session_notice {
+            let toast = container(
+                row![
+                    icons::icon(icons::CHECK_CIRCLE, 14.0, theme::ACCENT_GREEN),
+                    text(notice).size(12).color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 12])
+            .style(theme::floating_pill_container);
+            let overlay = container(toast)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(18)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End);
+            stack![base, overlay].into()
+        } else {
+            base
+        }
+    };
 
     if state.toolbar_visible {
         let mut bar = Row::new().spacing(5).align_y(Alignment::Center);
@@ -223,6 +251,25 @@ pub fn view_session<'a>(
                     .style(theme::toolbar_button(is_selected))
                     .on_press(Message::SessionSelectDisplay(window_id, disp.id)),
                 );
+            }
+            if displays.len() > 1
+                && !state.is_secondary_display_window
+                && let Some(other) = displays.iter().find(|d| d.id != state.active_display_id)
+            {
+                bar = bar.push(with_tooltip(
+                    button(
+                        row![
+                            icons::icon(icons::SPLIT_WINDOW, 12.5, theme::ACCENT_SKY),
+                            text("分窗").size(11.5).wrapping(Wrapping::None),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 7])
+                    .style(theme::toolbar_button(false))
+                    .on_press(Message::SessionPopOutDisplay(window_id, other.id)),
+                    "在独立窗口同时显示另一块远端显示器（适配双屏主控双屏；也支持 Ctrl/Cmd+Alt+1..9 快捷切屏）",
+                ));
             }
             bar = bar.push(toolbar_sep());
         }
@@ -506,6 +553,98 @@ pub fn view_session<'a>(
                 SpecialCombo::LockScreen,
             )),
             "锁定远端电脑屏幕",
+        ));
+
+        bar = bar.push(with_tooltip(
+            button(
+                row![
+                    icons::icon(
+                        if state.view_only {
+                            icons::EYE
+                        } else {
+                            icons::EYE_OFF
+                        },
+                        12.5,
+                        if state.view_only {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text("只读").size(11.5).wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 7])
+            .style(theme::toolbar_button(state.view_only))
+            .on_press(Message::SessionToggleViewOnly(window_id)),
+            "只读观摩模式（开启后仅观看远端画面，不向远端发送任何键鼠操作）",
+        ));
+
+        bar = bar.push(with_tooltip(
+            button(
+                row![
+                    icons::icon(
+                        icons::SHIELD_ALERT,
+                        12.5,
+                        if state.privacy_mode {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text("隐私").size(11.5).wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 7])
+            .style(theme::toolbar_button(state.privacy_mode))
+            .on_press(Message::SessionTogglePrivacyMode(window_id)),
+            "隐私防窥模式（黑屏遮蔽被控端物理显示器并锁定本地键鼠；断开或连按 3 次 Esc 自动恢复）",
+        ));
+
+        bar = bar.push(with_tooltip(
+            button(icons::icon(icons::CAMERA, 13.5, theme::TEXT_SECONDARY))
+                .padding([5, 7])
+                .style(theme::toolbar_button(false))
+                .on_press(Message::SessionTakeScreenshot(window_id)),
+            "截取远端原画并保存到图片目录且写入剪贴板",
+        ));
+
+        let rec_elapsed = state.recording_started_at.map(|t| {
+            let s = t.elapsed().as_secs();
+            format!("{:02}:{:02}", s / 60, s % 60)
+        });
+        bar = bar.push(with_tooltip(
+            button(
+                row![
+                    icons::icon(
+                        icons::RECORD_DOT,
+                        13.0,
+                        if rec_elapsed.is_some() {
+                            theme::ACCENT_RED
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text(rec_elapsed.unwrap_or_else(|| "录屏".into()))
+                        .size(11.5)
+                        .font(if state.recording_started_at.is_some() {
+                            theme::FONT_MONO_BOLD
+                        } else {
+                            theme::FONT_MEDIUM
+                        })
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 7])
+            .style(theme::toolbar_button(state.recording_started_at.is_some()))
+            .on_press(Message::SessionToggleRecording(window_id)),
+            "零开销本地录屏（直接封装收到的 H.264/H.265 码流为标准 MP4）",
         ));
 
         bar = bar.push(toolbar_sep());

@@ -14,12 +14,20 @@ entangle-files.workspace = true
 entangle-core.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+directories.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
 iced = { version = "0.14", features = ["wgpu", "tokio", "advanced", "image", "svg"] }
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+arboard = "3.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
 tray-icon = { version = "0.27", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

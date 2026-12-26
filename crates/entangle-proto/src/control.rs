@@ -159,4 +159,13 @@ pub enum ControlMessage {
     ChromaModeUpdate {
         mode: ChromaMode,
     },
+
+    // --- Privacy & Multi-Display Streaming ---
+    PrivacyModeUpdate {
+        blank_screen: bool,
+        block_local_input: bool,
+    },
+    SubscribeDisplays {
+        display_ids: Vec<u32>,
+    },
 }

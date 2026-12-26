@@ -11,12 +11,14 @@ pub mod codec;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_compat;
 pub mod pixel;
+pub mod recorder;
 
 pub use abr::*;
 pub use audio::*;
 pub use capture::*;
 pub use codec::*;
 pub use pixel::*;
+pub use recorder::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {

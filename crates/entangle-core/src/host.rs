@@ -8,7 +8,9 @@ use entangle_identity::{
     AppConfig, ConfigStore, DeviceId, generate_salt, generate_six_digit_pin, verify_pin_proof,
     verify_session_challenge,
 };
-use entangle_input::{ClipboardBridge, NativeCursorTracker, NativeInputInjector};
+use entangle_input::{
+    ClipboardBridge, NativeCursorTracker, NativeInputInjector, PrivacyModeGuard,
+};
 use entangle_media::{
     AbrController, CaptureStream, DisplayModeManager, NativeScreenCapturer, NextFrame,
     ScreenCapturer, SystemAudioCapturer, codec::lossless::LosslessRgbaEncoder,
@@ -568,6 +570,7 @@ async fn handle_incoming_session(
         }
     });
 
+    let vid_tx_extra = vid_tx.clone();
     let vid_session = session.clone();
     let vid_running = running.clone();
     let vid_capturer = capturer.clone();
@@ -1040,12 +1043,17 @@ async fn handle_incoming_session(
         }
     });
 
-    // Native input injector (created lazily when enabled)
+    // Native input injector & privacy mode guard (created lazily when enabled)
     let mut injector = if enable_native_input {
         NativeInputInjector::new(controller_os).ok()
     } else {
         None
     };
+    let mut privacy_guard = PrivacyModeGuard::new();
+    let mut extra_display_workers: std::collections::HashMap<
+        u32,
+        (Arc<AtomicBool>, tokio::task::JoinHandle<()>),
+    > = std::collections::HashMap::new();
 
     // Main incoming control message loop
     let mut disconnect_reason = "对端已断开".to_string();
@@ -1107,6 +1115,64 @@ async fn handle_incoming_session(
                 *chroma_mode_slot.write() = mode;
                 force_keyframe.store(true, Ordering::Relaxed);
             }
+            ControlMessage::PrivacyModeUpdate {
+                blank_screen,
+                block_local_input,
+            } => {
+                if enable_native_input && state.config.read().allow_privacy_mode {
+                    if let Err(e) = privacy_guard.apply(blank_screen, block_local_input) {
+                        tracing::warn!("privacy mode apply failed: {e}");
+                    }
+                } else {
+                    privacy_guard.restore();
+                }
+            }
+            ControlMessage::SubscribeDisplays { display_ids } => {
+                let primary_id = active_display_id.load(Ordering::Relaxed);
+                let desired_extras: std::collections::HashSet<u32> = display_ids
+                    .into_iter()
+                    .filter(|&id| id != primary_id)
+                    .collect();
+
+                // Stop extra display workers that are no longer subscribed
+                extra_display_workers.retain(|id, (stop_flag, handle)| {
+                    if desired_extras.contains(id) {
+                        true
+                    } else {
+                        stop_flag.store(false, Ordering::Relaxed);
+                        handle.abort();
+                        false
+                    }
+                });
+
+                // Spawn lightweight capture+encode workers for newly subscribed secondary displays
+                for disp_id in desired_extras {
+                    if extra_display_workers.contains_key(&disp_id) {
+                        continue;
+                    }
+                    let worker_running = Arc::new(AtomicBool::new(true));
+                    let w_run = worker_running.clone();
+                    let s_run = running.clone();
+                    let w_cap = capturer.clone();
+                    let w_tx = vid_tx_extra.clone();
+                    let w_codec_slot = preferred_codec_slot.clone();
+                    let w_bitrate = target_bitrate_kbps.clone();
+                    let w_fps = max_fps.clone();
+                    let handle = tokio::task::spawn_blocking(move || {
+                        run_secondary_display_worker(
+                            disp_id,
+                            w_run,
+                            s_run,
+                            w_cap,
+                            w_tx,
+                            w_codec_slot,
+                            w_bitrate,
+                            w_fps,
+                        );
+                    });
+                    extra_display_workers.insert(disp_id, (worker_running, handle));
+                }
+            }
             ControlMessage::ClipboardSync {
                 content_hash,
                 payload,
@@ -1128,10 +1194,15 @@ async fn handle_incoming_session(
         }
     }
 
-    // Cleanup all session tasks & release any held keys
+    // Cleanup all session tasks, release held keys & guarantee privacy/display restoration
     running.store(false, Ordering::Relaxed);
+    privacy_guard.restore();
     if let Some(inj) = injector.as_mut() {
         inj.release_all();
+    }
+    for (_, (stop_flag, handle)) in extra_display_workers.drain() {
+        stop_flag.store(false, Ordering::Relaxed);
+        handle.abort();
     }
     video_send_task.abort();
     video_task.abort();
@@ -1155,4 +1226,101 @@ async fn handle_incoming_session(
         reason: disconnect_reason,
     });
     Ok(())
+}
+
+/// Lightweight capture & encode worker for simultaneously subscribed secondary displays
+/// (e.g. when a dual-monitor controller pops out Display 2 in an independent window).
+#[allow(clippy::too_many_arguments)]
+fn run_secondary_display_worker(
+    display_id: u32,
+    worker_running: Arc<AtomicBool>,
+    session_running: Arc<AtomicBool>,
+    capturer: Arc<dyn ScreenCapturer>,
+    vid_tx: mpsc::Sender<(VideoFrameHeader, Vec<u8>)>,
+    codec_slot: Arc<RwLock<VideoCodecKind>>,
+    bitrate_kbps_slot: Arc<AtomicU32>,
+    fps_slot: Arc<AtomicU8>,
+) {
+    let mut frame_id: u64 = 1;
+    let started = Instant::now();
+    let mut encoder: Option<Box<dyn entangle_media::VideoEncoder>> = None;
+    let mut encoder_codec = *codec_slot.read();
+    let mut last_fp: u64 = 0;
+
+    let fps_cap = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
+    let mut active_stream = capturer.open_stream(display_id, fps_cap).ok().flatten();
+
+    while worker_running.load(Ordering::Relaxed) && session_running.load(Ordering::Relaxed) {
+        let frame_start = Instant::now();
+        let fps = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
+        let pts_us = started.elapsed().as_micros() as u64;
+
+        let captured = if let Some(stream) = active_stream.as_mut() {
+            match stream.next_frame(Duration::from_millis(80), pts_us) {
+                Ok(NextFrame::Frame(f)) => Some(f),
+                Ok(NextFrame::Timeout) => None,
+                Err(_) => {
+                    active_stream = None;
+                    None
+                }
+            }
+        } else {
+            capturer.capture_frame(display_id, pts_us).ok()
+        };
+
+        if let Some(frame) = captured {
+            let fp = frame_fingerprint(&frame.rgba, frame.width, frame.height);
+            let is_first = frame_id == 1;
+            if !is_first && fp == last_fp {
+                if let Some(s) = active_stream.as_ref() {
+                    s.recycle_buffer(frame.rgba);
+                }
+                continue;
+            }
+            last_fp = fp;
+
+            let desired_codec = *codec_slot.read();
+            let br = (bitrate_kbps_slot.load(Ordering::Relaxed) / 2).clamp(1_500, 12_000);
+            if (encoder.is_none() || encoder_codec != desired_codec)
+                && let Ok(enc) =
+                    create_video_encoder(desired_codec, frame.width, frame.height, br, fps)
+            {
+                encoder_codec = desired_codec;
+                encoder = Some(enc);
+            }
+
+            if let Some(enc) = encoder.as_mut() {
+                enc.set_bitrate_kbps(br);
+                if let Ok(pkt) = enc.encode_rgba(&frame.rgba, frame.width, frame.height, is_first)
+                    && !pkt.data.is_empty()
+                {
+                    let header = VideoFrameHeader {
+                        display_id,
+                        codec: pkt.codec,
+                        frame_id,
+                        pts_us,
+                        width: pkt.width,
+                        height: pkt.height,
+                        is_keyframe: pkt.is_keyframe,
+                        payload_len: pkt.data.len() as u32,
+                    };
+                    frame_id += 1;
+                    if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                        break;
+                    }
+                }
+            }
+            if let Some(s) = active_stream.as_ref() {
+                s.recycle_buffer(frame.rgba);
+            }
+        }
+
+        if active_stream.is_none() {
+            let budget = Duration::from_micros(1_000_000 / fps as u64);
+            let elapsed = frame_start.elapsed();
+            if elapsed < budget {
+                std::thread::sleep(budget - elapsed);
+            }
+        }
+    }
 }

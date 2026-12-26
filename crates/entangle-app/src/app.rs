@@ -34,6 +34,9 @@ use crate::message::{ConnectedSessionPayload, HomeTab, Message, next_quality_pre
 use crate::renderer::pipeline::ViewScaleMode;
 use crate::tray::{AppTray, TrayAction};
 use crate::ui::{files, home, session, theme};
+use crate::updater::{
+    DEFAULT_GITHUB_REPO, ReleaseUpdateInfo, check_for_github_update, open_url_in_browser,
+};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 #[cfg(target_os = "macos")]
@@ -140,6 +143,12 @@ pub struct SessionWindowState {
     pub ime_passthrough: bool,
     pub ime_preedit: String,
     pub suppressed_keys: HashSet<CanonicalKey>,
+    pub view_only: bool,
+    pub privacy_mode: bool,
+    pub is_secondary_display_window: bool,
+    pub recording_started_at: Option<Instant>,
+    pub session_notice: Option<String>,
+    pub session_notice_at: Option<Instant>,
     pub toolbar_visible: bool,
     pub last_frame_id: u64,
     pub reconnect: Option<ReconnectState>,
@@ -147,6 +156,9 @@ pub struct SessionWindowState {
 
 impl SessionWindowState {
     fn sync_viewport_to_host(&self) {
+        if self.is_secondary_display_window {
+            return;
+        }
         let sf = self.scale_factor.max(0.5);
         let canvas_h = if self.toolbar_visible {
             (self.logical_size.height - TOOLBAR_LOGICAL_HEIGHT).max(200.0)
@@ -167,6 +179,14 @@ impl SessionWindowState {
         self.handle.set_audio_muted(self.audio_muted);
         self.handle.set_audio_volume(self.audio_volume);
         self.handle.set_clipboard_enabled(self.clipboard_enabled);
+        if self.privacy_mode {
+            self.handle.set_privacy_mode(true, true);
+        }
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>) {
+        self.session_notice = Some(msg.into());
+        self.session_notice_at = Some(Instant::now());
     }
 }
 
@@ -228,7 +248,8 @@ pub struct EntangleApp {
     // Multi-window registry
     pub windows: BTreeMap<window::Id, WindowKind>,
     pub main_window: Option<window::Id>,
-    pub pending_sessions: BTreeMap<u64, ClientSessionHandle>,
+    /// `(handle, optional forced display_id for secondary pop-out window)`
+    pub pending_sessions: BTreeMap<u64, (ClientSessionHandle, Option<u32>)>,
     pub pending_files: BTreeMap<u64, ClientSessionHandle>,
     pub next_session_key: u64,
 
@@ -257,6 +278,9 @@ pub struct EntangleApp {
     pub status_banner_at: Option<Instant>,
     pub copied_feedback: Option<(&'static str, Instant)>,
     pub selected_peer_id: Option<entangle_identity::DeviceId>,
+    pub available_update: Option<ReleaseUpdateInfo>,
+    pub update_banner_dismissed: bool,
+    pub checking_update: bool,
 
     // System tray / menu bar handle & action channel
     tray: Option<AppTray>,
@@ -324,8 +348,9 @@ impl EntangleApp {
             HomeTab::LanDiscovery
         };
 
-        let boot_task = if args.minimized {
-            Task::done(Message::Tick)
+        let mut boot_tasks = Vec::new();
+        if args.minimized {
+            boot_tasks.push(Task::done(Message::Tick));
         } else {
             let (_id, open_task) = window::open(window::Settings {
                 size: Size::new(1140.0, 720.0),
@@ -333,8 +358,18 @@ impl EntangleApp {
                 icon: app_window_icon(),
                 ..window::Settings::default()
             });
-            open_task.map(Message::MainWindowOpened)
-        };
+            boot_tasks.push(open_task.map(Message::MainWindowOpened));
+        }
+        let check_updates_now = config.check_updates_on_startup;
+        if check_updates_now {
+            boot_tasks.push(Task::perform(
+                async { check_for_github_update(DEFAULT_GITHUB_REPO).await },
+                |result| Message::UpdateCheckFinished {
+                    manual: false,
+                    result,
+                },
+            ));
+        }
 
         let app = Self {
             store,
@@ -374,6 +409,9 @@ impl EntangleApp {
             status_banner_at: None,
             copied_feedback: None,
             selected_peer_id: None,
+            available_update: None,
+            update_banner_dismissed: false,
+            checking_update: check_updates_now,
             tray: None,
             tray_init_attempted: false,
             tray_tx,
@@ -384,7 +422,7 @@ impl EntangleApp {
         };
 
         apply_macos_dock_icon();
-        (app, boot_task)
+        (app, Task::batch(boot_tasks))
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -477,14 +515,19 @@ impl EntangleApp {
                 window_id,
                 session_key,
             } => {
-                if let Some(handle) = self.pending_sessions.remove(&session_key) {
+                if let Some((handle, forced_display_id)) =
+                    self.pending_sessions.remove(&session_key)
+                {
                     let displays = handle.displays();
-                    let active_display_id = displays
-                        .iter()
-                        .find(|d| d.is_primary)
-                        .or_else(|| displays.first())
-                        .map(|d| d.id)
-                        .unwrap_or(1);
+                    let is_secondary = forced_display_id.is_some();
+                    let active_display_id = forced_display_id.unwrap_or_else(|| {
+                        displays
+                            .iter()
+                            .find(|d| d.is_primary)
+                            .or_else(|| displays.first())
+                            .map(|d| d.id)
+                            .unwrap_or(1)
+                    });
                     let default_sf = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
                     let state = SessionWindowState {
                         session_key,
@@ -506,6 +549,12 @@ impl EntangleApp {
                         ime_passthrough: true,
                         ime_preedit: String::new(),
                         suppressed_keys: HashSet::new(),
+                        view_only: false,
+                        privacy_mode: false,
+                        is_secondary_display_window: is_secondary,
+                        recording_started_at: None,
+                        session_notice: None,
+                        session_notice_at: None,
                         toolbar_visible: true,
                         last_frame_id: 0,
                         reconnect: None,
@@ -513,6 +562,10 @@ impl EntangleApp {
                     state.sync_viewport_to_host();
                     self.windows
                         .insert(window_id, WindowKind::Session(Box::new(state)));
+
+                    if is_secondary {
+                        self.sync_subscribed_displays_for_host(window_id);
+                    }
 
                     return Task::batch([
                         window::size(window_id).map(move |sz| Message::SessionWindowGeometry {
@@ -600,8 +653,18 @@ impl EntangleApp {
                             return self.shutdown_and_exit();
                         }
                         WindowKind::Session(s) => {
-                            s.handle.send_input(InputEvent::ReleaseAll);
-                            s.handle.disconnect();
+                            let host_id = s.handle.host_device_id.clone();
+                            let was_secondary = s.is_secondary_display_window;
+                            if was_secondary {
+                                // Only unsubscribe the secondary display; keep primary session alive!
+                                self.sync_subscribed_displays_by_host_id(&host_id, &s.handle);
+                            } else {
+                                if s.privacy_mode {
+                                    s.handle.set_privacy_mode(false, false);
+                                }
+                                s.handle.send_input(InputEvent::ReleaseAll);
+                                s.handle.disconnect();
+                            }
                         }
                         WindowKind::Files(f) => {
                             for flag in f.cancel_flags.values() {
@@ -651,6 +714,21 @@ impl EntangleApp {
                         ..
                     }) => {
                         if let Some(key) = physical_to_canonical(physical_key) {
+                            // Local hotkey: Ctrl/Cmd + Alt + 1..9 switches remote display rapidly
+                            if modifiers.alt() && (modifiers.control() || modifiers.logo())
+                                && let Some(slot_idx) = digit_key_index(key)
+                            {
+                                let displays = sess.handle.displays();
+                                if let Some(target_disp) = displays.get(slot_idx) {
+                                    let disp_id = target_disp.id;
+                                    return Task::done(Message::SessionSelectDisplay(
+                                        window_id, disp_id,
+                                    ));
+                                }
+                            }
+                            if sess.view_only {
+                                return Task::none();
+                            }
                             let has_shortcut_mod =
                                 modifiers.control() || modifiers.logo() || modifiers.alt();
                             if sess.ime_passthrough && !has_shortcut_mod {
@@ -681,6 +759,9 @@ impl EntangleApp {
                         }
                     }
                     Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+                        if sess.view_only {
+                            return Task::none();
+                        }
                         if let Some(key) = physical_to_canonical(physical_key) {
                             if sess.suppressed_keys.remove(&key) {
                                 return Task::none();
@@ -824,10 +905,23 @@ impl EntangleApp {
                     let WindowKind::Session(s) = kind else {
                         continue;
                     };
+                    if let Some(at) = s.session_notice_at
+                        && at.elapsed() >= Duration::from_secs(4)
+                    {
+                        s.session_notice = None;
+                        s.session_notice_at = None;
+                    }
                     if s.handle.is_connected() {
-                        if let Some(frame) = s.handle.latest_frame() {
+                        if let Some(frame) = s.handle.latest_frame_for_display(s.active_display_id)
+                        {
                             s.last_frame_id = frame.frame_id;
                         }
+                        continue;
+                    }
+
+                    // Secondary popped-out monitor windows simply close when primary session drops
+                    if s.is_secondary_display_window {
+                        close_windows.push(*wid);
                         continue;
                     }
 
@@ -1090,7 +1184,7 @@ impl EntangleApp {
 
                         let session_key = self.next_session_key;
                         self.next_session_key += 1;
-                        self.pending_sessions.insert(session_key, handle);
+                        self.pending_sessions.insert(session_key, (handle, None));
 
                         let (_id, open_task) = window::open(window::Settings {
                             size: Size::new(1280.0, 780.0),
@@ -1112,7 +1206,9 @@ impl EntangleApp {
 
             // --- Remote Session Controls ---
             Message::SessionInput(win_id, event) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id) {
+                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id)
+                    && !s.view_only
+                {
                     s.handle.send_input(event);
                 }
                 Task::none()
@@ -1120,13 +1216,37 @@ impl EntangleApp {
             Message::SessionSelectDisplay(win_id, display_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.active_display_id = display_id;
-                    s.handle.select_display(
-                        display_id,
-                        Some(self.config.preferred_codec),
-                        s.quality,
-                    );
+                    if !s.is_secondary_display_window {
+                        s.handle.select_display(
+                            display_id,
+                            Some(self.config.preferred_codec),
+                            s.quality,
+                        );
+                    }
                 }
+                self.sync_subscribed_displays_for_host(win_id);
                 Task::none()
+            }
+            Message::SessionPopOutDisplay(win_id, display_id) => {
+                let Some(WindowKind::Session(s)) = self.windows.get(&win_id) else {
+                    return Task::none();
+                };
+                let handle = s.handle.clone();
+                let session_key = self.next_session_key;
+                self.next_session_key += 1;
+                self.pending_sessions
+                    .insert(session_key, (handle, Some(display_id)));
+
+                let (_id, open_task) = window::open(window::Settings {
+                    size: Size::new(1180.0, 720.0),
+                    min_size: Some(Size::new(640.0, 420.0)),
+                    icon: app_window_icon(),
+                    ..window::Settings::default()
+                });
+                open_task.map(move |window_id| Message::SessionWindowOpened {
+                    window_id,
+                    session_key,
+                })
             }
             Message::SessionCycleQuality(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
@@ -1224,6 +1344,87 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::SessionToggleViewOnly(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.view_only = !s.view_only;
+                    if s.view_only {
+                        s.ime_preedit.clear();
+                        s.suppressed_keys.clear();
+                        s.handle.send_input(InputEvent::ReleaseAll);
+                        s.set_notice("已切换为只读观摩模式（禁用远端键鼠）");
+                    } else {
+                        s.set_notice("已恢复完整远程控制");
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionTogglePrivacyMode(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.privacy_mode = !s.privacy_mode;
+                    s.handle.set_privacy_mode(s.privacy_mode, s.privacy_mode);
+                    if s.privacy_mode {
+                        s.set_notice("已请求开启被控端隐私黑屏与本地键鼠锁定（连按 3 次 Esc 可恢复）");
+                    } else {
+                        s.set_notice("已关闭被控端隐私防窥模式");
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionTakeScreenshot(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if let Some(frame) = s.handle.latest_frame_for_display(s.active_display_id) {
+                        match save_screenshot_and_copy(&frame, &s.handle.host_name) {
+                            Ok((path, copied_cb)) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                                if copied_cb {
+                                    s.set_notice(format!("已截屏并写入剪贴板: {name}"));
+                                } else {
+                                    s.set_notice(format!("已保存原画截屏: {name}"));
+                                }
+                            }
+                            Err(e) => {
+                                s.set_notice(format!("截屏失败: {e}"));
+                            }
+                        }
+                    } else {
+                        s.set_notice("暂无可截取的远端画面");
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionToggleRecording(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if s.recording_started_at.is_some() {
+                        s.recording_started_at = None;
+                        match s.handle.stop_recording() {
+                            Ok(Some((path, frames))) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                                s.set_notice(format!("已保存 MP4 录屏 ({frames} 帧): {name}"));
+                            }
+                            Ok(None) => s.set_notice("录屏已停止"),
+                            Err(e) => s.set_notice(format!("保存录屏失败: {e}")),
+                        }
+                    } else {
+                        let out_path = default_recording_path(&s.handle.host_name);
+                        match s.handle.start_recording(s.active_display_id, out_path) {
+                            Ok(()) => {
+                                s.recording_started_at = Some(Instant::now());
+                                s.set_notice("已开始零开销 MP4 本地录屏");
+                            }
+                            Err(e) => {
+                                s.set_notice(format!("启动录屏失败: {e}"));
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
             Message::SessionImePreedit(win_id, text) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.ime_preedit = text;
@@ -1233,7 +1434,7 @@ impl EntangleApp {
             Message::SessionImeCommit(win_id, text) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.ime_preedit.clear();
-                    if !text.is_empty() {
+                    if !s.view_only && !text.is_empty() {
                         s.handle.send_input(InputEvent::TextInput { text });
                     }
                 }
@@ -1247,7 +1448,9 @@ impl EntangleApp {
                 Task::none()
             }
             Message::SessionSendSpecial(win_id, combo) => {
-                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id) {
+                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id)
+                    && !s.view_only
+                {
                     s.handle.send_input(InputEvent::SpecialCombo(combo));
                 }
                 Task::none()
@@ -2056,6 +2259,61 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::SettingToggleAllowPrivacyMode(v) => {
+                self.config.allow_privacy_mode = v;
+                self.persist_config();
+                Task::none()
+            }
+            Message::SettingToggleCheckUpdatesOnStartup(v) => {
+                self.config.check_updates_on_startup = v;
+                self.persist_config();
+                Task::none()
+            }
+            Message::CheckForUpdatesManual => {
+                if self.checking_update {
+                    return Task::none();
+                }
+                self.checking_update = true;
+                Task::perform(
+                    async { check_for_github_update(DEFAULT_GITHUB_REPO).await },
+                    |result| Message::UpdateCheckFinished {
+                        manual: true,
+                        result,
+                    },
+                )
+            }
+            Message::UpdateCheckFinished { manual, result } => {
+                self.checking_update = false;
+                match result {
+                    Ok(Some(info)) => {
+                        self.update_banner_dismissed = false;
+                        if manual {
+                            self.set_status_banner(format!("发现新版本 {}", info.latest_tag));
+                        }
+                        self.available_update = Some(info);
+                    }
+                    Ok(None) => {
+                        self.available_update = None;
+                        if manual {
+                            self.set_status_banner("当前已是最新版本");
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.set_status_banner(format!("检查更新失败: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenUpdateDownload(url) => {
+                open_url_in_browser(&url);
+                Task::none()
+            }
+            Message::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
+                Task::none()
+            }
             Message::SettingSelectCodec(c) => {
                 self.config.preferred_codec = c;
                 Task::none()
@@ -2255,6 +2513,30 @@ impl EntangleApp {
             },
             move |result| Message::SessionReconnectFinished { window_id, result },
         )
+    }
+
+    fn sync_subscribed_displays_for_host(&self, window_id: window::Id) {
+        let Some(WindowKind::Session(s)) = self.windows.get(&window_id) else {
+            return;
+        };
+        self.sync_subscribed_displays_by_host_id(&s.handle.host_device_id, &s.handle);
+    }
+
+    fn sync_subscribed_displays_by_host_id(
+        &self,
+        host_id: &DeviceId,
+        handle: &ClientSessionHandle,
+    ) {
+        let mut ids: Vec<u32> = Vec::new();
+        for kind in self.windows.values() {
+            if let WindowKind::Session(s) = kind
+                && s.handle.host_device_id == *host_id
+                && !ids.contains(&s.active_display_id)
+            {
+                ids.push(s.active_display_id);
+            }
+        }
+        handle.subscribe_displays(ids);
     }
 
     fn query_all_saved_presence(&mut self) {
@@ -2815,6 +3097,111 @@ fn parse_wan_device_id(input: &str) -> Option<entangle_identity::DeviceId> {
     } else {
         None
     }
+}
+
+fn digit_key_index(key: CanonicalKey) -> Option<usize> {
+    match key {
+        CanonicalKey::Digit1 => Some(0),
+        CanonicalKey::Digit2 => Some(1),
+        CanonicalKey::Digit3 => Some(2),
+        CanonicalKey::Digit4 => Some(3),
+        CanonicalKey::Digit5 => Some(4),
+        CanonicalKey::Digit6 => Some(5),
+        CanonicalKey::Digit7 => Some(6),
+        CanonicalKey::Digit8 => Some(7),
+        CanonicalKey::Digit9 => Some(8),
+        _ => None,
+    }
+}
+
+fn sanitize_filename_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "remote".into()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+fn unix_timestamp_label() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn default_screenshot_path(host_name: &str) -> PathBuf {
+    let base = directories::UserDirs::new()
+        .and_then(|u| {
+            u.picture_dir()
+                .or_else(|| u.download_dir())
+                .or_else(|| u.desktop_dir())
+                .map(|p| p.to_path_buf())
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Computer Entangle").join(format!(
+        "screenshot-{}-{}.png",
+        sanitize_filename_part(host_name),
+        unix_timestamp_label()
+    ))
+}
+
+fn default_recording_path(host_name: &str) -> PathBuf {
+    let base = directories::UserDirs::new()
+        .and_then(|u| {
+            u.video_dir()
+                .or_else(|| u.download_dir())
+                .or_else(|| u.desktop_dir())
+                .map(|p| p.to_path_buf())
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Computer Entangle").join(format!(
+        "recording-{}-{}.mp4",
+        sanitize_filename_part(host_name),
+        unix_timestamp_label()
+    ))
+}
+
+fn save_screenshot_and_copy(
+    frame: &entangle_media::DecodedFrame,
+    host_name: &str,
+) -> Result<(PathBuf, bool), String> {
+    let rgba = frame.to_rgba8();
+    let path = default_screenshot_path(host_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建截图目录失败: {e}"))?;
+    }
+    image::save_buffer_with_format(
+        &path,
+        &rgba,
+        frame.width,
+        frame.height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| format!("保存 PNG 失败: {e}"))?;
+
+    let copied = arboard::Clipboard::new()
+        .and_then(|mut cb| {
+            cb.set_image(arboard::ImageData {
+                width: frame.width as usize,
+                height: frame.height as usize,
+                bytes: std::borrow::Cow::Owned(rgba),
+            })
+        })
+        .is_ok();
+
+    Ok((path, copied))
 }
 
 fn is_modifier_key(key: CanonicalKey) -> bool {

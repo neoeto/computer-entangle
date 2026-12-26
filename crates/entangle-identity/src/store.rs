@@ -96,6 +96,10 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub allow_privacy_mode: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
     #[serde(default)]
     pub wan: WanConfig,
 }
@@ -286,6 +290,8 @@ impl ConfigStore {
             address_book: Vec::new(),
             minimize_to_tray: true,
             auto_start: false,
+            allow_privacy_mode: true,
+            check_updates_on_startup: true,
             wan: WanConfig {
                 enabled: false,
                 signaling_url: String::new(),

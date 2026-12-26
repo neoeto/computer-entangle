@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,8 +12,8 @@ use entangle_identity::{
 };
 use entangle_input::ClipboardBridge;
 use entangle_media::{
-    AudioPlayer, DecodedFrame, FramePixels, VideoDecoder, codec::lossless::LosslessRgbaDecoder,
-    create_video_decoder, supported_video_codecs,
+    AudioPlayer, DecodedFrame, FramePixels, Mp4VideoRecorder, VideoDecoder,
+    codec::lossless::LosslessRgbaDecoder, create_video_decoder, supported_video_codecs,
 };
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape, DisplayInfo,
@@ -49,9 +50,10 @@ pub struct SessionTelemetry {
     pub chroma_444: bool,
 }
 
-/// Shared double-buffer slot storing the latest decoded video frame for zero-stall GPU rendering.
+/// Shared double-buffer slot storing the latest decoded video frame per display for zero-stall GPU rendering.
 pub struct FrameBufferSlot {
     latest: Mutex<Option<Arc<DecodedFrame>>>,
+    per_display: Mutex<HashMap<u32, Arc<DecodedFrame>>>,
     seq_tx: watch::Sender<u64>,
     seq_rx: watch::Receiver<u64>,
 }
@@ -61,6 +63,7 @@ impl FrameBufferSlot {
         let (seq_tx, seq_rx) = watch::channel(0u64);
         Self {
             latest: Mutex::new(None),
+            per_display: Mutex::new(HashMap::new()),
             seq_tx,
             seq_rx,
         }
@@ -68,12 +71,22 @@ impl FrameBufferSlot {
 
     pub fn publish(&self, frame: DecodedFrame) {
         let id = frame.frame_id;
-        *self.latest.lock() = Some(Arc::new(frame));
+        let disp_id = frame.display_id;
+        let arc = Arc::new(frame);
+        *self.latest.lock() = Some(arc.clone());
+        self.per_display.lock().insert(disp_id, arc);
         let _ = self.seq_tx.send(id);
     }
 
     pub fn latest(&self) -> Option<Arc<DecodedFrame>> {
         self.latest.lock().clone()
+    }
+
+    pub fn latest_for_display(&self, display_id: u32) -> Option<Arc<DecodedFrame>> {
+        let map = self.per_display.lock();
+        map.get(&display_id)
+            .cloned()
+            .or_else(|| if map.len() <= 1 { self.latest.lock().clone() } else { None })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -130,6 +143,7 @@ pub struct ClientSessionHandle {
     clipboard_enabled: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     disconnect_kind: Arc<RwLock<DisconnectKind>>,
+    recorder: Arc<Mutex<Option<(u32, Mp4VideoRecorder)>>>,
     next_transfer_id: Arc<AtomicU64>,
 }
 
@@ -236,6 +250,7 @@ impl ClientSessionHandle {
         let displays_arc = Arc::new(RwLock::new(displays.clone()));
         let running = Arc::new(AtomicBool::new(true));
         let disconnect_kind = Arc::new(RwLock::new(DisconnectKind::StillConnected));
+        let recorder: Arc<Mutex<Option<(u32, Mp4VideoRecorder)>>> = Arc::new(Mutex::new(None));
         let audio_muted = Arc::new(AtomicBool::new(!req.enable_audio));
         let audio_volume = Arc::new(RwLock::new(1.0f32));
         let clipboard_enabled = Arc::new(AtomicBool::new(req.enable_clipboard));
@@ -394,9 +409,10 @@ impl ClientSessionHandle {
         let d_frames = frames.clone();
         let d_telemetry = telemetry.clone();
         let d_ctrl_tx = ctrl_tx.clone();
+        let d_recorder = recorder.clone();
         tokio::task::spawn_blocking(move || {
-            let mut decoder: Option<Box<dyn entangle_media::VideoDecoder>> = None;
-            let mut current_codec: Option<VideoCodecKind> = None;
+            let mut decoders: HashMap<u32, (VideoCodecKind, Box<dyn entangle_media::VideoDecoder>)> =
+                HashMap::new();
             let mut frames_in_window: u32 = 0;
             let mut bytes_in_window: u64 = 0;
             let mut window_start = Instant::now();
@@ -423,6 +439,23 @@ impl ClientSessionHandle {
                 };
                 bytes_in_window += payload.len() as u64;
 
+                // Zero-reencode MP4 recording tap (directly muxes compressed H.264/H.265 packets)
+                {
+                    let mut rec_guard = d_recorder.lock();
+                    if let Some((rec_disp_id, ref mut mp4)) = *rec_guard
+                        && hdr.display_id == rec_disp_id
+                    {
+                        let _ = mp4.write_packet(
+                            hdr.codec,
+                            hdr.width,
+                            hdr.height,
+                            hdr.pts_us,
+                            hdr.is_keyframe,
+                            &payload,
+                        );
+                    }
+                }
+
                 let decoded_result = if hdr.codec == VideoCodecKind::LosslessRgba {
                     // Decode interleaved 4:4:4 still-frame refinement without resetting primary H.264/H.265 decoder
                     LosslessRgbaDecoder::decode_frame(
@@ -434,14 +467,16 @@ impl ClientSessionHandle {
                     )
                     .map(Some)
                 } else {
-                    if current_codec != Some(hdr.codec) {
+                    let need_init = decoders
+                        .get(&hdr.display_id)
+                        .is_none_or(|(c, _)| *c != hdr.codec);
+                    if need_init {
                         match create_video_decoder(hdr.codec) {
                             Ok(dec) => {
-                                current_codec = Some(hdr.codec);
                                 let mut tel = d_telemetry.write();
                                 tel.codec_label = dec.backend_name().to_string();
                                 tel.is_hardware = dec.is_hardware();
-                                decoder = Some(dec);
+                                decoders.insert(hdr.display_id, (hdr.codec, dec));
                             }
                             Err(e) => {
                                 tracing::warn!("decoder init failed for {:?}: {e}", hdr.codec);
@@ -450,7 +485,7 @@ impl ClientSessionHandle {
                         }
                     }
 
-                    if let Some(dec) = decoder.as_mut() {
+                    if let Some((_, dec)) = decoders.get_mut(&hdr.display_id) {
                         let res = dec.decode(
                             hdr.display_id,
                             hdr.frame_id,
@@ -476,7 +511,7 @@ impl ClientSessionHandle {
                                     tel.codec_label = sw.backend_name().to_string();
                                     tel.is_hardware = false;
                                 }
-                                decoder = Some(Box::new(sw));
+                                *dec = Box::new(sw);
                                 sw_res
                             } else {
                                 res
@@ -530,6 +565,9 @@ impl ClientSessionHandle {
                     window_start = Instant::now();
                 }
             }
+            if let Some((_, mut rec)) = d_recorder.lock().take() {
+                let _ = rec.finish();
+            }
             d_running.store(false, Ordering::Relaxed);
         });
 
@@ -577,6 +615,7 @@ impl ClientSessionHandle {
             clipboard_enabled,
             running,
             disconnect_kind,
+            recorder,
             next_transfer_id: Arc::new(AtomicU64::new(1)),
         })
     }
@@ -595,6 +634,47 @@ impl ClientSessionHandle {
 
     pub fn latest_frame(&self) -> Option<Arc<DecodedFrame>> {
         self.frames.latest()
+    }
+
+    pub fn latest_frame_for_display(&self, display_id: u32) -> Option<Arc<DecodedFrame>> {
+        self.frames.latest_for_display(display_id)
+    }
+
+    pub fn set_privacy_mode(&self, blank_screen: bool, block_local_input: bool) {
+        let _ = self.ctrl_tx.try_send(ControlMessage::PrivacyModeUpdate {
+            blank_screen,
+            block_local_input,
+        });
+    }
+
+    pub fn subscribe_displays(&self, display_ids: Vec<u32>) {
+        let _ = self
+            .ctrl_tx
+            .try_send(ControlMessage::SubscribeDisplays { display_ids });
+    }
+
+    /// Start zero-reencode MP4 recording of incoming H.264/H.265 packets for `display_id`.
+    pub fn start_recording(&self, display_id: u32, path: PathBuf) -> Result<(), CoreError> {
+        let rec = Mp4VideoRecorder::create(path)?;
+        *self.recorder.lock() = Some((display_id, rec));
+        self.request_keyframe(display_id);
+        Ok(())
+    }
+
+    /// Stop and finalize any active MP4 recording, returning `(path, frame_count)`.
+    pub fn stop_recording(&self) -> Result<Option<(PathBuf, usize)>, CoreError> {
+        let maybe = self.recorder.lock().take();
+        if let Some((_, mut rec)) = maybe {
+            let path = rec.path().to_path_buf();
+            let frames = rec.finish()?;
+            Ok(Some((path, frames)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recorder.lock().is_some()
     }
 
     pub fn frame_subscription(&self) -> watch::Receiver<u64> {
@@ -766,6 +846,7 @@ impl ClientSessionHandle {
     }
 
     pub fn disconnect(&self) {
+        let _ = self.stop_recording();
         *self.disconnect_kind.write() = DisconnectKind::UserClosed;
         self.running.store(false, Ordering::Relaxed);
         let _ = self.ctrl_tx.try_send(ControlMessage::Disconnect {

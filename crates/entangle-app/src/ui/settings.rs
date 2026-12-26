@@ -6,6 +6,7 @@ use iced::{Alignment, Color, Element, Length};
 use crate::app::EntangleApp;
 use crate::message::Message;
 use crate::ui::{icons, theme};
+use crate::updater::CURRENT_VERSION;
 
 const LABEL_WIDTH: f32 = 160.0;
 
@@ -77,6 +78,80 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 app.config.auto_start,
                 Message::SettingToggleAutoStart,
             ),
+            toggle_row(
+                "允许主控端开启隐私防窥模式",
+                "允许远程主控一键黑屏并锁定本机键鼠（断连或连按 3 次 Esc 立即自动恢复）",
+                app.config.allow_privacy_mode,
+                Message::SettingToggleAllowPrivacyMode,
+            ),
+            toggle_row(
+                "启动时自动检查新版本",
+                "静默查询 GitHub Releases 最新发行版并在有更新时温和提示",
+                app.config.check_updates_on_startup,
+                Message::SettingToggleCheckUpdatesOnStartup,
+            ),
+            row![
+                column![
+                    text(format!("当前版本 v{CURRENT_VERSION}"))
+                        .size(13)
+                        .font(theme::FONT_MEDIUM)
+                        .color(theme::TEXT_PRIMARY),
+                    text(
+                        app.available_update
+                            .as_ref()
+                            .map(|u| format!("发现新版本 {}，可点击右侧前往下载", u.latest_tag))
+                            .unwrap_or_else(|| "通过 GitHub Releases 自动检测 macOS / Windows 发行版".into())
+                    )
+                    .size(11.5)
+                    .color(if app.available_update.is_some() {
+                        theme::ACCENT_GREEN
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                if let Some(upd) = &app.available_update {
+                    let target = upd.asset_url.clone().unwrap_or_else(|| upd.html_url.clone());
+                    Element::from(
+                        button(
+                            row![
+                                icons::icon(icons::DOWNLOAD, 12.5, Color::WHITE),
+                                text(format!("下载 {}", upd.latest_tag))
+                                    .size(12)
+                                    .font(theme::FONT_MEDIUM),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 13])
+                        .style(theme::primary_button)
+                        .on_press(Message::OpenUpdateDownload(target)),
+                    )
+                } else {
+                    let label = if app.checking_update {
+                        "检查中..."
+                    } else {
+                        "立即检查更新"
+                    };
+                    let mut btn = button(
+                        row![
+                            icons::icon(icons::REFRESH, 12.5, theme::TEXT_SECONDARY),
+                            text(label).size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 13])
+                    .style(theme::secondary_button);
+                    if !app.checking_update {
+                        btn = btn.on_press(Message::CheckForUpdatesManual);
+                    }
+                    btn.into()
+                },
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         ]
         .spacing(12),
         rule::horizontal(1).style(theme::rule_style),
