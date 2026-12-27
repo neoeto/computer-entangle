@@ -3,10 +3,12 @@ import { attachCanvasInput, detectBrowserOs } from "./input";
 import {
   EntangleWebSession,
   checkDeviceOnline,
+  fetchLanDirectInfo,
   formatDeviceIdInput,
   isValidDeviceId,
   normalizeWorkerHttpUrl,
   type DisplayInfo,
+  type LanDirectInfo,
   type QualityPreset,
 } from "./session";
 
@@ -52,6 +54,8 @@ class EntangleWebApp {
   private authToken: string;
   private targetDeviceId = "";
   private pinOrPassword = "";
+  private lanDirectInfo: LanDirectInfo | null = null;
+  private connectMode: "lan" | "wan" = "wan";
   private showAdvanced = false;
   private connecting = false;
   private connectPhase = "";
@@ -89,6 +93,20 @@ class EntangleWebApp {
       this.targetDeviceId = recent[0].deviceId;
     }
     this.renderConnectView();
+    void this.detectLanDirectHost();
+  }
+
+  private async detectLanDirectHost(): Promise<void> {
+    const info = await fetchLanDirectInfo();
+    if (!info) return;
+    this.lanDirectInfo = info;
+    this.connectMode = "lan";
+    this.onlineBadge = info.host_enabled
+      ? { state: "online", text: "局域网直连就绪" }
+      : { state: "offline", text: "被控端已暂停接入" };
+    if (!this.connecting && !this.detachInput) {
+      this.renderConnectView();
+    }
   }
 
   private renderConnectView(): void {
@@ -123,6 +141,82 @@ class EntangleWebApp {
           ? "status-chip offline"
           : "status-chip";
 
+    const isLanMode = this.connectMode === "lan" && this.lanDirectInfo !== null;
+    const lanInfo = this.lanDirectInfo;
+
+    const modeSwitcherHtml = lanInfo
+      ? `
+      <div class="input-row" style="background: var(--bg-base); padding: 4px; border-radius: 10px; border: 1px solid var(--border-subtle);">
+        <button type="button" class="btn ${isLanMode ? "btn-primary" : "btn-secondary"}" style="flex:1; padding: 7px 10px; font-size: 12.5px;" id="mode-lan">局域网直连</button>
+        <button type="button" class="btn ${!isLanMode ? "btn-primary" : "btn-secondary"}" style="flex:1; padding: 7px 10px; font-size: 12.5px;" id="mode-wan">公网信令模式</button>
+      </div>`
+      : "";
+
+    const targetSectionHtml = isLanMode && lanInfo
+      ? `
+      <div class="advanced-box" style="gap: 6px;">
+        <div style="font-size: 11.5px; color: var(--text-muted);">当前直连局域网主机（零中继 · 内网低延迟）</div>
+        <div style="font-size: 15px; font-weight: 650; color: var(--text-primary);">${escapeHtml(lanInfo.device_name)}</div>
+        <div style="font-size: 12px; font-family: var(--font-mono); color: var(--accent);">${escapeHtml(lanInfo.device_id)} · ${escapeHtml(lanInfo.os)}</div>
+      </div>`
+      : `
+      <div class="field">
+        <div class="field-label-row">
+          <label for="device-id">目标设备码</label>
+        </div>
+        <div class="input-row">
+          <input
+            id="device-id"
+            class="input mono"
+            type="text"
+            placeholder="ENT-482-917-305"
+            autocomplete="off"
+            value="${escapeHtml(this.targetDeviceId)}"
+            ${this.connecting ? "disabled" : ""}
+          />
+          <button type="button" class="btn btn-secondary" id="check-online-btn" ${this.connecting ? "disabled" : ""}>
+            检测在线
+          </button>
+        </div>
+      </div>`;
+
+    const wanAdvancedHtml = isLanMode
+      ? ""
+      : `
+      <button type="button" class="advanced-toggle" id="toggle-advanced">
+        ${this.showAdvanced ? "▾ 隐藏信令服务器设置" : "▸ 信令服务器与访问令牌设置"}
+      </button>
+
+      ${
+        this.showAdvanced
+          ? `
+        <div class="advanced-box">
+          <div class="field">
+            <label for="server-url">Cloudflare Worker 信令地址</label>
+            <input
+              id="server-url"
+              class="input"
+              type="url"
+              placeholder="https://computer-entangle-signaling.xxx.workers.dev"
+              value="${escapeHtml(this.serverUrl)}"
+              ${this.connecting ? "disabled" : ""}
+            />
+          </div>
+          <div class="field">
+            <label for="auth-token">信令访问令牌（SIGNALING_TOKEN，可选）</label>
+            <input
+              id="auth-token"
+              class="input mono"
+              type="password"
+              placeholder="未配置可留空"
+              value="${escapeHtml(this.authToken)}"
+              ${this.connecting ? "disabled" : ""}
+            />
+          </div>
+        </div>`
+          : ""
+      }`;
+
     this.root.innerHTML = `
       <div class="connect-shell">
         <div class="connect-layout">
@@ -142,46 +236,32 @@ class EntangleWebApp {
               </div>
             </div>
 
-            <h1 class="hero-headline">打开浏览器，即刻安全操控你的远程桌面</h1>
+            <h1 class="hero-headline">${isLanMode ? "局域网直连，打开浏览器即刻低延迟远控" : "打开浏览器，即刻安全操控你的远程桌面"}</h1>
             <p class="hero-desc">
-              无需安装任何客户端。通过现有 Cloudflare Workers 信令与加密中继，
-              端到端加密直连你的 macOS / Windows 主机，硬件级 WebCodecs 流畅解码渲染。
+              ${
+                isLanMode
+                  ? "当前已直连本局域网被控端内置 HTTPS/WSS 服务，视频与输入全程走内网链路、零公网中继，依然保持端到端加密与硬件级 WebCodecs 解码。"
+                  : "无需安装任何客户端。通过现有 Cloudflare Workers 信令与加密中继，端到端加密直连你的 macOS / Windows 主机，硬件级 WebCodecs 流畅解码渲染。"
+              }
             </p>
 
             <div class="security-pills">
               <span class="pill"><span class="pill-dot"></span>ECDH P-256 + AES-256-GCM</span>
               <span class="pill">Ed25519 主机签名验真</span>
-              <span class="pill">WebCodecs H.264 硬件解码</span>
+              <span class="pill">${isLanMode ? "局域网直连 · 零中继" : "WebCodecs H.264 硬件解码"}</span>
             </div>
 
-            ${recentHtml}
+            ${!isLanMode ? recentHtml : ""}
           </section>
 
           <form class="connect-card" id="connect-form">
             <div class="card-header">
-              <h2 class="card-title">连接远程主机</h2>
+              <h2 class="card-title">${isLanMode ? "局域网 Web 直连" : "连接远程主机"}</h2>
               <span class="${badgeClass}" id="online-badge">${escapeHtml(this.onlineBadge.text)}</span>
             </div>
 
-            <div class="field">
-              <div class="field-label-row">
-                <label for="device-id">目标设备码</label>
-              </div>
-              <div class="input-row">
-                <input
-                  id="device-id"
-                  class="input mono"
-                  type="text"
-                  placeholder="ENT-482-917-305"
-                  autocomplete="off"
-                  value="${escapeHtml(this.targetDeviceId)}"
-                  ${this.connecting ? "disabled" : ""}
-                />
-                <button type="button" class="btn btn-secondary" id="check-online-btn" ${this.connecting ? "disabled" : ""}>
-                  检测在线
-                </button>
-              </div>
-            </div>
+            ${modeSwitcherHtml}
+            ${targetSectionHtml}
 
             <div class="field">
               <label for="pin-input">6 位动态连接码或固定访问密码</label>
@@ -196,45 +276,13 @@ class EntangleWebApp {
               />
             </div>
 
-            <button type="button" class="advanced-toggle" id="toggle-advanced">
-              ${this.showAdvanced ? "▾ 隐藏信令服务器设置" : "▸ 信令服务器与访问令牌设置"}
-            </button>
-
-            ${
-              this.showAdvanced
-                ? `
-              <div class="advanced-box">
-                <div class="field">
-                  <label for="server-url">Cloudflare Worker 信令地址</label>
-                  <input
-                    id="server-url"
-                    class="input"
-                    type="url"
-                    placeholder="https://computer-entangle-signaling.xxx.workers.dev"
-                    value="${escapeHtml(this.serverUrl)}"
-                    ${this.connecting ? "disabled" : ""}
-                  />
-                </div>
-                <div class="field">
-                  <label for="auth-token">信令访问令牌（SIGNALING_TOKEN，可选）</label>
-                  <input
-                    id="auth-token"
-                    class="input mono"
-                    type="password"
-                    placeholder="未配置可留空"
-                    value="${escapeHtml(this.authToken)}"
-                    ${this.connecting ? "disabled" : ""}
-                  />
-                </div>
-              </div>`
-                : ""
-            }
+            ${wanAdvancedHtml}
 
             ${this.connectError ? `<div class="alert alert-error">${escapeHtml(this.connectError)}</div>` : ""}
             ${this.connecting ? `<div class="alert alert-info" id="connect-phase">${escapeHtml(this.connectPhase || "正在建立连接...")}</div>` : ""}
 
             <button type="submit" class="btn btn-primary" ${this.connecting ? "disabled" : ""}>
-              ${this.connecting ? "连接中..." : "发起加密远程控制"}
+              ${this.connecting ? "连接中..." : isLanMode ? "发起局域网加密控制" : "发起加密远程控制"}
             </button>
           </form>
         </div>
@@ -271,6 +319,18 @@ class EntangleWebApp {
 
     advBtn?.addEventListener("click", () => {
       this.showAdvanced = !this.showAdvanced;
+      this.renderConnectView();
+    });
+
+    this.root.querySelector("#mode-lan")?.addEventListener("click", () => {
+      this.connectMode = "lan";
+      this.connectError = "";
+      this.renderConnectView();
+    });
+
+    this.root.querySelector("#mode-wan")?.addEventListener("click", () => {
+      this.connectMode = "wan";
+      this.connectError = "";
       this.renderConnectView();
     });
 
@@ -323,17 +383,20 @@ class EntangleWebApp {
     this.connectPhase = "初始化端到端加密会话...";
     this.renderConnectView();
 
-    // Persist normalized server settings
-    try {
-      const norm = normalizeWorkerHttpUrl(this.serverUrl);
-      this.serverUrl = norm;
-      localStorage.setItem(STORAGE_SERVER_URL, norm);
-      localStorage.setItem(STORAGE_AUTH_TOKEN, this.authToken);
-    } catch {
-      this.connecting = false;
-      this.connectError = "信令服务器 URL 格式无效";
-      this.renderConnectView();
-      return;
+    const isLanMode = this.connectMode === "lan" && this.lanDirectInfo !== null;
+    if (!isLanMode) {
+      // Persist normalized server settings in WAN mode
+      try {
+        const norm = normalizeWorkerHttpUrl(this.serverUrl);
+        this.serverUrl = norm;
+        localStorage.setItem(STORAGE_SERVER_URL, norm);
+        localStorage.setItem(STORAGE_AUTH_TOKEN, this.authToken);
+      } catch {
+        this.connecting = false;
+        this.connectError = "信令服务器 URL 格式无效";
+        this.renderConnectView();
+        return;
+      }
     }
 
     // Create offscreen canvas that will be mounted into the session view upon auth success
@@ -407,14 +470,23 @@ class EntangleWebApp {
     });
 
     try {
-      await session.connect({
-        serverUrl: this.serverUrl,
-        authToken: this.authToken,
-        targetDeviceId: this.targetDeviceId,
-        pinOrPassword: this.pinOrPassword,
-        controllerName: `Web (${detectBrowserOs()})`,
-        canvas,
-      });
+      if (isLanMode && this.lanDirectInfo) {
+        await session.connectLanDirect({
+          expectedHostDeviceId: this.lanDirectInfo.device_id,
+          pinOrPassword: this.pinOrPassword,
+          controllerName: `Web LAN (${detectBrowserOs()})`,
+          canvas,
+        });
+      } else {
+        await session.connect({
+          serverUrl: this.serverUrl,
+          authToken: this.authToken,
+          targetDeviceId: this.targetDeviceId,
+          pinOrPassword: this.pinOrPassword,
+          controllerName: `Web (${detectBrowserOs()})`,
+          canvas,
+        });
+      }
     } catch (err) {
       this.connecting = false;
       this.connectError = err instanceof Error ? err.message : String(err);

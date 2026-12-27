@@ -217,6 +217,7 @@ pub enum Message {
     SettingToggleMinimizeToTray(bool),
     SettingToggleAutoStart(bool),
     SettingToggleAllowPrivacyMode(bool),
+    SettingToggleLanWebEnabled(bool),
     SettingToggleCheckUpdatesOnStartup(bool),
     CheckForUpdatesManual,
     UpdateCheckFinished {

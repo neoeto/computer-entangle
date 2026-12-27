@@ -100,8 +100,16 @@ pub struct AppConfig {
     pub allow_privacy_mode: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub lan_web_enabled: bool,
+    #[serde(default = "default_lan_web_port")]
+    pub lan_web_port: u16,
     #[serde(default)]
     pub wan: WanConfig,
+}
+
+fn default_lan_web_port() -> u16 {
+    DEFAULT_PORT + 1
 }
 
 impl AppConfig {
@@ -292,6 +300,8 @@ impl ConfigStore {
             auto_start: false,
             allow_privacy_mode: true,
             check_updates_on_startup: true,
+            lan_web_enabled: true,
+            lan_web_port: default_lan_web_port(),
             wan: WanConfig {
                 enabled: false,
                 signaling_url: String::new(),

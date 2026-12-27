@@ -1,7 +1,11 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use ed25519_dalek::pkcs8::EncodePrivateKey;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
+    SanType,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -89,6 +93,58 @@ pub fn build_server_tls_config(
 
     config.alpn_protocols = vec![ENTANGLE_ALPN.to_vec()];
     Ok(config)
+}
+
+/// Build a browser-compatible self-signed HTTPS/WSS `rustls::ServerConfig` for direct LAN Web access.
+///
+/// Uses ECDSA P-256 (universally supported by Chrome, Safari, Edge, and Firefox TLS stacks) with
+/// Subject Alternative Names covering `localhost`, loopback, and all local LAN IP addresses.
+pub fn build_lan_https_tls_config(
+    device_name: &str,
+    lan_ips: &[IpAddr],
+) -> Result<Arc<rustls::ServerConfig>, IdentityError> {
+    let provider = default_crypto_provider();
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| IdentityError::Cert(format!("ecdsa p256 keygen failed: {e}")))?;
+
+    let mut params = CertificateParams::new(vec!["localhost".to_string()])
+        .map_err(|e| IdentityError::Cert(format!("lan https cert params failed: {e}")))?;
+
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    for ip in lan_ips {
+        if !ip.is_loopback() {
+            params.subject_alt_names.push(SanType::IpAddress(*ip));
+        }
+    }
+
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        format!("Computer Entangle LAN ({})", device_name.trim()),
+    );
+    params.distinguished_name = dn;
+
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| IdentityError::Cert(format!("lan https self-sign failed: {e}")))?;
+
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| IdentityError::Tls(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| IdentityError::Tls(e.to_string()))?;
+
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
 }
 
 /// Build a `rustls::ClientConfig` presenting our Ed25519 cert and validating the peer's Ed25519 cert.
@@ -242,5 +298,15 @@ mod tests {
         let tls_id = generate_self_signed_cert(&id).unwrap();
         let extracted = extract_ed25519_pubkey(tls_id.cert_der.as_ref()).unwrap();
         assert_eq!(extracted, id.public_key_bytes());
+    }
+
+    #[test]
+    fn lan_https_tls_config_builds_with_lan_ip_sans() {
+        let cfg = build_lan_https_tls_config(
+            "Test Mac",
+            &[IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))],
+        )
+        .unwrap();
+        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 }

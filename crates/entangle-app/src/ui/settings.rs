@@ -85,6 +85,12 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 Message::SettingToggleAllowPrivacyMode,
             ),
             toggle_row(
+                "开启局域网 Web 直连（浏览器免安装访问）",
+                "在本机启动内置 HTTPS/WSS 服务（默认端口 29481），同局域网浏览器打开即可端到端加密直连，无需公网中继",
+                app.config.lan_web_enabled,
+                Message::SettingToggleLanWebEnabled,
+            ),
+            toggle_row(
                 "启动时自动检查新版本",
                 "静默查询 GitHub Releases 最新发行版并在有更新时温和提示",
                 app.config.check_updates_on_startup,

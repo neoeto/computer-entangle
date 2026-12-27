@@ -8,6 +8,7 @@ import {
   randomBytes,
 } from "../src/crypto";
 import { isSupportedW3cKeyCode, mapClientCoordsToNormalized, mapMouseButton } from "../src/input";
+import { buildLanDirectWsUrl } from "../src/session";
 import { VideoChunkAssembler, parseH264CodecFromAnnexB } from "../src/video";
 
 describe("web-client E2EE crypto (entangle-web-v1)", () => {
@@ -110,5 +111,14 @@ describe("web-client input mapping", () => {
     expect(isSupportedW3cKeyCode("KeyA")).toBe(true);
     expect(isSupportedW3cKeyCode("MetaLeft")).toBe(true);
     expect(isSupportedW3cKeyCode("UnknownKey")).toBe(false);
+  });
+
+  it("builds LAN direct WebSocket URLs matching page protocol", () => {
+    expect(buildLanDirectWsUrl("https://192.168.1.25:29481")).toBe(
+      "wss://192.168.1.25:29481/lan-ws",
+    );
+    expect(buildLanDirectWsUrl("http://127.0.0.1:29481")).toBe(
+      "ws://127.0.0.1:29481/lan-ws",
+    );
   });
 });

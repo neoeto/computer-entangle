@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod host;
+pub mod lan_web;
 pub mod permissions;
 pub mod web_bridge;
 

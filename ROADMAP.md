@@ -166,7 +166,7 @@
 - **开发任务**：
   - [x] 在 `server/cloudflare-signaling` 与 `entangle-core::web_bridge` 之间补齐面向浏览器 WebSocket 通道的端到端加密桥接协议（ECDH P-256 + Ed25519 主机签名验真 + HKDF-SHA-256 + AES-256-GCM + 绑定会话导出密钥的 PBKDF2-HMAC-SHA256 PIN 校验，中继服务器始终零明文可见）。
   - [x] 基于 Vite + TypeScript + `WebCodecs`（H.264 硬件解码 + 动态 SPS 编解码协商 + 分片重组）+ `Canvas 2D` 构建零运行时依赖的暗色极简 Web 主控端 `web-client/`。
-  - [x] 支持跨系统键鼠/触控板/IME 输入、快捷组合键、多显示器切换、画质档位切换、只读观摩、原画截屏、双向文本剪贴板与实时遥测 HUD，并通过 `wrangler.jsonc` `assets` 支持由 Cloudflare Workers 一键同域托管。
+  - [x] 支持跨系统键鼠/触控板/IME 输入、快捷组合键、多显示器切换、画质档位切换、只读观摩、原画截屏、双向文本剪贴板与实时遥测 HUD，同时支持 Cloudflare Workers 一键同域托管及被控端内置 HTTPS/WSS **局域网直连免安装访问**（默认 `https://<局域网IP>:29481`）。
 - **验收标准**：通过浏览器访问 Web 主控端，输入在线被控端设备码与 6 位连接码（或固定密码），端到端加密握手成功后流畅渲染远端桌面并可实时键鼠操作。
 
 ### 4.3 「纯文件传输」免画面直连 & 轻量远程终端

@@ -339,6 +339,72 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
     ]
     .spacing(12);
 
+    // Built-in LAN Direct Web Client URL card
+    if app.config.lan_web_enabled
+        && let Some(primary_web_url) = app.host.lan_web_urls().into_iter().next()
+    {
+        let web_copied = app.is_copied("lan_web_url");
+        let copy_web_btn = if web_copied {
+            button(
+                row![
+                    text("已复制").size(11.5).font(theme::FONT_MEDIUM),
+                    icons::icon(icons::CHECK, 12.5, theme::ACCENT_GREEN),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 9])
+            .style(theme::success_soft_button)
+            .on_press(Message::CopyText {
+                value: primary_web_url.clone(),
+                tag: "lan_web_url",
+                label: "局域网 Web 地址",
+            })
+        } else {
+            button(
+                row![
+                    icons::icon(icons::COPY, 12.0, theme::TEXT_SECONDARY),
+                    text("复制").size(11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 9])
+            .style(theme::secondary_button)
+            .on_press(Message::CopyText {
+                value: primary_web_url.clone(),
+                tag: "lan_web_url",
+                label: "局域网 Web 地址",
+            })
+        };
+
+        col = col.push(
+            container(
+                column![
+                    row![
+                        icons::icon(icons::GLOBE, 12.5, theme::ACCENT_SKY),
+                        text("局域网 Web 直连").size(11.5).color(theme::TEXT_MUTED),
+                        Space::new().width(Length::Fill),
+                        copy_web_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(primary_web_url)
+                        .size(12)
+                        .font(theme::FONT_MONO)
+                        .color(theme::ACCENT_SKY),
+                    text("同局域网浏览器访问，首次请信任本地 HTTPS 证书")
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(5),
+            )
+            .padding(11)
+            .width(Length::Fill)
+            .style(theme::inset_well_container),
+        );
+    }
+
     // Active incoming controller alert (uses 12px alert_card_container, not pill badge)
     if let Some(ctrl) = &app.active_controller {
         col = col.push(

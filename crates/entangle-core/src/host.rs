@@ -97,6 +97,9 @@ pub struct HostServiceHandle {
     state: Arc<SharedHostState>,
     events_tx: broadcast::Sender<HostEvent>,
     transport: QuicTransport,
+    capturer: Arc<dyn ScreenCapturer>,
+    enable_native_input: bool,
+    lan_web_server: Arc<RwLock<Option<crate::lan_web::LanWebServerHandle>>>,
 }
 
 impl HostServiceHandle {
@@ -111,6 +114,14 @@ impl HostServiceHandle {
         let (events_tx, _) = broadcast::channel(64);
         let initial_pin = generate_six_digit_pin();
         let host_enabled = AtomicBool::new(config.host_enabled);
+        let initial_lan_web_enabled = config.lan_web_enabled;
+        let initial_lan_web_port = if transport.local_addr().port() != entangle_proto::DEFAULT_PORT
+            && config.lan_web_port == entangle_proto::DEFAULT_PORT + 1
+        {
+            transport.local_addr().port().saturating_add(1)
+        } else {
+            config.lan_web_port
+        };
 
         let state = Arc::new(SharedHostState {
             config: RwLock::new(config),
@@ -163,7 +174,7 @@ impl HostServiceHandle {
         let web_transport = transport.clone();
         let web_state = state.clone();
         let web_events = events_tx.clone();
-        let web_capturer = capturer;
+        let web_capturer = capturer.clone();
         tokio::spawn(async move {
             while let Some(incoming) = web_transport.accept_web_session().await {
                 if !web_state.host_enabled.load(Ordering::Relaxed) {
@@ -188,10 +199,31 @@ impl HostServiceHandle {
             }
         });
 
+        let initial_srv = if initial_lan_web_enabled {
+            match crate::lan_web::LanWebServerHandle::start(
+                initial_lan_web_port,
+                state.clone(),
+                events_tx.clone(),
+                capturer.clone(),
+                enable_native_input,
+            ) {
+                Ok(srv) => Some(srv),
+                Err(e) => {
+                    tracing::warn!("failed to start LAN direct web server: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             state,
             events_tx,
             transport,
+            capturer,
+            enable_native_input,
+            lan_web_server: Arc::new(RwLock::new(initial_srv)),
         }
     }
 
@@ -201,6 +233,54 @@ impl HostServiceHandle {
 
     pub fn local_port(&self) -> u16 {
         self.transport.local_addr().port()
+    }
+
+    /// TCP port of the built-in LAN Direct HTTPS/WSS Web server (when enabled & running).
+    pub fn lan_web_port(&self) -> Option<u16> {
+        self.lan_web_server.read().as_ref().map(|s| s.local_port())
+    }
+
+    /// Browser-ready `https://<LAN_IP>:<port>` URLs for direct LAN Web access.
+    pub fn lan_web_urls(&self) -> Vec<String> {
+        self.lan_web_server
+            .read()
+            .as_ref()
+            .map(|s| s.access_urls())
+            .unwrap_or_default()
+    }
+
+    /// Enable or disable the built-in LAN Direct HTTPS/WSS Web server dynamically.
+    pub fn set_lan_web_enabled(&self, enabled: bool) {
+        let preferred_port = {
+            let mut cfg = self.state.config.write();
+            cfg.lan_web_enabled = enabled;
+            let _ = self.state.store.save(&cfg);
+            if self.transport.local_addr().port() != entangle_proto::DEFAULT_PORT
+                && cfg.lan_web_port == entangle_proto::DEFAULT_PORT + 1
+            {
+                self.transport.local_addr().port().saturating_add(1)
+            } else {
+                cfg.lan_web_port
+            }
+        };
+
+        let mut slot = self.lan_web_server.write();
+        if enabled {
+            if slot.is_none() {
+                match crate::lan_web::LanWebServerHandle::start(
+                    preferred_port,
+                    self.state.clone(),
+                    self.events_tx.clone(),
+                    self.capturer.clone(),
+                    self.enable_native_input,
+                ) {
+                    Ok(srv) => *slot = Some(srv),
+                    Err(e) => tracing::warn!("failed to start LAN direct web server: {e}"),
+                }
+            }
+        } else if let Some(prev) = slot.take() {
+            prev.stop();
+        }
     }
 
     pub fn current_pin(&self) -> String {
@@ -1613,9 +1693,7 @@ impl ResilientVideoEncoder {
             }
         }
 
-        let Some(enc) = self.encoder.as_mut() else {
-            return None;
-        };
+        let enc = self.encoder.as_mut()?;
         enc.set_bitrate_kbps(bitrate_kbps);
         let is_hw = enc.is_hardware();
         let backend = enc.backend_name();

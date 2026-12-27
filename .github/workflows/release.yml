@@ -32,6 +32,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build embedded Web Client (web-client/dist)
+        run: npm --prefix web-client ci && npm --prefix web-client run build
       - name: Import macOS code-signing certificate (if configured)
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
@@ -139,6 +144,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build embedded Web Client (web-client/dist)
+        shell: pwsh
+        run: |
+          npm --prefix web-client ci
+          npm --prefix web-client run build
       - name: Sync version from tag & package Windows ZIP
         shell: pwsh
         run: |

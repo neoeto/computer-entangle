@@ -367,6 +367,7 @@ enum WebHostControl {
 
 /// Split an Annex-B encoded video frame into one or more inner `[0x02][26B hdr][chunk]` payloads
 /// sized to stay well below Cloudflare Durable Objects' 1 MiB WebSocket frame limit.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_web_video_chunks(
     display_id: u32,
     codec: VideoCodecKind,
@@ -950,7 +951,7 @@ where
             let Some(enc) = encoder.as_mut() else {
                 continue;
             };
-            let _ = enc.set_bitrate_kbps(bitrate);
+            enc.set_bitrate_kbps(bitrate);
 
             let pkt: Option<EncodedPacket> = match enc.encode_rgba(&scaled, out_w, out_h, kf_req) {
                 Ok(p) if !p.data.is_empty() => {

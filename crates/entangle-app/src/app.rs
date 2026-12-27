@@ -2443,6 +2443,21 @@ impl EntangleApp {
                 self.persist_config();
                 Task::none()
             }
+            Message::SettingToggleLanWebEnabled(v) => {
+                self.config.lan_web_enabled = v;
+                self.host.set_lan_web_enabled(v);
+                self.persist_config();
+                if v {
+                    if let Some(url) = self.host.lan_web_urls().into_iter().next() {
+                        self.set_status_banner(format!("已开启局域网 Web 直连：{url}"));
+                    } else {
+                        self.set_status_banner("已开启局域网 Web 直连服务");
+                    }
+                } else {
+                    self.set_status_banner("已关闭局域网 Web 直连服务");
+                }
+                Task::none()
+            }
             Message::SettingToggleCheckUpdatesOnStartup(v) => {
                 self.config.check_updates_on_startup = v;
                 self.persist_config();

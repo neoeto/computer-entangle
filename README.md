@@ -24,7 +24,7 @@
 - **公网远程控制（Cloudflare Workers 信令 + P2P 打洞 + 加密中继）与 Web 免安装主控端**：
   - `server/cloudflare-signaling`：基于 Cloudflare Workers + Durable Objects（WebSocket Hibernation API）的信令与 443 端口 WSS 加密中继服务器，支持通过 Workers Assets 同域托管 `web-client/`
   - `entangle-transport::wan`：纯 Rust RFC 5389 STUN 客户端 + `MagicUdpSocket`（`quinn::AsyncUdpSocket`），在公网下并发尝试 UDP NAT 打洞（`ENTP`/`ENTA`）与 Cloudflare WSS 加密中继，打洞成功后会话内无感切换为 `公网 P2P` 直连，端到端 TLS 1.3 始终终止在两端电脑之间
-  - `web-client/` + `entangle-core::web_bridge`：零运行时依赖的浏览器免安装主控端，基于 Web Crypto API（ECDH P-256 + Ed25519 主机验真 + HKDF-SHA-256 + AES-256-GCM + PBKDF2 绑定凭证）与 `WebCodecs` H.264 硬件解码，打开浏览器即可安全操控在线主机
+  - `web-client/` + `entangle-core::web_bridge` + `entangle-core::lan_web`：零运行时依赖的浏览器免安装主控端，支持**公网 Cloudflare 同域访问**与**局域网内置 HTTPS/WSS 直连**（默认 `https://<局域网IP>:29481`，无需部署 Cloudflare、零公网流量），均采用 Web Crypto API（ECDH P-256 + Ed25519 主机验真 + HKDF-SHA-256 + AES-256-GCM + PBKDF2 绑定凭证）与 `WebCodecs` H.264 硬件解码
 
 ## 快速运行
 

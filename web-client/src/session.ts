@@ -52,6 +52,22 @@ export interface SessionConnectOptions {
   canvas: HTMLCanvasElement;
 }
 
+export interface LanDirectInfo {
+  mode: "lan_direct";
+  device_id: string;
+  device_name: string;
+  os: string;
+  host_enabled: boolean;
+}
+
+export interface LanDirectConnectOptions {
+  expectedHostDeviceId: string;
+  pinOrPassword: string;
+  controllerName: string;
+  canvas: HTMLCanvasElement;
+  originUrl?: string;
+}
+
 export interface SessionEvents {
   onPhaseChange: (phase: string) => void;
   onConnected: (info: {
@@ -126,6 +142,41 @@ export function formatDeviceIdInput(raw: string): string {
 
 export function isValidDeviceId(id: string): boolean {
   return /^ENT-\d{3}-\d{3}-\d{3}$/.test(id.trim().toUpperCase());
+}
+
+export function buildLanDirectWsUrl(originUrl?: string): string {
+  const base = originUrl ?? window.location.origin;
+  const url = new URL(base);
+  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
+  url.pathname = "/lan-ws";
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
+export async function fetchLanDirectInfo(originUrl?: string): Promise<LanDirectInfo | null> {
+  const base = (originUrl ?? window.location.origin).replace(/\/$/, "");
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 2_500);
+  try {
+    const resp = await fetch(`${base}/api/lan-info`, { signal: controller.signal });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as Partial<LanDirectInfo>;
+    if (data.mode === "lan_direct" && typeof data.device_id === "string") {
+      return {
+        mode: "lan_direct",
+        device_id: data.device_id,
+        device_name: data.device_name ?? "局域网主机",
+        os: data.os ?? "other",
+        host_enabled: Boolean(data.host_enabled),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function checkDeviceOnline(
@@ -227,7 +278,35 @@ export class EntangleWebSession {
     if (this.closed) return;
 
     this.events.onPhaseChange("正在建立端到端加密通道...");
-    await this.openEncryptedRelaySession(answer.relayUrl, answer.relayToken, opts, targetId);
+    await this.openEncryptedRelaySession(
+      answer.relayUrl,
+      answer.relayToken,
+      opts.pinOrPassword,
+      opts.controllerName,
+      targetId,
+    );
+  }
+
+  /**
+   * Connect directly to a Host's built-in LAN HTTPS/WSS server (`/lan-ws`) with zero cloud relay.
+   */
+  async connectLanDirect(opts: LanDirectConnectOptions): Promise<void> {
+    if (!WebCodecsVideoRenderer.isSupported()) {
+      throw new Error("当前浏览器不支持 WebCodecs API，请使用最新版 Chrome、Edge 或 Safari 16.4+");
+    }
+    if (!opts.pinOrPassword.trim()) {
+      throw new Error("请输入 6 位动态连接码或固定访问密码");
+    }
+
+    this.events.onPhaseChange("正在建立局域网端到端加密直连...");
+    const wsUrl = buildLanDirectWsUrl(opts.originUrl);
+    await this.openEncryptedRelaySession(
+      wsUrl,
+      null,
+      opts.pinOrPassword,
+      opts.controllerName,
+      opts.expectedHostDeviceId,
+    );
   }
 
   private negotiateRelayViaSignaling(
@@ -307,13 +386,16 @@ export class EntangleWebSession {
 
   private async openEncryptedRelaySession(
     relayUrl: string,
-    relayToken: string,
-    opts: SessionConnectOptions,
+    relayToken: string | null,
+    pinOrPassword: string,
+    controllerName: string,
     expectedHostDeviceId: string,
   ): Promise<void> {
     const fullUrl = new URL(relayUrl);
-    fullUrl.searchParams.set("role", "controller");
-    fullUrl.searchParams.set("token", relayToken);
+    if (relayToken !== null) {
+      fullUrl.searchParams.set("role", "controller");
+      fullUrl.searchParams.set("token", relayToken);
+    }
 
     const ecdh = await generateEcdhKeyPair();
     const clientNonce = randomBytes(32);
@@ -346,7 +428,7 @@ export class EntangleWebSession {
             protocol: WEB_PROTOCOL_VERSION,
             client_ecdh_pub: toBase64(ecdh.publicKeyRaw),
             client_nonce: toBase64(clientNonce),
-            device_name: opts.controllerName || "Web 浏览器",
+            device_name: controllerName || "Web 浏览器",
             os: detectBrowserOs(),
           }),
         );
@@ -434,7 +516,7 @@ export class EntangleWebSession {
               );
 
               const proof = await computeWebPinProof(
-                opts.pinOrPassword.trim(),
+                pinOrPassword.trim(),
                 salt,
                 this.cipher.authExporter,
               );
