@@ -194,4 +194,16 @@ pub enum ControlMessage {
     SubscribeDisplays {
         display_ids: Vec<u32>,
     },
+
+    // Appended for postcard compatibility. Only exchanged on protocol v2 sessions.
+    ViewerRefreshRate {
+        max_fps: u8,
+    },
+    ViewerVideoHealth {
+        hardware_decoding: bool,
+        overloaded: bool,
+    },
+    VideoFrameRate {
+        target_fps: u8,
+    },
 }

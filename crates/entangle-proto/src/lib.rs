@@ -13,7 +13,8 @@ pub use input::*;
 pub use media::*;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
+pub const LEGACY_PROTOCOL_VERSION: u16 = 1;
 
 /// Default UDP port for QUIC listener in LAN mode.
 pub const DEFAULT_PORT: u16 = 29480;

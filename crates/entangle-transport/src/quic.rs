@@ -267,6 +267,30 @@ impl TransportSession {
         self.router.route_kind_for(self.conn.remote_address())
     }
 
+    /// Conservative test for a direct local link. `LanDirect` alone also covers
+    /// direct connections to publicly routed addresses.
+    pub fn local_direct_peer(&self) -> Option<SocketAddr> {
+        let remote = self.conn.remote_address();
+        if self.router.route_kind_for(remote) != TransportRouteKind::LanDirect {
+            return None;
+        }
+        let local = self.conn.local_ip().map(normalize_ip);
+        let scope = match remote {
+            SocketAddr::V6(addr) => addr.scope_id(),
+            _ => 0,
+        };
+        let peer = normalize_ip(remote.ip());
+        if_addrs::get_if_addrs()
+            .is_ok_and(|interfaces| {
+                interfaces.iter().any(|iface| {
+                    local.is_none_or(|local| local == iface.ip())
+                        && (scope == 0 || iface.index == Some(scope))
+                        && on_local_subnet(peer, &iface.addr)
+                })
+            })
+            .then_some(remote)
+    }
+
     /// Extract the verified Ed25519 public key from the peer's mTLS certificate.
     pub fn peer_public_key(&self) -> Result<[u8; 32], TransportError> {
         let identity = self
@@ -398,9 +422,54 @@ impl TransportSession {
     }
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        ip => ip,
+    }
+}
+
+fn on_local_subnet(peer: IpAddr, local: &if_addrs::IfAddr) -> bool {
+    match (peer, local) {
+        (IpAddr::V4(peer), if_addrs::IfAddr::V4(local)) => {
+            (peer.is_private() && local.ip.is_private()
+                || peer.is_link_local() && local.ip.is_link_local())
+                && local.prefixlen > 0
+                && u32::from(peer) & u32::from(local.netmask)
+                    == u32::from(local.ip) & u32::from(local.netmask)
+        }
+        (IpAddr::V6(peer), if_addrs::IfAddr::V6(local)) => {
+            (peer.is_unique_local() && local.ip.is_unique_local()
+                || peer.is_unicast_link_local() && local.ip.is_unicast_link_local())
+                && local.prefixlen > 0
+                && u128::from(peer) & u128::from(local.netmask)
+                    == u128::from(local.ip) & u128::from(local.netmask)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_refresh_requires_an_on_link_private_peer() {
+        let local = if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+            ip: Ipv4Addr::new(192, 168, 2, 10),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            prefixlen: 24,
+            broadcast: None,
+        });
+        assert!(on_local_subnet("192.168.2.20".parse().unwrap(), &local));
+        assert!(!on_local_subnet("192.168.3.20".parse().unwrap(), &local));
+        assert!(!on_local_subnet("8.8.8.8".parse().unwrap(), &local));
+        assert!(!on_local_subnet("127.0.0.1".parse().unwrap(), &local));
+        assert_eq!(
+            normalize_ip("::ffff:192.168.2.20".parse().unwrap()),
+            "192.168.2.20".parse::<IpAddr>().unwrap()
+        );
+    }
     use entangle_proto::{
         AudioCodecKind, AudioDatagramHeader, ControlMessage, MAX_CONTROL_FRAME_BYTES,
         VideoCodecKind, write_framed,

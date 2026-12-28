@@ -126,19 +126,32 @@ impl AbrController {
     /// Update bitrate/FPS/scale target based on periodic (e.g. 1 Hz) QUIC connection telemetry.
     /// Returns `Some(new_target)` when an adjustment should be pushed to the encoder.
     pub fn update(&mut self, metrics: &ConnectionMetrics) -> Option<StreamTarget> {
+        self.update_for_session(metrics, false)
+    }
+
+    /// Keep congestion protection available to Ultra on high-refresh sessions.
+    pub fn update_for_session(
+        &mut self,
+        metrics: &ConnectionMetrics,
+        protect_ultra: bool,
+    ) -> Option<StreamTarget> {
         let delta_lost = metrics.lost_packets.saturating_sub(self.last_lost_packets);
         let delta_cong = metrics
             .congestion_events
             .saturating_sub(self.last_congestion_events);
-        self.last_lost_packets = metrics.lost_packets;
-        self.last_congestion_events = metrics.congestion_events;
+        self.observe_network(metrics);
 
-        if self.preset != QualityPreset::Auto {
+        let protect_ultra = protect_ultra && self.preset == QualityPreset::Ultra;
+        if self.preset != QualityPreset::Auto && !protect_ultra {
             return None;
         }
 
         let prev = self.current;
-        let max_br = Self::max_bitrate_for_pixels(self.source_pixels);
+        let max_br = if protect_ultra {
+            Self::initial_for_preset(self.preset, self.source_pixels).bitrate_kbps
+        } else {
+            Self::max_bitrate_for_pixels(self.source_pixels)
+        };
 
         // Severe sustained congestion -> drop bitrate & FPS first; only drop resolution as last resort.
         if metrics.rtt_ms > 180.0 || delta_lost >= 25 || delta_cong >= 4 {
@@ -183,11 +196,79 @@ impl AbrController {
             None
         }
     }
+
+    /// Consume counters while the high-refresh controller is stepping down first.
+    pub fn observe_network(&mut self, metrics: &ConnectionMetrics) {
+        self.last_lost_packets = metrics.lost_packets;
+        self.last_congestion_events = metrics.congestion_events;
+    }
+}
+
+/// Session-local high-refresh headroom. A downgrade takes one pressured sample,
+/// while an upgrade needs consecutive clean samples.
+pub struct HighRefresh {
+    fps: u8,
+    clean_ticks: u8,
+}
+
+impl Default for HighRefresh {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            clean_ticks: 0,
+        }
+    }
+}
+
+impl HighRefresh {
+    pub fn fps(&self) -> u8 {
+        self.fps
+    }
+
+    pub fn limit(&mut self, ceiling: u8) {
+        if ceiling < 90 || self.fps > ceiling {
+            self.fps = if ceiling >= 90 { 90 } else { 60 };
+            self.clean_ticks = 0;
+        }
+    }
+
+    pub fn update(&mut self, ceiling: u8, pressured: bool) {
+        self.limit(ceiling);
+        if pressured {
+            self.fps = if self.fps == 120 { 90 } else { 60 };
+            self.clean_ticks = 0;
+        } else if self.fps < ceiling {
+            self.clean_ticks += 1;
+            if self.clean_ticks >= 3 {
+                self.fps = if self.fps == 60 { 90 } else { 120 };
+                self.clean_ticks = 0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_refresh_steps_up_slowly_and_backs_off_promptly() {
+        let mut rate = HighRefresh::default();
+        for expected in [60, 60, 90, 90, 90, 120] {
+            rate.update(120, false);
+            assert_eq!(rate.fps(), expected);
+        }
+        rate.update(120, true);
+        assert_eq!(rate.fps(), 90);
+        rate.update(120, true);
+        assert_eq!(rate.fps(), 60);
+        for _ in 0..3 {
+            rate.update(120, false);
+        }
+        assert_eq!(rate.fps(), 90);
+        rate.limit(60);
+        assert_eq!(rate.fps(), 60);
+    }
 
     #[test]
     fn abr_scales_bitrate_with_resolution() {

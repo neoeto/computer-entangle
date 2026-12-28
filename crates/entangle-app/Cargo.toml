@@ -23,6 +23,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
 iced = { version = "0.14", features = ["wgpu", "tokio", "advanced", "image", "svg"] }
+raw-window-handle = "0.6"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 arboard = "3.7"
@@ -33,7 +34,10 @@ tray-icon = { version = "0.27", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSData"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"

@@ -8,6 +8,7 @@ mod renderer;
 mod tray;
 mod ui;
 mod updater;
+mod window_refresh;
 
 use app::{EntangleApp, LaunchArgs};
 

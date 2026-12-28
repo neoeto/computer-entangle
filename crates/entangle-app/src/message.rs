@@ -46,6 +46,11 @@ pub enum Message {
         size: Option<iced::Size>,
         scale_factor: Option<f32>,
     },
+    SessionWindowRefreshRate {
+        window_id: window::Id,
+        session_key: u64,
+        max_fps: u8,
+    },
     FilesWindowOpened {
         window_id: window::Id,
         session_key: u64,

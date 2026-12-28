@@ -1461,7 +1461,14 @@ fn view_telemetry_popover<'a>(
         telemetry_row("往返延迟", format!("{:.1} ms", telemetry.rtt_ms), true, p),
         telemetry_row(
             "帧率 / 码率",
-            format!("{:.0} fps · {:.1} Mbps", telemetry.fps, telemetry.rx_mbps),
+            if let Some(target) = telemetry.target_fps {
+                format!(
+                    "{:.0} / {target} fps · {:.1} Mbps",
+                    telemetry.fps, telemetry.rx_mbps
+                )
+            } else {
+                format!("{:.0} fps · {:.1} Mbps", telemetry.fps, telemetry.rx_mbps)
+            },
             true,
             p,
         ),

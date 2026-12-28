@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use entangle_files::{
@@ -19,9 +19,9 @@ use entangle_media::{
 };
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape, DisplayInfo,
-    FileControlRequest, FileControlResponse, HostCapabilities, InputEvent, MAX_CONTROL_FRAME_BYTES,
-    OsKind, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, VideoCodecKind, read_framed,
-    write_framed,
+    FileControlRequest, FileControlResponse, HostCapabilities, InputEvent, LEGACY_PROTOCOL_VERSION,
+    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode,
+    VideoCodecKind, read_framed, write_framed,
 };
 use entangle_transport::{
     EndpointLocator, QuicTransport, TransportConnector, TransportRouteKind, TransportSession,
@@ -43,6 +43,7 @@ pub type RemoteWalkResult = (Vec<String>, Vec<RemoteWalkEntry>);
 pub struct SessionTelemetry {
     pub rtt_ms: f32,
     pub fps: f32,
+    pub target_fps: Option<u8>,
     pub rx_mbps: f32,
     pub codec_label: String,
     pub is_hardware: bool,
@@ -137,6 +138,9 @@ pub struct ClientSessionHandle {
     pub connect_request: ConnectRequest,
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     ctrl_tx: mpsc::Sender<ControlMessage>,
+    supports_high_refresh: bool,
+    viewer_refresh: Arc<AtomicU8>,
+    active_display: Arc<AtomicU32>,
     frames: Arc<FrameBufferSlot>,
     cursor_tx: watch::Sender<(bool, CursorShape)>,
     telemetry: Arc<RwLock<SessionTelemetry>>,
@@ -158,27 +162,57 @@ impl ClientSessionHandle {
         identity: &DeviceIdentity,
         req: ConnectRequest,
     ) -> Result<Self, CoreError> {
-        let session = transport.connect(&req.locator).await?;
+        let mut version = if matches!(req.locator, EndpointLocator::LanDirect { .. }) {
+            PROTOCOL_VERSION
+        } else {
+            LEGACY_PROTOCOL_VERSION
+        };
+        let (session, mut ctrl_send, mut ctrl_recv, challenge) = loop {
+            let session = transport.connect(&req.locator).await?;
+            let (mut send, mut recv) = session.open_bi_stream(BiStreamKind::Control).await?;
+            write_framed(
+                &mut send,
+                &ControlMessage::AuthHello {
+                    protocol_version: version,
+                    device_id: identity.device_id().as_str().to_string(),
+                    device_name: req.device_name.clone(),
+                    os: OsKind::current(),
+                    public_key: identity.public_key_bytes(),
+                },
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await?;
+            let challenge = match read_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await {
+                Ok(challenge) => challenge,
+                Err(
+                    entangle_proto::ProtoError::UnexpectedEof | entangle_proto::ProtoError::Io(_),
+                ) if version == PROTOCOL_VERSION => {
+                    // An older host can close its QUIC session before its version
+                    // rejection is delivered. Retry once, before sending credentials.
+                    session.close("retry with legacy video controls");
+                    version = LEGACY_PROTOCOL_VERSION;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if version == PROTOCOL_VERSION
+                && let ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: Some(reason),
+                    ..
+                } = &challenge
+                && reason
+                    == &format!("协议版本不兼容 (对端 v{version}, 本机 v{LEGACY_PROTOCOL_VERSION})")
+            {
+                session.close("retry with legacy video controls");
+                version = LEGACY_PROTOCOL_VERSION;
+                continue;
+            }
+            break (session, send, recv, challenge);
+        };
+        let supports_high_refresh = version == PROTOCOL_VERSION;
         let peer_cert_pk = session.peer_public_key()?;
         let tls_exporter = session.tls_exporter_secret()?;
-
-        let (mut ctrl_send, mut ctrl_recv) = session.open_bi_stream(BiStreamKind::Control).await?;
-
-        write_framed(
-            &mut ctrl_send,
-            &ControlMessage::AuthHello {
-                protocol_version: PROTOCOL_VERSION,
-                device_id: identity.device_id().as_str().to_string(),
-                device_name: req.device_name.clone(),
-                os: OsKind::current(),
-                public_key: identity.public_key_bytes(),
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await?;
-
-        let challenge: ControlMessage =
-            read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await?;
         let ControlMessage::AuthChallenge {
             method,
             salt,
@@ -188,6 +222,14 @@ impl ClientSessionHandle {
             host_public_key,
         } = challenge
         else {
+            if let ControlMessage::AuthResult {
+                accepted: false,
+                reason: Some(reason),
+                ..
+            } = challenge
+            {
+                return Err(CoreError::AuthRejected(reason));
+            }
             return Err(CoreError::AuthRejected("unexpected auth challenge".into()));
         };
 
@@ -268,6 +310,8 @@ impl ClientSessionHandle {
             .or_else(|| displays.first())
             .map(|d| d.id)
             .unwrap_or(1);
+        let active_display = Arc::new(AtomicU32::new(primary_display));
+        let viewer_refresh = Arc::new(AtomicU8::new(60));
         let local_codecs = supported_video_codecs();
         let chosen_codec = req
             .preferred_codec
@@ -416,6 +460,7 @@ impl ClientSessionHandle {
         let r_running = running.clone();
         let r_disc = disconnect_kind.clone();
         let r_displays = displays_arc.clone();
+        let r_telemetry = telemetry.clone();
         let r_cb = clipboard.clone();
         let r_cb_enabled = clipboard_enabled.clone();
         let r_cb_notice = clipboard_notice.clone();
@@ -540,6 +585,9 @@ impl ClientSessionHandle {
                         remote_closed = true;
                         break;
                     }
+                    ControlMessage::VideoFrameRate { target_fps } if supports_high_refresh => {
+                        r_telemetry.write().target_fps = Some(target_fps);
+                    }
                     _ => {}
                 }
             }
@@ -553,21 +601,24 @@ impl ClientSessionHandle {
         });
 
         // 4. Pipelined video receiver (async QUIC) -> dedicated blocking decode thread
-        let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<(
-            entangle_proto::VideoFrameHeader,
-            Vec<u8>,
-        )>(4);
+        let (dec_tx, dec_rx) =
+            flume::bounded::<(entangle_proto::VideoFrameHeader, Vec<u8>, Option<Instant>)>(4);
 
         let v_session = session.clone();
         let v_running = running.clone();
         let v_disc = disconnect_kind.clone();
+        let v_viewer_refresh = viewer_refresh.clone();
         tokio::spawn(async move {
             while v_running.load(Ordering::Relaxed) {
                 let Ok((hdr, payload)) = v_session.accept_video_frame().await else {
                     mark_network_lost(&v_disc);
                     break;
                 };
-                if dec_tx.send((hdr, payload)).is_err() {
+                let queued_at = (v_viewer_refresh.load(Ordering::Relaxed) > 60
+                    || tracing::enabled!(target: "entangle_video", tracing::Level::TRACE))
+                .then(Instant::now);
+                // Keep reference frames without stalling async input/audio tasks.
+                if dec_tx.send_async((hdr, payload, queued_at)).await.is_err() {
                     break;
                 }
             }
@@ -580,33 +631,65 @@ impl ClientSessionHandle {
         let d_telemetry = telemetry.clone();
         let d_ctrl_tx = ctrl_tx.clone();
         let d_recorder = recorder.clone();
+        let d_active_display = active_display.clone();
         tokio::task::spawn_blocking(move || {
             let mut decoders: HashMap<u32, (VideoCodecKind, Box<dyn entangle_media::VideoDecoder>)> =
                 HashMap::new();
             let mut frames_in_window: u32 = 0;
             let mut bytes_in_window: u64 = 0;
             let mut window_start = Instant::now();
+            let mut slow_frames = 0u32;
+            let mut measured_frames = 0u32;
+            let mut last_sent_health = None;
+            let mut frame_budget = Duration::from_micros(16_667);
 
             while d_running.load(Ordering::Relaxed) {
-                let (hdr, payload) = match dec_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(item) => item,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        let elapsed = window_start.elapsed().as_secs_f32();
-                        if elapsed >= 1.0 {
-                            let metrics = d_session.metrics();
-                            let mut tel = d_telemetry.write();
-                            tel.rtt_ms = metrics.rtt_ms;
-                            tel.fps = frames_in_window as f32 / elapsed;
-                            tel.rx_mbps = (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
-                            tel.route = metrics.route;
-                            frames_in_window = 0;
-                            bytes_in_window = 0;
-                            window_start = Instant::now();
-                        }
-                        continue;
+                let elapsed = window_start.elapsed().as_secs_f32();
+                if elapsed >= 1.0 {
+                    let metrics = d_session.metrics();
+                    {
+                        let mut tel = d_telemetry.write();
+                        tel.rtt_ms = metrics.rtt_ms;
+                        tel.fps = frames_in_window as f32 / elapsed;
+                        tel.rx_mbps = (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+                        tel.route = metrics.route;
+                        let fps = tel.target_fps.unwrap_or(60).max(1);
+                        frame_budget = Duration::from_micros(1_000_000 / u64::from(fps));
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                };
+                    if supports_high_refresh {
+                        let display = d_active_display.load(Ordering::Relaxed);
+                        let hardware_decoding = decoders
+                            .get(&display)
+                            .is_some_and(|(_, dec)| dec.is_hardware());
+                        let overloaded = measured_frames >= 6
+                            && slow_frames.saturating_mul(5) >= measured_frames;
+                        let health = (hardware_decoding, overloaded);
+                        if last_sent_health != Some(health)
+                            && d_ctrl_tx
+                                .try_send(ControlMessage::ViewerVideoHealth {
+                                    hardware_decoding,
+                                    overloaded,
+                                })
+                                .is_ok()
+                        {
+                            last_sent_health = Some(health);
+                        }
+                    }
+                    frames_in_window = 0;
+                    bytes_in_window = 0;
+                    slow_frames = 0;
+                    measured_frames = 0;
+                    window_start = Instant::now();
+                }
+                let (hdr, payload, queued_at) =
+                    match dec_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(item) => item,
+                        Err(flume::RecvTimeoutError::Timeout) => continue,
+                        Err(flume::RecvTimeoutError::Disconnected) => break,
+                    };
+                let trace_decode_start =
+                    tracing::enabled!(target: "entangle_video", tracing::Level::TRACE)
+                        .then(Instant::now);
                 bytes_in_window += payload.len() as u64;
 
                 // Zero-reencode MP4 recording tap (directly muxes compressed H.264/H.265 packets)
@@ -694,6 +777,19 @@ impl ClientSessionHandle {
                     }
                 };
 
+                if let (Some(queued), Some(started)) = (queued_at, trace_decode_start) {
+                    tracing::trace!(target: "entangle_video", display_id = hdr.display_id, frame_id = hdr.frame_id,
+                        decode_queue_us = started.duration_since(queued).as_micros() as u64,
+                        decode_us = started.elapsed().as_micros() as u64, "decoded desktop frame");
+                }
+                if let Some(queued) = queued_at
+                    && hdr.display_id == d_active_display.load(Ordering::Relaxed)
+                {
+                    measured_frames += 1;
+                    if queued.elapsed() >= frame_budget * 2 || decoded_result.is_err() {
+                        slow_frames += 1;
+                    }
+                }
                 match decoded_result {
                     Ok(Some(decoded)) => {
                         frames_in_window += 1;
@@ -720,19 +816,6 @@ impl ClientSessionHandle {
                             display_id: hdr.display_id,
                         });
                     }
-                }
-
-                let elapsed = window_start.elapsed().as_secs_f32();
-                if elapsed >= 1.0 {
-                    let metrics = d_session.metrics();
-                    let mut tel = d_telemetry.write();
-                    tel.rtt_ms = metrics.rtt_ms;
-                    tel.fps = frames_in_window as f32 / elapsed;
-                    tel.rx_mbps = (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
-                    tel.route = metrics.route;
-                    frames_in_window = 0;
-                    bytes_in_window = 0;
-                    window_start = Instant::now();
                 }
             }
             if let Some((_, mut rec)) = d_recorder.lock().take() {
@@ -777,6 +860,9 @@ impl ClientSessionHandle {
             connect_request: req,
             displays: displays_arc,
             ctrl_tx,
+            supports_high_refresh,
+            viewer_refresh,
+            active_display,
             frames,
             cursor_tx,
             telemetry,
@@ -864,6 +950,22 @@ impl ClientSessionHandle {
         self.telemetry.read().clone()
     }
 
+    pub fn supports_high_refresh(&self) -> bool {
+        self.supports_high_refresh
+    }
+
+    pub fn set_viewer_refresh_rate(&self, max_fps: u8) {
+        if self.supports_high_refresh
+            && self.viewer_refresh.load(Ordering::Relaxed) != max_fps
+            && self
+                .ctrl_tx
+                .try_send(ControlMessage::ViewerRefreshRate { max_fps })
+                .is_ok()
+        {
+            self.viewer_refresh.store(max_fps, Ordering::Relaxed);
+        }
+    }
+
     pub fn send_input(&self, event: InputEvent) {
         let _ = self.ctrl_tx.try_send(ControlMessage::Input(event));
     }
@@ -874,11 +976,17 @@ impl ClientSessionHandle {
         preferred_codec: Option<VideoCodecKind>,
         quality: QualityPreset,
     ) {
-        let _ = self.ctrl_tx.try_send(ControlMessage::SelectDisplay {
-            display_id,
-            preferred_codec,
-            quality,
-        });
+        if self
+            .ctrl_tx
+            .try_send(ControlMessage::SelectDisplay {
+                display_id,
+                preferred_codec,
+                quality,
+            })
+            .is_ok()
+        {
+            self.active_display.store(display_id, Ordering::Relaxed);
+        }
     }
 
     pub fn request_keyframe(&self, display_id: u32) {
@@ -1127,6 +1235,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(client.displays().len(), 2);
+        assert!(client.supports_high_refresh());
+        client.set_viewer_refresh_rate(120);
 
         // Wait for at least one decoded video frame
         let mut rx = client.frame_subscription();
@@ -1141,6 +1251,7 @@ mod tests {
         let frame = client.latest_frame().expect("frame present");
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);
+        assert!(client.telemetry().target_fps.is_none_or(|fps| fps <= 60));
 
         // Verify remote file listing over multiplexed FileControl stream
         let roots = client
@@ -1150,5 +1261,69 @@ mod tests {
         assert!(matches!(roots, FileControlResponse::Roots(list) if !list.is_empty()));
 
         client.disconnect();
+    }
+
+    #[tokio::test]
+    async fn desktop_controller_retries_legacy_protocol_before_authenticating() {
+        let host_identity = DeviceIdentity::generate();
+        let expected_device_id = host_identity.device_id().clone();
+        let client_identity = DeviceIdentity::generate();
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server = QuicTransport::bind_addr(host_identity, loopback).unwrap();
+        let client = QuicTransport::bind_addr(client_identity.clone(), loopback).unwrap();
+        let addr = server.local_addr();
+        let server_task = tokio::spawn(async move {
+            for expected in [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION] {
+                let session = server.accept().await.unwrap();
+                let (kind, mut tx, mut rx) = session.accept_bi_stream().await.unwrap();
+                assert_eq!(kind, BiStreamKind::Control);
+                let hello: ControlMessage =
+                    read_framed(&mut rx, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+                assert!(
+                    matches!(hello, ControlMessage::AuthHello { protocol_version, .. } if protocol_version == expected)
+                );
+                if expected == LEGACY_PROTOCOL_VERSION {
+                    write_framed(
+                        &mut tx,
+                        &ControlMessage::AuthResult {
+                            accepted: false,
+                            reason: Some("legacy control stream reached".into()),
+                            capabilities: None,
+                            displays: vec![],
+                        },
+                        MAX_CONTROL_FRAME_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                    tx.finish().unwrap();
+                    let _ = tx.stopped().await;
+                }
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            ClientSessionHandle::connect(
+                &client,
+                &client_identity,
+                ConnectRequest {
+                    locator: EndpointLocator::LanDirect {
+                        addr,
+                        expected_device_id: Some(expected_device_id),
+                    },
+                    pin_or_password: None,
+                    request_trust: false,
+                    device_name: "Test Controller".into(),
+                    preferred_codec: None,
+                    enable_audio: false,
+                    enable_clipboard: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(CoreError::AuthRejected(reason)) if reason == "legacy control stream reached")
+        );
+        server_task.await.unwrap();
     }
 }

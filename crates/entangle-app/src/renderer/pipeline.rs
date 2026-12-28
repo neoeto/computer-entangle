@@ -460,6 +460,10 @@ impl shader::Primitive for VideoFramePrimitive {
         let h = frame.height.max(2) & !1;
         let uv_full_res = matches!(frame.pixels, FramePixels::Yuv444 { .. });
         let res = pipeline.ensure_session_resources(device, self.session_key, w, h, uv_full_res);
+        if res.last_frame_id != frame.frame_id {
+            tracing::trace!(target: "entangle_video", display_id = frame.display_id,
+                frame_id = frame.frame_id, "preparing remote frame for rendering");
+        }
 
         let mode = match &frame.pixels {
             FramePixels::Nv12 { y, uv } => {

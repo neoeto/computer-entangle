@@ -152,6 +152,7 @@ pub struct SessionWindowState {
     pub toolbar_visible: bool,
     pub open_toolbar_menu: Option<SessionToolbarMenu>,
     pub last_frame_id: u64,
+    last_refresh_probe: Option<Instant>,
     pub reconnect: Option<ReconnectState>,
 }
 
@@ -610,6 +611,7 @@ impl EntangleApp {
                         toolbar_visible: true,
                         open_toolbar_menu: None,
                         last_frame_id: 0,
+                        last_refresh_probe: None,
                         reconnect: None,
                     };
                     state.sync_viewport_to_host();
@@ -650,6 +652,19 @@ impl EntangleApp {
                         s.scale_factor = sf.max(0.5);
                     }
                     s.sync_viewport_to_host();
+                }
+                Task::none()
+            }
+            Message::SessionWindowRefreshRate {
+                window_id,
+                session_key,
+                max_fps,
+            } => {
+                if let Some(WindowKind::Session(s)) = self.windows.get(&window_id)
+                    && s.session_key == session_key
+                    && !s.is_secondary_display_window
+                {
+                    s.handle.set_viewer_refresh_rate(max_fps);
                 }
                 Task::none()
             }
@@ -1017,6 +1032,24 @@ impl EntangleApp {
                         s.session_notice_at = None;
                     }
                     if s.handle.is_connected() {
+                        if !s.is_secondary_display_window
+                            && s.handle.supports_high_refresh()
+                            && s.last_refresh_probe
+                                .is_none_or(|last| now - last >= Duration::from_secs(1))
+                        {
+                            s.last_refresh_probe = Some(now);
+                            let window_id = *wid;
+                            let session_key = s.session_key;
+                            tasks.push(
+                                window::run(window_id, crate::window_refresh::refresh_rate).map(
+                                    move |max_fps| Message::SessionWindowRefreshRate {
+                                        window_id,
+                                        session_key,
+                                        max_fps,
+                                    },
+                                ),
+                            );
+                        }
                         if let Some(cb_msg) = s.handle.take_clipboard_notice() {
                             s.set_notice(cb_msg);
                         }
@@ -1710,6 +1743,7 @@ impl EntangleApp {
                         self.next_session_key += 1;
                         s.session_key = self.next_session_key;
                         s.last_frame_id = 0;
+                        s.last_refresh_probe = None;
                         s.restore_state_to_host(self.config.preferred_codec);
                         self.set_status_banner(format!("已自动恢复与 {host_name} 的连接"));
                         Task::none()

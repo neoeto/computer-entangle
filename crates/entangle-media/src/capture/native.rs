@@ -35,6 +35,10 @@ struct NativeCaptureStream {
     receiver: FrameReceiver,
     pool: FrameBufferPool,
     received_any: bool,
+    #[cfg(target_os = "windows")]
+    tone_mapper: super::hdr::ToneMapper,
+    #[cfg(target_os = "windows")]
+    frame_processing_time: Duration,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -53,8 +57,21 @@ impl CaptureStream for NativeCaptureStream {
             Ok(mut frame) => {
                 // Drain any newer frame that arrived while we were waking up so latency stays minimal
                 while let Ok(newer) = self.receiver.try_recv() {
-                    self.pool.recycle(frame.raw);
+                    if !frame.raw.is_empty() {
+                        self.pool.recycle(frame.raw);
+                    }
                     frame = newer;
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    self.frame_processing_time = Duration::ZERO;
+                    if let Some(hdr) = frame.hdr.take() {
+                        let started = std::time::Instant::now();
+                        let mut rgba = self.pool.take(hdr.as_bytes().len() / 6 * 4);
+                        self.tone_mapper.map(&hdr, &mut rgba);
+                        frame.raw = rgba;
+                        self.frame_processing_time = started.elapsed();
+                    }
                 }
                 self.received_any = true;
                 Ok(NextFrame::Frame(CapturedFrame {
@@ -82,6 +99,11 @@ impl CaptureStream for NativeCaptureStream {
 
     fn recycle_buffer(&self, buf: Vec<u8>) {
         self.pool.recycle(buf);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn frame_processing_time(&self) -> Duration {
+        self.frame_processing_time
     }
 
     fn display_id(&self) -> u32 {
@@ -167,58 +189,25 @@ impl ScreenCapturer for NativeScreenCapturer {
         display_id: u32,
         max_fps: u8,
     ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
-        let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
-        let monitor = monitors
+        open_native_stream(display_id, max_fps, false)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn open_desktop_stream(
+        &self,
+        display_id: u32,
+        max_fps: u8,
+    ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+        open_native_stream(display_id, max_fps, true)
+    }
+
+    fn display_refresh_rate(&self, display_id: u32) -> Option<f32> {
+        Monitor::all()
+            .ok()?
             .into_iter()
-            .find(|m| m.id().ok() == Some(display_id))
-            .ok_or(MediaError::DisplayNotFound(display_id))?;
-
-        // On macOS < 12.3 (e.g. macOS 11.7.11 Big Sur), ScreenCaptureKit does not exist.
-        // Use CGDisplayStream + IOSurface for full-speed GPU-backed capture with cursor,
-        // while keeping ScreenCaptureKit untouched on macOS 12.3+ (zero regression).
-        #[cfg(target_os = "macos")]
-        if !crate::macos_compat::supports_screencapturekit() {
-            let raw_w = monitor.width().unwrap_or(1920);
-            let raw_h = monitor.height().unwrap_or(1080);
-            let sf = monitor.scale_factor().unwrap_or(1.0);
-            let (phys_w, phys_h) = normalize_monitor_physical_size(raw_w, raw_h, sf);
-            return super::macos_legacy::open_cg_display_stream(display_id, phys_w, phys_h, max_fps);
-        }
-
-        let pool = FrameBufferPool::new(3);
-        let options = VideoRecorderOptions::default()
-            .fps(max_fps.clamp(5, 120) as u32)
-            .captures_cursor(false)
-            .excludes_own_windows(false)
-            .channel_capacity(1)
-            .buffer_pool(pool.clone());
-
-        let (recorder, receiver) = monitor.video_recorder_with_options(options).map_err(|e| {
-            let msg = e.to_string();
-            if msg.to_lowercase().contains("permission") {
-                MediaError::PermissionDenied(msg)
-            } else {
-                MediaError::Capture(msg)
-            }
-        })?;
-
-        recorder.start().map_err(|e| {
-            let msg = e.to_string();
-            if msg.to_lowercase().contains("permission") {
-                MediaError::PermissionDenied(msg)
-            } else {
-                MediaError::Capture(msg)
-            }
-        })?;
-
-        tracing::info!("started native hardware capture stream for display {display_id} (cap {max_fps} fps)");
-        Ok(Some(Box::new(NativeCaptureStream {
-            display_id,
-            recorder,
-            receiver,
-            pool,
-            received_any: false,
-        })))
+            .find(|m| m.id().ok() == Some(display_id))?
+            .frequency()
+            .ok()
     }
 
     fn create_virtual_display(&self) -> Result<Option<VirtualDisplayGuard>, MediaError> {
@@ -227,6 +216,79 @@ impl ScreenCapturer for NativeScreenCapturer {
         }
         VirtualDisplayGuard::create_default().map(Some)
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn open_native_stream(
+    display_id: u32,
+    max_fps: u8,
+    desktop: bool,
+) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+    let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
+    let monitor = monitors
+        .into_iter()
+        .find(|m| m.id().ok() == Some(display_id))
+        .ok_or(MediaError::DisplayNotFound(display_id))?;
+
+    // On macOS < 12.3, use CGDisplayStream + IOSurface for GPU-backed capture.
+    #[cfg(target_os = "macos")]
+    if !crate::macos_compat::supports_screencapturekit() {
+        let raw_w = monitor.width().unwrap_or(1920);
+        let raw_h = monitor.height().unwrap_or(1080);
+        let sf = monitor.scale_factor().unwrap_or(1.0);
+        let (phys_w, phys_h) = normalize_monitor_physical_size(raw_w, raw_h, sf);
+        return super::macos_legacy::open_cg_display_stream(display_id, phys_w, phys_h, max_fps);
+    }
+
+    let pool = FrameBufferPool::new(3);
+    let options = VideoRecorderOptions::default()
+        .fps(max_fps.clamp(5, 120) as u32)
+        .captures_cursor(false)
+        .excludes_own_windows(false)
+        .channel_capacity(1)
+        .buffer_pool(pool.clone());
+    #[cfg(target_os = "windows")]
+    let options = if desktop {
+        // xcap selects the ordinary 8-bit duplication stream for SDR outputs.
+        options.dynamic_range(DynamicRange::Hdr)
+    } else {
+        options
+    };
+    #[cfg(not(target_os = "windows"))]
+    let _ = desktop;
+
+    let (recorder, receiver) = monitor.video_recorder_with_options(options).map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_lowercase().contains("permission") {
+            MediaError::PermissionDenied(msg)
+        } else {
+            MediaError::Capture(msg)
+        }
+    })?;
+
+    recorder.start().map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_lowercase().contains("permission") {
+            MediaError::PermissionDenied(msg)
+        } else {
+            MediaError::Capture(msg)
+        }
+    })?;
+
+    tracing::info!(
+        "started native hardware capture stream for display {display_id} (cap {max_fps} fps)"
+    );
+    Ok(Some(Box::new(NativeCaptureStream {
+        display_id,
+        recorder,
+        receiver,
+        pool,
+        received_any: false,
+        #[cfg(target_os = "windows")]
+        tone_mapper: super::hdr::ToneMapper::default(),
+        #[cfg(target_os = "windows")]
+        frame_processing_time: Duration::ZERO,
+    })))
 }
 
 /// Convert `xcap::Monitor::width()/height()` into physical pixel dimensions required by `DisplayInfo`.

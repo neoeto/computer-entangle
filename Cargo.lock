@@ -1404,6 +1404,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "parking_lot",
+ "raw-window-handle",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1415,6 +1416,7 @@ dependencies = [
  "tray-icon",
  "uuid",
  "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
@@ -1430,6 +1432,7 @@ dependencies = [
  "entangle-media",
  "entangle-proto",
  "entangle-transport",
+ "flume",
  "futures-util",
  "parking_lot",
  "ring",
@@ -1512,6 +1515,7 @@ dependencies = [
  "entangle-proto",
  "entangle-transport",
  "flate2",
+ "half",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",

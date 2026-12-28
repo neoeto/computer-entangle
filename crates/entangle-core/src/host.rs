@@ -19,14 +19,14 @@ use entangle_input::{
 use entangle_media::{
     AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError,
     NativeScreenCapturer, NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
-    VirtualDisplayGuard, codec::lossless::LosslessRgbaEncoder,
+    VirtualDisplayGuard, abr::HighRefresh, codec::lossless::LosslessRgbaEncoder,
     codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims, create_video_encoder,
     frame_fingerprint, scale_rgba_cow, supported_video_codecs,
 };
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, HostCapabilities,
-    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode,
-    VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
+    LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset,
+    ResolutionAdaptMode, VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
 };
 use entangle_transport::{QuicTransport, TransportSession};
 use parking_lot::RwLock;
@@ -375,7 +375,7 @@ async fn handle_incoming_session(
         return Ok(());
     };
 
-    if protocol_version != PROTOCOL_VERSION {
+    if protocol_version != PROTOCOL_VERSION && protocol_version != LEGACY_PROTOCOL_VERSION {
         let _ = write_framed(
             &mut ctrl_send,
             &ControlMessage::AuthResult {
@@ -391,6 +391,7 @@ async fn handle_incoming_session(
         .await;
         return Ok(());
     }
+    let supports_high_refresh = protocol_version == PROTOCOL_VERSION;
 
     // Bind protocol identity strictly to the mTLS certificate public key!
     if public_key != peer_cert_pk || DeviceId::from_public_key(&peer_cert_pk).as_str() != device_id
@@ -668,6 +669,9 @@ async fn handle_incoming_session(
     ));
     let target_bitrate_kbps = Arc::new(AtomicU32::new(12_000));
     let max_fps = Arc::new(AtomicU8::new(60));
+    let viewer_fps = Arc::new(AtomicU8::new(60));
+    let viewer_hardware = Arc::new(AtomicBool::new(false));
+    let viewer_overloaded = Arc::new(AtomicBool::new(false));
     let scale_percent = Arc::new(AtomicU8::new(100));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let audio_streaming_enabled = Arc::new(AtomicBool::new(audio_allowed));
@@ -732,11 +736,21 @@ async fn handle_incoming_session(
     //   [Hardware Capture Stream (DXGI / SCStream)]
     //        -> [Dedicated Blocking Encode Thread (zero-copy + buffer pool reuse)]
     //        -> [Async QUIC Sender Task (coalesced uni-stream writes)]
-    let (vid_tx, mut vid_rx) = mpsc::channel::<(VideoFrameHeader, Vec<u8>)>(3);
+    let (vid_tx, mut vid_rx) = mpsc::channel::<QueuedVideoFrame>(3);
     let send_session = session.clone();
     let send_running = running.clone();
     let video_send_task = tokio::spawn(async move {
-        while let Some((header, data)) = vid_rx.recv().await {
+        while let Some(QueuedVideoFrame {
+            header,
+            data,
+            queued_at,
+        }) = vid_rx.recv().await
+        {
+            if let Some(queued) = queued_at {
+                tracing::trace!(target: "entangle_video", display_id = header.display_id,
+                    frame_id = header.frame_id, send_queue_us = queued.elapsed().as_micros() as u64,
+                    "dequeued encoded frame");
+            }
             if send_session.send_video_frame(&header, &data).await.is_err() {
                 send_running.store(false, Ordering::Relaxed);
                 break;
@@ -753,6 +767,9 @@ async fn handle_incoming_session(
     let vid_display = active_display_id.clone();
     let vid_bitrate = target_bitrate_kbps.clone();
     let vid_fps = max_fps.clone();
+    let vid_viewer_fps = viewer_fps.clone();
+    let vid_viewer_hardware = viewer_hardware.clone();
+    let vid_viewer_overloaded = viewer_overloaded.clone();
     let vid_scale = scale_percent.clone();
     let vid_force_kf = force_keyframe.clone();
     let vid_codec_slot = preferred_codec_slot.clone();
@@ -767,6 +784,18 @@ async fn handle_incoming_session(
         let started = Instant::now();
         let mut last_abr_tick = Instant::now();
         let mut abr = AbrController::new(*vid_quality_slot.read());
+        let mut refresh = HighRefresh::default();
+        let mut local_ceiling = 60;
+        let mut refresh_display = None;
+        let mut refresh_peer = None;
+        let mut capture_limit = 120;
+        let mut reported_fps = 60;
+        let mut last_network = (0, 0);
+        let mut processing_frames = 0u32;
+        let mut slow_frames = 0u32;
+        let mut sender_pressured = false;
+        let mut local_pressure_ticks = 0u8;
+        let mut local_recovery_ticks = 0u8;
         let mut encoder = ResilientVideoEncoder::new(*vid_codec_slot.read());
 
         let mut active_stream: Option<Box<dyn CaptureStream>> = None;
@@ -791,26 +820,131 @@ async fn handle_incoming_session(
 
         while vid_running.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
+            let display_id = vid_display.load(Ordering::Relaxed);
+            let quality = *vid_quality_slot.read();
+            let want_codec = *vid_codec_slot.read();
+            let viewer_limit = vid_viewer_fps.load(Ordering::Relaxed);
+            let encoder_limit = if supports_high_refresh
+                && viewer_limit >= 90
+                && vid_viewer_hardware.load(Ordering::Relaxed)
+                && streaming_supported
+                && matches!(quality, QualityPreset::Auto | QualityPreset::Ultra)
+            {
+                encoder.refresh_limit(want_codec)
+            } else {
+                60
+            };
+            let eligible = encoder_limit >= 90;
 
             // Periodic 1 Hz ABR adjustment
             if last_abr_tick.elapsed() >= Duration::from_secs(1) {
                 last_abr_tick = Instant::now();
-                let desired_preset = *vid_quality_slot.read();
-                if abr.preset() != desired_preset {
-                    let t = abr.set_preset(desired_preset);
+                let metrics = vid_session.metrics();
+                let was_high = refresh.fps() > 60;
+                let was_local = local_ceiling > 60;
+                if refresh_display != Some(display_id) {
+                    capture_limit = 120;
+                }
+                refresh_display = Some(display_id);
+                refresh_peer = if eligible {
+                    vid_session.local_direct_peer()
+                } else {
+                    None
+                };
+                local_ceiling = if refresh_peer.is_some() {
+                    vid_capturer
+                        .display_refresh_rate(display_id)
+                        .map_or(60, |hz| {
+                            refresh_tier(match hz.round() as u8 {
+                                119 => 120,
+                                89 => 90,
+                                hz => hz,
+                            })
+                        })
+                } else {
+                    60
+                };
+                let host_pressure = sender_pressured
+                    || (processing_frames >= 6
+                        && slow_frames.saturating_mul(5) >= processing_frames);
+                let client_pressure = vid_viewer_overloaded.load(Ordering::Relaxed);
+                let link_pressure = metrics.rtt_ms > 45.0
+                    || metrics.lost_packets.saturating_sub(last_network.0) >= 5
+                    || metrics.congestion_events > last_network.1;
+                last_network = (metrics.lost_packets, metrics.congestion_events);
+                processing_frames = 0;
+                slow_frames = 0;
+                sender_pressured = false;
+
+                if abr.preset() != quality
+                    || (quality == QualityPreset::Ultra && was_local && local_ceiling == 60)
+                {
+                    let t = abr.set_preset(quality);
                     vid_bitrate.store(t.bitrate_kbps, Ordering::Relaxed);
                     vid_fps.store(t.max_fps, Ordering::Relaxed);
                     vid_scale.store(t.scale_percent, Ordering::Relaxed);
-                } else if let Some(t) = abr.update(&vid_session.metrics()) {
+                } else if was_high {
+                    // Shed high-refresh load first. Let ordinary ABR adapt resolution only
+                    // if the link is still under pressure after returning to 60 fps.
+                    abr.observe_network(&metrics);
+                } else if let Some(t) = abr.update_for_session(&metrics, local_ceiling > 60) {
                     vid_bitrate.store(t.bitrate_kbps, Ordering::Relaxed);
                     vid_fps.store(t.max_fps, Ordering::Relaxed);
                     vid_scale.store(t.scale_percent, Ordering::Relaxed);
                 }
+
+                if local_ceiling == 60 {
+                    local_pressure_ticks = 0;
+                    local_recovery_ticks = 0;
+                } else if !was_high && (host_pressure || client_pressure) {
+                    local_pressure_ticks = local_pressure_ticks.saturating_add(1);
+                    local_recovery_ticks = 0;
+                } else if !host_pressure && !client_pressure {
+                    local_recovery_ticks = local_recovery_ticks.saturating_add(1);
+                    if local_recovery_ticks >= 3 {
+                        local_pressure_ticks = 0;
+                    }
+                }
+
+                let ceiling = if vid_fps.load(Ordering::Relaxed) >= 60 && local_pressure_ticks < 2 {
+                    local_ceiling
+                        .min(viewer_limit)
+                        .min(capture_limit)
+                        .min(encoder_limit)
+                } else {
+                    60
+                };
+                refresh.update(ceiling, host_pressure || client_pressure || link_pressure);
             }
 
-            let display_id = vid_display.load(Ordering::Relaxed);
             let vp = *vid_viewport_slot.read();
-            let fps = vid_fps.load(Ordering::Relaxed).clamp(5, 60);
+            let base_fps = vid_fps.load(Ordering::Relaxed).clamp(5, 60);
+            let ceiling = if eligible
+                && refresh_display == Some(display_id)
+                && base_fps == 60
+                && (refresh.fps() == 60 || refresh_peer == Some(vid_session.remote_address()))
+            {
+                viewer_limit.min(capture_limit).min(encoder_limit)
+            } else {
+                60
+            };
+            refresh.limit(ceiling);
+            let fps = if refresh.fps() > 60 {
+                refresh.fps()
+            } else if local_pressure_ticks >= 2 {
+                base_fps.min(30)
+            } else {
+                base_fps
+            };
+            if supports_high_refresh
+                && fps != reported_fps
+                && vid_ctrl_tx
+                    .try_send(ControlMessage::VideoFrameRate { target_fps: fps })
+                    .is_ok()
+            {
+                tracing::debug!(display_id, fps, "desktop stream frame-rate target changed");
+                reported_fps = fps;
+            }
 
             // Optional host OS display resolution matching (debounced 400ms to avoid resize flicker)
             if vp.adapt_mode == ResolutionAdaptMode::MatchDisplay {
@@ -863,10 +997,11 @@ async fn handle_incoming_session(
                 if need_reopen {
                     recycle_saved(&active_stream, &mut last_raw_frame);
                     active_stream = None;
-                    match vid_capturer.open_stream(display_id, fps) {
+                    match vid_capturer.open_desktop_stream(display_id, fps) {
                         Ok(Some(s)) => {
                             active_stream = Some(s);
                             stream_fps_cap = fps;
+                            vid_force_kf.store(true, Ordering::Relaxed);
                         }
                         Ok(None) => {
                             streaming_supported = false;
@@ -919,7 +1054,17 @@ async fn handle_incoming_session(
                             streaming_supported = false;
                         }
                         Err(e) => {
-                            tracing::warn!("hardware capture stream open failed, using fallback: {e}");
+                            if fps > 60 {
+                                tracing::info!(
+                                    fps,
+                                    "high-refresh capture unavailable, lowering tier: {e}"
+                                );
+                                capture_limit = if fps == 120 { 90 } else { 60 };
+                                continue;
+                            }
+                            tracing::warn!(
+                                "hardware capture stream open failed, using fallback: {e}"
+                            );
                             streaming_supported = false;
                         }
                     }
@@ -928,9 +1073,9 @@ async fn handle_incoming_session(
 
             let pts_us = started.elapsed().as_micros() as u64;
             let chroma_mode = *vid_chroma_slot.read();
-            let quality = *vid_quality_slot.read();
-            let scale = vid_scale.load(Ordering::Relaxed);
-            let want_codec = *vid_codec_slot.read();
+            let scale = vid_scale
+                .load(Ordering::Relaxed)
+                .min(if local_pressure_ticks >= 4 { 75 } else { 100 });
             let refine_delay = if chroma_mode == ChromaMode::Yuv444 {
                 Duration::from_millis(140)
             } else {
@@ -963,6 +1108,18 @@ async fn handle_incoming_session(
             let is_streaming = active_stream.is_some();
 
             if let Some(frame) = next_captured {
+                let measure = local_ceiling > 60;
+                let processing_started = measure.then(Instant::now);
+                let trace = tracing::enabled!(target: "entangle_video", tracing::Level::TRACE);
+                let trace_received = trace.then(Instant::now);
+                if fps > 60 && vid_tx.capacity() == 0 {
+                    // Skip before encoding so the receiver keeps a complete reference chain.
+                    sender_pressured = true;
+                    if let Some(s) = active_stream.as_ref() {
+                        s.recycle_buffer(frame.rgba);
+                    }
+                    continue;
+                }
                 let force_kf = vid_force_kf.swap(false, Ordering::Relaxed) || frame_id == 1;
                 let (tw, th) = match vp.adapt_mode {
                     ResolutionAdaptMode::ViewportScale
@@ -1023,6 +1180,16 @@ async fn handle_incoming_session(
                     if let Some(pkt) =
                         encoder.encode(want_codec, &rgba, sw, sh, bitrate, fps, force_kf)
                     {
+                        if let Some(received) = trace_received {
+                            let captured_work = active_stream
+                                .as_ref()
+                                .map_or(Duration::ZERO, |s| s.frame_processing_time());
+                            tracing::trace!(target: "entangle_video", display_id, frame_id, fps,
+                                capture_wait_us = received.duration_since(frame_start).as_micros() as u64,
+                                capture_convert_us = captured_work.as_micros() as u64,
+                                scale_encode_us = received.elapsed().as_micros() as u64,
+                                "encoded desktop frame");
+                        }
                         let header = VideoFrameHeader {
                             display_id,
                             codec: pkt.codec,
@@ -1034,7 +1201,10 @@ async fn handle_incoming_session(
                             payload_len: pkt.data.len() as u32,
                         };
                         frame_id += 1;
-                        if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                        if vid_tx
+                            .blocking_send(QueuedVideoFrame::new(header, pkt.data))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -1052,6 +1222,17 @@ async fn handle_incoming_session(
                     // Polling fallback received an unchanged frame: recycle buffer and check refinement
                     if let Some(s) = active_stream.as_ref() {
                         s.recycle_buffer(frame.rgba);
+                    }
+                }
+                if let Some(started) = processing_started {
+                    processing_frames += 1;
+                    let capture_work = active_stream
+                        .as_ref()
+                        .map_or(Duration::ZERO, |s| s.frame_processing_time());
+                    if started.elapsed() + capture_work
+                        >= Duration::from_micros(1_000_000 / u64::from(fps))
+                    {
+                        slow_frames += 1;
                     }
                 }
             }
@@ -1099,7 +1280,10 @@ async fn handle_incoming_session(
                             payload_len: pkt.data.len() as u32,
                         };
                         frame_id += 1;
-                        if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                        if vid_tx
+                            .blocking_send(QueuedVideoFrame::new(header, pkt.data))
+                            .is_err()
+                        {
                             break;
                         }
                         sent_refined = true;
@@ -1128,7 +1312,10 @@ async fn handle_incoming_session(
                         payload_len: pkt.data.len() as u32,
                     };
                     frame_id += 1;
-                    if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                    if vid_tx
+                        .blocking_send(QueuedVideoFrame::new(header, pkt.data))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1169,7 +1356,10 @@ async fn handle_incoming_session(
                         payload_len: pkt.data.len() as u32,
                     };
                     frame_id += 1;
-                    if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                    if vid_tx
+                        .blocking_send(QueuedVideoFrame::new(header, pkt.data))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1343,6 +1533,16 @@ async fn handle_incoming_session(
                 target_bitrate_kbps.store(br.clamp(500, 50_000), Ordering::Relaxed);
                 max_fps.store(fps.clamp(5, 60), Ordering::Relaxed);
                 scale_percent.store(sc.clamp(25, 100), Ordering::Relaxed);
+            }
+            ControlMessage::ViewerRefreshRate { max_fps } if supports_high_refresh => {
+                viewer_fps.store(refresh_tier(max_fps), Ordering::Relaxed);
+            }
+            ControlMessage::ViewerVideoHealth {
+                hardware_decoding,
+                overloaded,
+            } if supports_high_refresh => {
+                viewer_hardware.store(hardware_decoding, Ordering::Relaxed);
+                viewer_overloaded.store(overloaded, Ordering::Relaxed);
             }
             ControlMessage::AudioControl { enabled } => {
                 audio_streaming_enabled.store(enabled, Ordering::Relaxed);
@@ -1550,6 +1750,24 @@ async fn handle_incoming_session(
     Ok(())
 }
 
+struct QueuedVideoFrame {
+    header: VideoFrameHeader,
+    data: Vec<u8>,
+    queued_at: Option<Instant>,
+}
+
+impl QueuedVideoFrame {
+    fn new(header: VideoFrameHeader, data: Vec<u8>) -> Self {
+        let queued_at =
+            tracing::enabled!(target: "entangle_video", tracing::Level::TRACE).then(Instant::now);
+        Self {
+            header,
+            data,
+            queued_at,
+        }
+    }
+}
+
 /// Lightweight capture & encode worker for simultaneously subscribed secondary displays
 /// (e.g. when a dual-monitor controller pops out Display 2 in an independent window).
 #[allow(clippy::too_many_arguments)]
@@ -1558,7 +1776,7 @@ fn run_secondary_display_worker(
     worker_running: Arc<AtomicBool>,
     session_running: Arc<AtomicBool>,
     capturer: Arc<dyn ScreenCapturer>,
-    vid_tx: mpsc::Sender<(VideoFrameHeader, Vec<u8>)>,
+    vid_tx: mpsc::Sender<QueuedVideoFrame>,
     codec_slot: Arc<RwLock<VideoCodecKind>>,
     bitrate_kbps_slot: Arc<AtomicU32>,
     fps_slot: Arc<AtomicU8>,
@@ -1569,7 +1787,10 @@ fn run_secondary_display_worker(
     let mut last_fp: u64 = 0;
 
     let fps_cap = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
-    let mut active_stream = capturer.open_stream(display_id, fps_cap).ok().flatten();
+    let mut active_stream = capturer
+        .open_desktop_stream(display_id, fps_cap)
+        .ok()
+        .flatten();
 
     while worker_running.load(Ordering::Relaxed) && session_running.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
@@ -1622,7 +1843,10 @@ fn run_secondary_display_worker(
                     payload_len: pkt.data.len() as u32,
                 };
                 frame_id += 1;
-                if vid_tx.blocking_send((header, pkt.data)).is_err() {
+                if vid_tx
+                    .blocking_send(QueuedVideoFrame::new(header, pkt.data))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1641,14 +1865,22 @@ fn run_secondary_display_worker(
     }
 }
 
-/// Manages a session's active `VideoEncoder` with automatic runtime fallback from failing or
-/// stalled hardware encoders (e.g. picky Intel QuickSync / GPU MFT drivers on Windows) to
-/// `OpenH264Encoder`, and ensures zero-byte warmup packets are never sent over the wire.
+fn refresh_tier(fps: u8) -> u8 {
+    match fps {
+        120.. => 120,
+        90.. => 90,
+        _ => 60,
+    }
+}
+
+/// Manages the session encoder, with hardware tier fallback and software fallback at standard rates.
 struct ResilientVideoEncoder {
     encoder: Option<Box<dyn VideoEncoder>>,
     requested_codec: VideoCodecKind,
     hw_fallback_for_codec: Option<VideoCodecKind>,
     consecutive_empty: u32,
+    configured_fps: u8,
+    high_fps_limit: u8,
 }
 
 impl ResilientVideoEncoder {
@@ -1658,7 +1890,23 @@ impl ResilientVideoEncoder {
             requested_codec: initial_codec,
             hw_fallback_for_codec: None,
             consecutive_empty: 0,
+            configured_fps: 0,
+            high_fps_limit: 120,
         }
+    }
+
+    fn refresh_limit(&self, codec: VideoCodecKind) -> u8 {
+        if self.requested_codec == codec
+            && self.encoder.as_ref().is_some_and(|enc| enc.is_hardware())
+        {
+            self.high_fps_limit
+        } else {
+            60
+        }
+    }
+
+    fn reject_high_tier(&mut self, fps: u8) {
+        self.high_fps_limit = if fps == 120 { 90 } else { 60 };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1672,8 +1920,13 @@ impl ResilientVideoEncoder {
         fps: u8,
         force_keyframe: bool,
     ) -> Option<EncodedPacket> {
-        if self.encoder.is_none() || self.requested_codec != want_codec {
-            self.requested_codec = want_codec;
+        let codec_changed = self.requested_codec != want_codec;
+        let rate_changed = self.configured_fps != fps && (fps > 60 || self.configured_fps > 60);
+        let mut reconfigured = false;
+        if self.encoder.is_none() || codec_changed || rate_changed {
+            if codec_changed {
+                self.high_fps_limit = 120;
+            }
             self.consecutive_empty = 0;
             let use_sw_directly = self.hw_fallback_for_codec == Some(want_codec)
                 && matches!(want_codec, VideoCodecKind::H264 | VideoCodecKind::H265);
@@ -1684,10 +1937,20 @@ impl ResilientVideoEncoder {
             };
             match created {
                 Ok(enc) => {
+                    if fps > 60 && !enc.is_hardware() {
+                        self.reject_high_tier(fps);
+                        return None;
+                    }
                     self.encoder = Some(enc);
+                    self.requested_codec = want_codec;
+                    self.configured_fps = fps;
+                    reconfigured = true;
                 }
                 Err(e) => {
                     tracing::warn!("video encoder init failed for {want_codec:?}: {e}");
+                    if fps > 60 {
+                        self.reject_high_tier(fps);
+                    }
                     return None;
                 }
             }
@@ -1698,7 +1961,7 @@ impl ResilientVideoEncoder {
         let is_hw = enc.is_hardware();
         let backend = enc.backend_name();
 
-        match enc.encode_rgba(rgba, width, height, force_keyframe) {
+        match enc.encode_rgba(rgba, width, height, force_keyframe || reconfigured) {
             Ok(pkt) if !pkt.data.is_empty() => {
                 self.consecutive_empty = 0;
                 Some(pkt)
@@ -1709,6 +1972,11 @@ impl ResilientVideoEncoder {
                     && self.consecutive_empty >= 5
                     && matches!(want_codec, VideoCodecKind::H264 | VideoCodecKind::H265)
                 {
+                    if fps > 60 {
+                        self.reject_high_tier(fps);
+                        self.encoder = None;
+                        return None;
+                    }
                     tracing::warn!(
                         "hardware encoder ({backend}) emitted {} empty packets in a row; falling back to OpenH264",
                         self.consecutive_empty
@@ -1720,6 +1988,11 @@ impl ResilientVideoEncoder {
             }
             Err(e) => {
                 tracing::warn!("video encoder ({backend}) failed: {e}");
+                if fps > 60 {
+                    self.reject_high_tier(fps);
+                    self.encoder = None;
+                    return None;
+                }
                 if is_hw && matches!(want_codec, VideoCodecKind::H264 | VideoCodecKind::H265) {
                     self.fallback_to_openh264(want_codec, rgba, width, height, bitrate_kbps, fps)
                 } else {

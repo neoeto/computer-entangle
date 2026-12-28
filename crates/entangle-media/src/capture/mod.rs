@@ -1,6 +1,8 @@
 //! Cross-platform screen capture abstraction + native OS and Mock implementations.
 
 pub mod display_mode;
+#[cfg(any(target_os = "windows", test))]
+mod hdr;
 #[cfg(target_os = "macos")]
 mod macos_legacy;
 pub mod mock;
@@ -47,6 +49,11 @@ pub trait CaptureStream {
     /// Return a consumed RGBA buffer back to the stream's reusable buffer pool.
     fn recycle_buffer(&self, _buf: Vec<u8>) {}
 
+    /// Processing after receipt from the compositor, excluding the wait for a new frame.
+    fn frame_processing_time(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Display ID currently being captured.
     fn display_id(&self) -> u32;
 }
@@ -67,6 +74,20 @@ pub trait ScreenCapturer: Send + Sync {
         _max_fps: u8,
     ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
         Ok(None)
+    }
+
+    /// Open the native desktop stream, converting HDR to the existing SDR pixel format.
+    fn open_desktop_stream(
+        &self,
+        display_id: u32,
+        max_fps: u8,
+    ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+        self.open_stream(display_id, max_fps)
+    }
+
+    /// Active source display refresh rate, when known.
+    fn display_refresh_rate(&self, _display_id: u32) -> Option<f32> {
+        None
     }
 
     /// Create a temporary OS virtual display when running headless (no active displays found).
