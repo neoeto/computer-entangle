@@ -18,6 +18,8 @@ pub const LEGACY_PROTOCOL_VERSION: u16 = 1;
 
 /// Default UDP port for QUIC listener in LAN mode.
 pub const DEFAULT_PORT: u16 = 29480;
+/// Separate endpoint for the opt-in machine-wide service.
+pub const DEFAULT_SYSTEM_SERVICE_PORT: u16 = DEFAULT_PORT + 2;
 
 /// mDNS service type for LAN peer discovery.
 pub const MDNS_SERVICE_TYPE: &str = "_entangle._udp.local.";

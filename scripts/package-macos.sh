@@ -7,6 +7,7 @@ cd "$ROOT_DIR"
 APP_NAME="Computer Entangle"
 BUNDLE_ID="io.entangle.computer-entangle"
 BIN_NAME="entangle-app"
+SERVICE_BIN_NAME="entangle-service"
 RAW_VERSION="${VERSION:-$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)}"
 VERSION="${RAW_VERSION#v}"
 TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
@@ -23,9 +24,9 @@ build_target() {
   local rust_target="$1"
   echo "==> Building ${APP_NAME} v${VERSION} (${rust_target}, macOS >= ${MACOSX_DEPLOYMENT_TARGET}) in release mode..."
   if [[ "${OFFLINE:-0}" == "1" ]]; then
-    cargo build -p entangle-app --release --target "$rust_target" --offline
+    cargo build -p entangle-app -p entangle-core --release --target "$rust_target" --offline
   else
-    cargo build -p entangle-app --release --target "$rust_target"
+    cargo build -p entangle-app -p entangle-core --release --target "$rust_target"
   fi
 }
 
@@ -68,8 +69,16 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/${BIN_NAME}"
 chmod +x "$APP_DIR/Contents/MacOS/${BIN_NAME}"
 if [[ "$TARGET_ARCH" == "universal" ]]; then
+  lipo -create \
+    "target/aarch64-apple-darwin/release/${SERVICE_BIN_NAME}" \
+    "target/x86_64-apple-darwin/release/${SERVICE_BIN_NAME}" \
+    -output "$APP_DIR/Contents/MacOS/${SERVICE_BIN_NAME}"
   rm -f "$BIN_PATH"
+else
+  cp "$(dirname "$BIN_PATH")/${SERVICE_BIN_NAME}" "$APP_DIR/Contents/MacOS/${SERVICE_BIN_NAME}"
 fi
+chmod +x "$APP_DIR/Contents/MacOS/${SERVICE_BIN_NAME}"
+install -m 0755 scripts/system-service-macos.sh "$APP_DIR/Contents/Resources/system-service-macos.sh"
 cp "assets/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF

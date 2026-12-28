@@ -20,7 +20,8 @@ $StageDir = Join-Path $DistDir "Computer-Entangle-$Version-windows-$Arch"
 $ZipPath = Join-Path $DistDir "Computer-Entangle-$Version-windows-$Arch.zip"
 
 Write-Host "==> Building Computer Entangle v$Version (windows-$Arch) in release mode..."
-cargo build -p entangle-app --release
+cargo build -p entangle-app -p entangle-core --release
+if ($LASTEXITCODE -ne 0) { throw "Computer Entangle build failed." }
 
 Write-Host "==> Staging portable release package..."
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
@@ -28,6 +29,8 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item "target\release\entangle-app.exe" (Join-Path $StageDir "ComputerEntangle.exe")
+Copy-Item "target\release\entangle-service.exe" $StageDir
+Copy-Item "scripts\system-service-windows.ps1" $StageDir
 Copy-Item "README.md" (Join-Path $StageDir "README.md")
 
 Write-Host "==> Creating ZIP archive: $ZipPath"

@@ -10,6 +10,7 @@ pub mod client;
 pub mod host;
 pub mod lan_web;
 pub mod permissions;
+pub mod system_service;
 pub mod web_bridge;
 
 pub use client::*;
@@ -33,4 +34,6 @@ pub enum CoreError {
     AuthRejected(String),
     #[error("session closed")]
     SessionClosed,
+    #[error("当前连接仅提供系统服务状态")]
+    DesktopUnavailable,
 }

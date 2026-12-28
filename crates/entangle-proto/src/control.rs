@@ -28,6 +28,8 @@ pub enum AuthMethod {
     PinOrPassword,
     /// Host requires interactive user approval on top of PIN.
     PinAndManualApproval,
+    /// Machine-wide system service. Only explicitly approved device keys may connect.
+    SystemServiceKey,
 }
 
 /// Capabilities negotiated upon successful authentication.

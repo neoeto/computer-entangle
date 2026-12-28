@@ -1447,6 +1447,14 @@ fn view_trusted_list(app: &EntangleApp) -> Element<'_, Message> {
                     ]
                     .spacing(4),
                     Space::new().width(Length::Fill),
+                    button(text("复制公钥").size(12))
+                        .padding([6, 11])
+                        .style(theme::secondary_button)
+                        .on_press(Message::CopyText {
+                            value: dev.public_key_hex.clone(),
+                            tag: "system-service-public-key",
+                            label: "设备公钥",
+                        }),
                     button(
                         row![
                             icons::icon(icons::BOOKMARK, 12.0, p.text_secondary),

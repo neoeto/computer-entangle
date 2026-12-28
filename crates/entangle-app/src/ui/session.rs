@@ -22,6 +22,40 @@ pub fn view_session<'a>(
     state: &'a SessionWindowState,
     p: &'static UiPalette,
 ) -> Element<'a, Message> {
+    if state.handle.is_system_service_only() {
+        let status = if state.handle.is_connected() {
+            "系统服务已连接"
+        } else {
+            "系统服务连接已断开"
+        };
+        let mut content = column![
+            text(status).size(22).color(p.text_primary),
+            text("通过普通桌面连接访问已登录的会话。").color(p.text_secondary),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center);
+        if let Some(reconnect) = &state.reconnect {
+            let status = reconnect
+                .last_error
+                .as_deref()
+                .unwrap_or("正在等待自动重连");
+            content = content.push(text(status).color(p.text_secondary));
+        }
+        return container(
+            content.push(
+                button(text("断开").size(13))
+                    .style(theme::secondary_button)
+                    .on_press(Message::SessionDisconnect(window_id)),
+            ),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(theme::root_container)
+        .into();
+    }
+
     let displays = state.handle.displays();
     let telemetry = state.handle.telemetry();
     let frame = state.handle.latest_frame_for_display(state.active_display_id);

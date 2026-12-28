@@ -441,7 +441,12 @@ impl EntangleApp {
                 format!("Computer Entangle — {}", self.config.device_name)
             }
             Some(WindowKind::Session(s)) => {
-                format!("远程控制 · {} ({})", s.handle.host_name, s.handle.host_device_id)
+                let kind = if s.handle.is_system_service_only() {
+                    "系统服务"
+                } else {
+                    "远程控制"
+                };
+                format!("{kind} · {} ({})", s.handle.host_name, s.handle.host_device_id)
             }
             Some(WindowKind::Files(f)) => {
                 format!("文件传输 · {}", f.handle.host_name)
@@ -810,6 +815,9 @@ impl EntangleApp {
                 let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
+                if sess.handle.is_system_service_only() {
+                    return Task::none();
+                }
                 match event {
                     Event::Window(window::Event::Resized(new_size)) => {
                         sess.logical_size = new_size;
@@ -1370,10 +1378,15 @@ impl EntangleApp {
 
                         let session_key = self.next_session_key;
                         self.next_session_key += 1;
+                        let size = if handle.is_system_service_only() {
+                            Size::new(640.0, 420.0)
+                        } else {
+                            Size::new(1280.0, 780.0)
+                        };
                         self.pending_sessions.insert(session_key, (handle, None));
 
                         let (_id, open_task) = window::open(window::Settings {
-                            size: Size::new(1280.0, 780.0),
+                            size,
                             min_size: Some(Size::new(640.0, 420.0)),
                             icon: app_window_icon(),
                             ..window::Settings::default()

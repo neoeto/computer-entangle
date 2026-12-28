@@ -1434,6 +1434,7 @@ dependencies = [
  "entangle-transport",
  "flume",
  "futures-util",
+ "hex",
  "parking_lot",
  "ring",
  "rustls",
@@ -1446,7 +1447,9 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

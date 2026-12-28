@@ -138,6 +138,7 @@ pub struct ClientSessionHandle {
     pub connect_request: ConnectRequest,
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     ctrl_tx: mpsc::Sender<ControlMessage>,
+    system_service_only: bool,
     supports_high_refresh: bool,
     viewer_refresh: Arc<AtomicU8>,
     active_display: Arc<AtomicU32>,
@@ -241,9 +242,10 @@ impl ClientSessionHandle {
             ));
         }
 
+        let system_service_only = method == AuthMethod::SystemServiceKey;
         let key_signature = sign_session_challenge(identity, &tls_exporter, &salt);
         let pin_proof = match method {
-            AuthMethod::TrustedKey => None,
+            AuthMethod::TrustedKey | AuthMethod::SystemServiceKey => None,
             AuthMethod::PinOrPassword | AuthMethod::PinAndManualApproval => {
                 let pin = req.pin_or_password.as_deref().unwrap_or("");
                 if pin.is_empty() {
@@ -258,7 +260,7 @@ impl ClientSessionHandle {
             &ControlMessage::AuthResponse {
                 key_signature,
                 pin_proof,
-                request_trust: req.request_trust,
+                request_trust: req.request_trust && !system_service_only,
             },
             MAX_CONTROL_FRAME_BYTES,
         )
@@ -284,6 +286,77 @@ impl ClientSessionHandle {
         let capabilities = capabilities.ok_or_else(|| {
             CoreError::AuthRejected("missing host capabilities in AuthResult".into())
         })?;
+
+        if system_service_only {
+            if !displays.is_empty()
+                || !capabilities.supported_video_codecs.is_empty()
+                || capabilities.supports_audio
+                || capabilities.supports_clipboard
+                || capabilities.supports_file_transfer
+            {
+                session.close("invalid system service capabilities");
+                return Err(CoreError::AuthRejected(
+                    "系统服务声明了不支持的桌面能力".into(),
+                ));
+            }
+            let host_device_id = DeviceId(host_device_id);
+            let mut connect_request = req;
+            connect_request.pin_or_password = None;
+            connect_request.request_trust = false;
+            if let EndpointLocator::LanDirect { expected_device_id, .. } =
+                &mut connect_request.locator
+            {
+                *expected_device_id = Some(host_device_id.clone());
+            }
+            let running = Arc::new(AtomicBool::new(true));
+            let disconnect_kind = Arc::new(RwLock::new(DisconnectKind::StillConnected));
+            let reader_running = running.clone();
+            let reader_disconnect = disconnect_kind.clone();
+            tokio::spawn(async move {
+                let message = read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await;
+                match message {
+                    Ok(ControlMessage::Disconnect { reason }) => {
+                        let mut state = reader_disconnect.write();
+                        if *state == DisconnectKind::StillConnected {
+                            *state = DisconnectKind::RemoteClosed(reason);
+                        }
+                    }
+                    _ => mark_network_lost(&reader_disconnect),
+                }
+                reader_running.store(false, Ordering::Relaxed);
+            });
+            let telemetry = Arc::new(RwLock::new(SessionTelemetry {
+                route: Some(session.route_kind()),
+                ..Default::default()
+            }));
+            let (ctrl_tx, _) = mpsc::channel(1);
+            let (cursor_tx, _) = watch::channel((false, CursorShape::Arrow));
+            return Ok(Self {
+                session,
+                host_device_id,
+                host_name,
+                host_os,
+                capabilities,
+                connect_request,
+                displays: Arc::default(),
+                ctrl_tx,
+                system_service_only: true,
+                supports_high_refresh: false,
+                viewer_refresh: Arc::new(AtomicU8::new(60)),
+                active_display: Arc::new(AtomicU32::new(0)),
+                frames: Arc::default(),
+                cursor_tx,
+                telemetry,
+                audio_muted: Arc::new(AtomicBool::new(true)),
+                audio_volume: Arc::new(RwLock::new(0.0)),
+                clipboard_enabled: Arc::new(AtomicBool::new(false)),
+                clipboard_notice: Arc::default(),
+                running,
+                disconnect_kind,
+                recorder: Arc::default(),
+                next_transfer_id: Arc::new(AtomicU64::new(1)),
+            });
+        }
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let frames = Arc::new(FrameBufferSlot::new());
@@ -860,6 +933,7 @@ impl ClientSessionHandle {
             connect_request: req,
             displays: displays_arc,
             ctrl_tx,
+            system_service_only: false,
             supports_high_refresh,
             viewer_refresh,
             active_display,
@@ -879,6 +953,17 @@ impl ClientSessionHandle {
 
     pub fn is_connected(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn is_system_service_only(&self) -> bool {
+        self.system_service_only
+    }
+
+    fn require_desktop(&self) -> Result<(), CoreError> {
+        if self.system_service_only {
+            return Err(CoreError::DesktopUnavailable);
+        }
+        Ok(())
     }
 
     pub fn disconnect_kind(&self) -> DisconnectKind {
@@ -912,6 +997,7 @@ impl ClientSessionHandle {
 
     /// Start zero-reencode MP4 recording of incoming H.264/H.265 packets for `display_id`.
     pub fn start_recording(&self, display_id: u32, path: PathBuf) -> Result<(), CoreError> {
+        self.require_desktop()?;
         let rec = Mp4VideoRecorder::create(path)?;
         *self.recorder.lock() = Some((display_id, rec));
         self.request_keyframe(display_id);
@@ -1040,6 +1126,7 @@ impl ClientSessionHandle {
         &self,
         req: FileControlRequest,
     ) -> Result<FileControlResponse, CoreError> {
+        self.require_desktop()?;
         Ok(request_file_control(&self.session, req).await?)
     }
 
@@ -1097,6 +1184,7 @@ impl ClientSessionHandle {
         cancel: Arc<AtomicBool>,
         progress_tx: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<(), CoreError> {
+        self.require_desktop()?;
         client_upload_file(
             &self.session,
             transfer_id,
@@ -1117,6 +1205,7 @@ impl ClientSessionHandle {
         cancel: Arc<AtomicBool>,
         progress_tx: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<(), CoreError> {
+        self.require_desktop()?;
         client_download_file(
             &self.session,
             transfer_id,

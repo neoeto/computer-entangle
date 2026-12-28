@@ -36,6 +36,35 @@ cargo test --workspace
 cargo run -p entangle-app --release
 ```
 
+### 登录前系统服务（试验功能）
+
+被控机启动操作系统并联网后，获授权的桌面主控可以在局域网连接系统服务（UDP `29482`）。服务使用独立设备码，默认须由管理员安装。首阶段提供连接与撤权，主控会显示「系统服务已连接」。登录画面、远程解锁和 Windows `Ctrl+Alt+Del` 属于后续验证阶段，FileVault 启动解锁由 macOS 处理。
+
+1. 先用普通桌面连接完成配对。在被控端的「可信设备」列表找到要授权的主控，点「复制公钥」。
+2. 在被控机安装系统服务，并用复制的公钥运行 `allow`。每台主控单独授权。
+3. 在主控的局域网发现列表选择系统服务条目，或直接输入被控机的 `IP:29482`。连接凭据来自已配对主控的设备身份。
+
+在 Windows 解压发行包，然后用管理员 PowerShell 从解压目录运行：
+
+```powershell
+.\system-service-windows.ps1 install
+.\system-service-windows.ps1 allow <设备公钥>
+.\system-service-windows.ps1 list
+```
+
+Windows 安装脚本为域网络和专用网络的本地子网启用服务端口。
+
+在 macOS 把应用拖到「应用程序」后运行：
+
+```bash
+service="/Applications/Computer Entangle.app/Contents/Resources/system-service-macos.sh"
+sudo bash "$service" install
+sudo bash "$service" allow <设备公钥>
+sudo bash "$service" list
+```
+
+将命令中的 `<设备公钥>` 替换为复制的公钥，共 64 个十六进制字符。两端脚本均支持 `revoke <设备公钥>` 断开并撤销该设备的访问，`disable` 停止服务和开机启动，`enable` 恢复。用 `uninstall` 移除系统服务注册。服务身份与名单保存在安装目录的 `state` 中，重装会继续使用这份配置。
+
 ### 部署公网信令与中继服务器（Cloudflare Workers）
 
 ```bash
