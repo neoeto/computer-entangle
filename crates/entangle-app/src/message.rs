@@ -47,6 +47,23 @@ pub enum SessionToolbarMenu {
     Telemetry,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    Input,
+    FileTransfer,
+    Clipboard,
+    Audio,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditFilter {
+    All,
+    Session,
+    File,
+    Security,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     NoOp,
@@ -105,6 +122,12 @@ pub enum Message {
     DismissConnectError,
     KickActiveController,
     RespondApproval { request_id: u64, allow: bool },
+    RespondApprovalViewOnly(u64),
+    ToggleApprovalPermission(PermissionKind),
+    ToggleTrustedDevicePermission {
+        device_id: DeviceId,
+        kind: PermissionKind,
+    },
     RefreshPermissions,
     OpenScreenRecordingSettings,
     OpenAccessibilitySettings,
@@ -374,6 +397,7 @@ pub enum Message {
     SettingDeviceNameChanged(String),
     SettingFixedPasswordChanged(String),
     SettingToggleManualApproval(bool),
+    SettingToggleAutoLockOnDisconnect(bool),
     SettingToggleMinimizeToTray(bool),
     SettingToggleAutoStart(bool),
     SettingToggleAllowPrivacyMode(bool),
@@ -399,6 +423,10 @@ pub enum Message {
     SettingWanStunChanged(String),
     SettingSave,
     RevokeTrustedDevice(DeviceId),
+    AuditLogFilterChanged(AuditFilter),
+    AuditLogRefresh,
+    AuditLogExport,
+    AuditLogClear,
 }
 
 /// Wrapper so `ClientSessionHandle` can travel inside `Message` (requires `Debug + Clone`).

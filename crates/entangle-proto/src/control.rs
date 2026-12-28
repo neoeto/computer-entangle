@@ -91,6 +91,95 @@ pub enum SessionMode {
     Headless,
 }
 
+/// Fine-grained capability permissions granted by the Host to a Controller session.
+/// All fields default to `true` for backward compatibility with existing trusted devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPermissions {
+    /// Allow mouse, keyboard, IME & special shortcut injection (`false` = View-Only).
+    #[serde(default = "default_perm_true")]
+    pub allow_input: bool,
+    /// Allow browsing, uploading, downloading, renaming, creating & deleting files.
+    #[serde(default = "default_perm_true")]
+    pub allow_file_transfer: bool,
+    /// Allow bidirectional text/image/file clipboard synchronization.
+    #[serde(default = "default_perm_true")]
+    pub allow_clipboard: bool,
+    /// Allow system audio loopback streaming.
+    #[serde(default = "default_perm_true")]
+    pub allow_audio: bool,
+    /// Allow opening remote PTY shell terminals (also gated by host global setting).
+    #[serde(default = "default_perm_true")]
+    pub allow_terminal: bool,
+}
+
+const fn default_perm_true() -> bool {
+    true
+}
+
+impl Default for SessionPermissions {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl SessionPermissions {
+    pub const fn full() -> Self {
+        Self {
+            allow_input: true,
+            allow_file_transfer: true,
+            allow_clipboard: true,
+            allow_audio: true,
+            allow_terminal: true,
+        }
+    }
+
+    pub const fn view_only() -> Self {
+        Self {
+            allow_input: false,
+            allow_file_transfer: false,
+            allow_clipboard: false,
+            allow_audio: true,
+            allow_terminal: false,
+        }
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            allow_input: self.allow_input && other.allow_input,
+            allow_file_transfer: self.allow_file_transfer && other.allow_file_transfer,
+            allow_clipboard: self.allow_clipboard && other.allow_clipboard,
+            allow_audio: self.allow_audio && other.allow_audio,
+            allow_terminal: self.allow_terminal && other.allow_terminal,
+        }
+    }
+
+    pub const fn is_view_only(self) -> bool {
+        !self.allow_input
+    }
+
+    pub fn summary_label(self) -> String {
+        let mut items = Vec::new();
+        if self.allow_input {
+            items.push("键鼠");
+        } else {
+            items.push("仅观看");
+        }
+        if self.allow_file_transfer {
+            items.push("文件");
+        }
+        if self.allow_clipboard {
+            items.push("剪贴板");
+        }
+        if self.allow_audio {
+            items.push("音频");
+        }
+        if self.allow_terminal {
+            items.push("终端");
+        }
+        items.join(" · ")
+    }
+}
+
 /// Capabilities negotiated upon successful authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCapabilities {
@@ -310,6 +399,9 @@ pub enum ControlMessage {
 
     // Appended for System Service console session lifecycle & desktop streaming handoff.
     ConsoleSessionUpdate(ConsoleSessionStatus),
+
+    // Appended for fine-grained host-enforced session permissions (Phase 4.5).
+    SessionPermissionsUpdate(SessionPermissions),
 }
 
 #[cfg(test)]
@@ -342,5 +434,17 @@ mod tests {
                 read_framed(&mut cur, MAX_CONTROL_FRAME_BYTES).await.unwrap();
             assert_eq!(msg, decoded);
         }
+
+        let perms = SessionPermissions::view_only();
+        assert_eq!(
+            perms.intersect(SessionPermissions::full()),
+            SessionPermissions::view_only()
+        );
+        let perm_msg = ControlMessage::SessionPermissionsUpdate(perms);
+        let encoded = encode_framed(&perm_msg, MAX_CONTROL_FRAME_BYTES).unwrap();
+        let mut cur = std::io::Cursor::new(encoded);
+        let decoded: ControlMessage =
+            read_framed(&mut cur, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+        assert_eq!(perm_msg, decoded);
     }
 }

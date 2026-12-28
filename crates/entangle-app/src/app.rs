@@ -15,14 +15,15 @@ use entangle_files::{
     TransferProgress, collect_local_files_recursive, default_home_dir, list_dir, list_roots,
 };
 use entangle_identity::{
-    AddressBookEntry, AppConfig, ConfigStore, DeviceId, DeviceIdentity, ThemeMode,
+    AddressBookEntry, AppConfig, AuditLogEntry, ConfigStore, DeviceId, DeviceIdentity, ThemeMode,
 };
 use entangle_proto::{
     AnnotationCommand, AnnotationShape, AnnotationStroke, CanonicalKey, ChromaMode,
     DEFAULT_ANNOTATION_COLOR_RGBA, DEFAULT_ANNOTATION_FADE_MS, DEFAULT_ANNOTATION_HOLD_MS,
     DEFAULT_ANNOTATION_STROKE_WIDTH, DisplayInfo, FileControlRequest, FileControlResponse,
     FileEntry, InputEvent, KeyMapMode, MAX_ANNOTATION_POINTS, OsKind, QualityPreset,
-    ResolutionAdaptMode, SessionMode, SpecialCombo, TransferDirection, VideoCodecKind,
+    ResolutionAdaptMode, SessionMode, SessionPermissions, SpecialCombo, TransferDirection,
+    VideoCodecKind,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
@@ -38,8 +39,8 @@ use crate::annotation::{AnnotationStore, AnnotationTool};
 use crate::autostart;
 use crate::keymap::physical_to_canonical;
 use crate::message::{
-    ConnectIntent, ConnectedSessionPayload, HomeTab, Message, OpenedTerminalPayload,
-    SessionToolbarMenu,
+    AuditFilter, ConnectIntent, ConnectedSessionPayload, HomeTab, Message, OpenedTerminalPayload,
+    PermissionKind, SessionToolbarMenu,
 };
 use crate::renderer::pipeline::{AnnotationOverlayFrame, ViewScaleMode};
 use crate::terminal_keys::encode_terminal_key;
@@ -376,6 +377,9 @@ pub struct EntangleApp {
     pub show_pin: bool,
     pub active_controller: Option<ActiveControllerInfo>,
     pub pending_approval: Option<PendingApprovalInfo>,
+    pub approval_draft_perms: SessionPermissions,
+    pub audit_entries: Vec<AuditLogEntry>,
+    pub audit_filter: AuditFilter,
     pub permissions: PermissionStatus,
     last_permission_check: Instant,
     pub wan_status: WanSignalingStatus,
@@ -456,6 +460,7 @@ impl EntangleApp {
         let host_events_rx = host.subscribe();
         let current_pin = host.current_pin();
         let host_enabled = host.is_host_enabled();
+        let audit_entries = host.audit_log().load_recent(200);
         let (transfer_progress_tx, transfer_progress_rx) = mpsc::channel(128);
         let (terminal_lifecycle_tx, terminal_lifecycle_rx) = mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = mpsc::unbounded_channel();
@@ -518,6 +523,9 @@ impl EntangleApp {
             show_pin: true,
             active_controller: None,
             pending_approval: None,
+            approval_draft_perms: SessionPermissions::full(),
+            audit_entries,
+            audit_filter: AuditFilter::All,
             permissions: check_permissions(),
             last_permission_check: Instant::now(),
             wan_status,
@@ -790,6 +798,7 @@ impl EntangleApp {
                             .unwrap_or(1)
                     });
                     let default_sf = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
+                    let granted = handle.granted_permissions();
                     let state = SessionWindowState {
                         session_key,
                         handle,
@@ -803,14 +812,15 @@ impl EntangleApp {
                         logical_size: Size::new(1280.0, 780.0),
                         scale_factor: default_sf,
                         fullscreen: false,
-                        audio_muted: !self.config.audio_enabled,
+                        audio_muted: !self.config.audio_enabled || !granted.allow_audio,
                         audio_volume: 1.0,
-                        clipboard_enabled: self.config.clipboard_sync_enabled,
+                        clipboard_enabled: self.config.clipboard_sync_enabled
+                            && granted.allow_clipboard,
                         keymap_mode: KeyMapMode::SmartCrossOs,
                         ime_passthrough: true,
                         ime_preedit: String::new(),
                         suppressed_keys: HashSet::new(),
-                        view_only: false,
+                        view_only: !granted.allow_input,
                         privacy_mode: false,
                         exclusive_virtual_display: false,
                         auto_virtual_display_sent: false,
@@ -1200,7 +1210,7 @@ impl EntangleApp {
                                 sess.suppressed_keys.insert(key);
                                 return Task::none();
                             }
-                            if sess.view_only {
+                            if sess.view_only || !sess.handle.granted_permissions().allow_input {
                                 return Task::none();
                             }
                             let has_shortcut_mod =
@@ -1233,7 +1243,7 @@ impl EntangleApp {
                         }
                     }
                     Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
-                        if sess.view_only {
+                        if sess.view_only || !sess.handle.granted_permissions().allow_input {
                             return Task::none();
                         }
                         if let Some(key) = physical_to_canonical(physical_key) {
@@ -1256,6 +1266,10 @@ impl EntangleApp {
                     Event::Window(window::Event::FileDropped(local_path))
                         if local_path.exists() =>
                     {
+                        if !sess.handle.granted_permissions().allow_file_transfer {
+                            sess.set_notice("被控端未授予文件传输权限，无法拖放上传");
+                            return Task::none();
+                        }
                         let handle = sess.handle.clone();
                         return Task::perform(
                             async move {
@@ -1675,8 +1689,43 @@ impl EntangleApp {
                 Task::none()
             }
             Message::RespondApproval { request_id, allow } => {
-                self.host.respond_approval(request_id, allow);
+                let perms = self.approval_draft_perms;
+                self.host
+                    .respond_approval_with_permissions(request_id, allow, perms);
                 self.pending_approval = None;
+                self.approval_draft_perms = SessionPermissions::full();
+                Task::none()
+            }
+            Message::RespondApprovalViewOnly(request_id) => {
+                self.host.respond_approval_with_permissions(
+                    request_id,
+                    true,
+                    SessionPermissions::view_only(),
+                );
+                self.pending_approval = None;
+                self.approval_draft_perms = SessionPermissions::full();
+                Task::none()
+            }
+            Message::ToggleApprovalPermission(kind) => {
+                toggle_permission_kind(&mut self.approval_draft_perms, kind);
+                Task::none()
+            }
+            Message::ToggleTrustedDevicePermission { device_id, kind } => {
+                if let Some(dev) = self
+                    .config
+                    .trusted_devices
+                    .iter_mut()
+                    .find(|d| d.device_id == device_id)
+                {
+                    toggle_permission_kind(&mut dev.permissions, kind);
+                    let dev_name = dev.name.clone();
+                    let summary = dev.permissions.summary_label();
+                    self.persist_config();
+                    self.host.record_policy_audit(format!(
+                        "调整可信设备 {dev_name} ({device_id}) 权限为: {summary}"
+                    ));
+                    self.set_status_banner(format!("已更新 {dev_name} 权限: {summary}"));
+                }
                 Task::none()
             }
             Message::RefreshPermissions => {
@@ -1808,6 +1857,7 @@ impl EntangleApp {
             Message::SessionInput(win_id, event) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get(&win_id)
                     && !s.view_only
+                    && s.handle.granted_permissions().allow_input
                     && s.open_toolbar_menu.is_none()
                 {
                     s.handle.send_input(event);
@@ -1960,6 +2010,11 @@ impl EntangleApp {
             }
             Message::SessionToggleAudioMute(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if !s.handle.granted_permissions().allow_audio {
+                        s.audio_muted = true;
+                        s.set_notice("被控端未授予远程音频权限");
+                        return Task::none();
+                    }
                     s.audio_muted = !s.audio_muted;
                     s.handle.set_audio_muted(s.audio_muted);
                 }
@@ -1974,6 +2029,11 @@ impl EntangleApp {
             }
             Message::SessionToggleClipboard(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if !s.handle.granted_permissions().allow_clipboard {
+                        s.clipboard_enabled = false;
+                        s.set_notice("被控端未授予剪贴板同步权限");
+                        return Task::none();
+                    }
                     s.clipboard_enabled = !s.clipboard_enabled;
                     s.handle.set_clipboard_enabled(s.clipboard_enabled);
                 }
@@ -1999,6 +2059,11 @@ impl EntangleApp {
             }
             Message::SessionToggleViewOnly(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    if !s.handle.granted_permissions().allow_input {
+                        s.view_only = true;
+                        s.set_notice("被控端仅授予只读观摩权限，无法开启键鼠操作");
+                        return Task::none();
+                    }
                     s.view_only = !s.view_only;
                     if s.view_only {
                         s.ime_preedit.clear();
@@ -2089,7 +2154,10 @@ impl EntangleApp {
             Message::SessionImeCommit(win_id, text) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.ime_preedit.clear();
-                    if !s.view_only && !text.is_empty() {
+                    if !s.view_only
+                        && s.handle.granted_permissions().allow_input
+                        && !text.is_empty()
+                    {
                         s.handle.send_input(InputEvent::TextInput { text });
                     }
                 }
@@ -2109,7 +2177,7 @@ impl EntangleApp {
                         if combo == SpecialCombo::CtrlAltDelete {
                             s.handle.request_system_sas();
                         }
-                    } else if !s.view_only {
+                    } else if !s.view_only && s.handle.granted_permissions().allow_input {
                         s.handle.send_input(InputEvent::SpecialCombo(combo));
                     }
                 }
@@ -2126,6 +2194,10 @@ impl EntangleApp {
             Message::SessionOpenFileManager(win_id) => {
                 let handle = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.open_toolbar_menu = None;
+                    if !s.handle.granted_permissions().allow_file_transfer {
+                        s.set_notice("被控端未授予文件传输权限");
+                        return Task::none();
+                    }
                     s.handle.clone()
                 } else {
                     return Task::none();
@@ -3553,6 +3625,21 @@ impl EntangleApp {
                 self.config.require_manual_approval = v;
                 Task::none()
             }
+            Message::SettingToggleAutoLockOnDisconnect(v) => {
+                self.config.auto_lock_on_disconnect = v;
+                self.persist_config();
+                self.host.record_policy_audit(if v {
+                    "开启主控断开后自动锁屏"
+                } else {
+                    "关闭主控断开后自动锁屏"
+                });
+                self.set_status_banner(if v {
+                    "已开启主控断开连接后自动锁定本机屏幕"
+                } else {
+                    "已关闭断连自动锁屏"
+                });
+                Task::none()
+            }
             Message::SettingToggleMinimizeToTray(v) => {
                 self.config.minimize_to_tray = v;
                 self.persist_config();
@@ -3738,7 +3825,52 @@ impl EntangleApp {
                 if self.config.revoke_trusted_device(&device_id) {
                     let _ = self.store.save(&self.config);
                     self.host.update_config(|c| *c = self.config.clone());
+                    self.host
+                        .record_policy_audit(format!("移除可信设备 {device_id}"));
                     self.set_status_banner(format!("已移除可信设备 {device_id}"));
+                }
+                Task::none()
+            }
+            Message::AuditLogFilterChanged(filter) => {
+                self.audit_filter = filter;
+                Task::none()
+            }
+            Message::AuditLogRefresh => {
+                self.audit_entries = self.host.audit_log().load_recent(200);
+                self.set_status_banner("已刷新安全审计日志");
+                Task::none()
+            }
+            Message::AuditLogExport => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let home = default_home_dir();
+                let desktop = home.join("Desktop");
+                let base_dir = if desktop.is_dir() { desktop } else { home };
+                let dest = base_dir.join(format!("entangle-audit-{ts}.json"));
+                match self.host.audit_log().export_json(&dest) {
+                    Ok(count) => {
+                        self.set_status_banner(format!(
+                            "已导出 {count} 条审计日志至 {}",
+                            dest.display()
+                        ));
+                    }
+                    Err(e) => {
+                        self.set_status_banner(format!("导出审计日志失败: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::AuditLogClear => {
+                match self.host.audit_log().clear() {
+                    Ok(()) => {
+                        self.audit_entries.clear();
+                        self.set_status_banner("已清空本地安全审计日志");
+                    }
+                    Err(e) => {
+                        self.set_status_banner(format!("清空审计日志失败: {e}"));
+                    }
                 }
                 Task::none()
             }
@@ -3757,6 +3889,7 @@ impl EntangleApp {
                 Task::none()
             }
             HostEvent::ApprovalRequested(info) => {
+                self.approval_draft_perms = SessionPermissions::full();
                 self.pending_approval = Some(info);
                 Task::none()
             }
@@ -3815,6 +3948,14 @@ impl EntangleApp {
                     self.host_annotations.clear_all();
                     self.host_overlay.clear_all();
                 }
+                Task::none()
+            }
+            HostEvent::SecurityAlert(msg) => {
+                self.set_status_banner(format!("安全告警: {msg}"));
+                Task::none()
+            }
+            HostEvent::AuditLogUpdated => {
+                self.audit_entries = self.host.audit_log().load_recent(200);
                 Task::none()
             }
             HostEvent::Error(e) => {
@@ -5276,4 +5417,14 @@ fn expand_local_path(raw: &str) -> PathBuf {
         return default_home_dir().join(rest);
     }
     PathBuf::from(raw)
+}
+
+fn toggle_permission_kind(perms: &mut SessionPermissions, kind: PermissionKind) {
+    match kind {
+        PermissionKind::Input => perms.allow_input = !perms.allow_input,
+        PermissionKind::FileTransfer => perms.allow_file_transfer = !perms.allow_file_transfer,
+        PermissionKind::Clipboard => perms.allow_clipboard = !perms.allow_clipboard,
+        PermissionKind::Audio => perms.allow_audio = !perms.allow_audio,
+        PermissionKind::Terminal => perms.allow_terminal = !perms.allow_terminal,
+    }
 }

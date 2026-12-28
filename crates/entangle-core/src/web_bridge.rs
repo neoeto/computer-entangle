@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
-use entangle_identity::{DeviceId, generate_salt};
-use entangle_input::{ClipboardBridge, NativeCursorTracker, NativeInputInjector};
+use entangle_identity::{AuditEventKind, DeviceId, generate_salt};
+use entangle_input::{
+    ClipboardBridge, NativeCursorTracker, NativeInputInjector, lock_host_screen,
+};
 use entangle_media::{
     CaptureStream, EncodedPacket, NativeScreenCapturer, NextFrame, ScreenCapturer, VideoEncoder,
     VirtualDisplayGuard, codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims,
@@ -28,7 +30,7 @@ use entangle_media::{
 };
 use entangle_proto::{
     CanonicalKey, ClipboardPayload, CursorShape, DisplayInfo, InputEvent, KeyMapMode, MouseButton,
-    OsKind, QualityPreset, SpecialCombo, VideoCodecKind,
+    OsKind, QualityPreset, SessionPermissions, SpecialCombo, VideoCodecKind,
 };
 use entangle_transport::IncomingWebSession;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -47,7 +49,8 @@ use url::Url;
 
 use crate::CoreError;
 use crate::host::{
-    ActiveControllerInfo, ActiveSessionHandle, HostEvent, PendingApprovalInfo, SharedHostState,
+    ActiveControllerInfo, ActiveSessionHandle, ApprovalDecision, HostEvent, PendingApprovalInfo,
+    SharedHostState, handle_pin_failure, record_audit_event,
 };
 
 pub const WEB_PROTOCOL_VERSION: u16 = 1;
@@ -583,22 +586,26 @@ where
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| CoreError::AuthRejected("invalid pin_proof length".into()))?;
 
-    let pin = state.current_pin.read().clone();
-    let fixed_pw = state.config.read().fixed_password.clone();
-    let pin_ok = verify_web_pin_proof(&pin, &salt, &crypto.auth_exporter, &proof_bytes);
-    let fixed_ok = fixed_pw
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(|p| verify_web_pin_proof(p, &salt, &crypto.auth_exporter, &proof_bytes))
-        .unwrap_or(false);
-
-    if !pin_ok && !fixed_ok {
+    let web_source_key = format!("web:{from_device_id}");
+    if let Err(wait) = state.auth_limiter.check_allowed(&web_source_key) {
+        let secs = wait.as_secs().max(1);
+        let reason = format!("认证尝试过于频繁，请 {secs} 秒后再试");
+        record_audit_event(
+            &state,
+            &events_tx,
+            AuditEventKind::AuthFailed {
+                source: web_source_key,
+                route: "Web".into(),
+                reason: reason.clone(),
+                pin_rotated: false,
+            },
+        );
         send_encrypted_control(
             &mut ws_sink,
             &mut crypto,
             &WebHostControl::AuthResult {
                 accepted: false,
-                reason: Some("连接码或访问密码不正确".into()),
+                reason: Some(reason),
                 host_name,
                 host_os: OsKind::current().as_str().into(),
                 displays: vec![],
@@ -609,8 +616,43 @@ where
         return Ok(());
     }
 
-    // Optional manual consent dialog on Host
+    let pin = state.current_pin.read().clone();
+    let fixed_pw = state.config.read().fixed_password.clone();
+    let pin_ok = verify_web_pin_proof(&pin, &salt, &crypto.auth_exporter, &proof_bytes);
+    let fixed_ok = fixed_pw
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| verify_web_pin_proof(p, &salt, &crypto.auth_exporter, &proof_bytes))
+        .unwrap_or(false);
+
+    if !pin_ok && !fixed_ok {
+        let reason = handle_pin_failure(
+            &state,
+            &events_tx,
+            &web_source_key,
+            "Web",
+            "连接码或访问密码不正确",
+        );
+        send_encrypted_control(
+            &mut ws_sink,
+            &mut crypto,
+            &WebHostControl::AuthResult {
+                accepted: false,
+                reason: Some(reason),
+                host_name,
+                host_os: OsKind::current().as_str().into(),
+                displays: vec![],
+                supported_codecs: vec![],
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    state.auth_limiter.record_success(&web_source_key);
+
+    // Optional manual consent dialog on Host (supports granular permissions)
     let web_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443);
+    let mut granted_base_perms = SessionPermissions::full();
     if require_manual {
         let req_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
         let (tx, rx) = oneshot::channel();
@@ -622,13 +664,26 @@ where
             os: controller_os,
             remote_addr: web_addr,
         }));
-        let approved = tokio::time::timeout(Duration::from_secs(30), rx)
+        let decision = tokio::time::timeout(Duration::from_secs(30), rx)
             .await
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or(false);
+            .unwrap_or(ApprovalDecision {
+                allowed: false,
+                permissions: SessionPermissions::view_only(),
+            });
         state.pending_approvals.write().remove(&req_id);
-        if !approved {
+        if !decision.allowed {
+            record_audit_event(
+                &state,
+                &events_tx,
+                AuditEventKind::ApprovalDenied {
+                    device_id: from_device_id.clone(),
+                    device_name: format!("{controller_name} (Web)"),
+                    remote_addr: web_addr.to_string(),
+                    reason: "被控端拒绝了 Web 连接请求或等待超时".into(),
+                },
+            );
             send_encrypted_control(
                 &mut ws_sink,
                 &mut crypto,
@@ -644,7 +699,16 @@ where
             .await?;
             return Ok(());
         }
+        granted_base_perms = decision.permissions;
     }
+
+    let effective_perms = SessionPermissions {
+        allow_input: granted_base_perms.allow_input,
+        allow_file_transfer: granted_base_perms.allow_file_transfer,
+        allow_clipboard: granted_base_perms.allow_clipboard && clipboard_enabled,
+        allow_audio: granted_base_perms.allow_audio,
+        allow_terminal: granted_base_perms.allow_terminal,
+    };
 
     // 4. Enumerate displays (creating headless virtual display on macOS if none connected)
     let mut initial_virtual_display: Option<VirtualDisplayGuard> = None;
@@ -709,13 +773,17 @@ where
     let running = Arc::new(AtomicBool::new(true));
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let session_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+    let session_started_at = Instant::now();
+    let web_display_name = format!("{controller_name} (Web)");
+    let audit_device_id = from_device_id.clone();
     let ctrl_info = ActiveControllerInfo {
         session_id,
         device_id: DeviceId(from_device_id),
-        device_name: format!("{controller_name} (Web)"),
+        device_name: web_display_name.clone(),
         os: controller_os,
         remote_addr: web_addr,
         session_mode: entangle_proto::SessionMode::Desktop,
+        permissions: effective_perms,
     };
     if let Some((prev, prev_sess)) = state.active_session.write().replace((
         ctrl_info.clone(),
@@ -728,6 +796,20 @@ where
         });
     }
     let _ = events_tx.send(HostEvent::ControllerConnected(ctrl_info));
+    record_audit_event(
+        &state,
+        &events_tx,
+        AuditEventKind::SessionStarted {
+            session_id,
+            device_id: audit_device_id.clone(),
+            device_name: web_display_name.clone(),
+            os: controller_os,
+            route: "Web".into(),
+            remote_addr: web_addr.to_string(),
+            session_mode: "Desktop".into(),
+            permissions: effective_perms,
+        },
+    );
 
     // Split `crypto` into lock-free TX task (ws_sink + tx_key) and RX loop (ws_read + rx_key)
     let (tx_key, rx_key, tx_iv, rx_iv, tx_seq, rx_min_seq) = (
@@ -1000,7 +1082,7 @@ where
 
     // Optional text clipboard sync bridge on Host
     let clipboard = Arc::new(parking_lot::Mutex::new(
-        if clipboard_enabled && enable_native_input {
+        if effective_perms.allow_clipboard && enable_native_input {
             ClipboardBridge::new().ok()
         } else {
             None
@@ -1047,8 +1129,8 @@ where
         }
     });
 
-    // Native input injector
-    let mut injector = if enable_native_input {
+    // Native input injector (strictly gated by `effective_perms.allow_input`)
+    let mut injector = if enable_native_input && effective_perms.allow_input {
         NativeInputInjector::new(controller_os).ok()
     } else {
         None
@@ -1232,17 +1314,44 @@ where
     cursor_task.abort();
     writer_task.abort();
 
-    let mut active = state.active_session.write();
-    if active
-        .as_ref()
-        .is_some_and(|(info, _)| info.session_id == session_id)
-    {
-        *active = None;
-    }
+    let was_active = {
+        let mut active = state.active_session.write();
+        if active
+            .as_ref()
+            .is_some_and(|(info, _)| info.session_id == session_id)
+        {
+            *active = None;
+            true
+        } else {
+            false
+        }
+    };
+    let should_auto_lock =
+        was_active && enable_native_input && state.config.read().auto_lock_on_disconnect;
+    record_audit_event(
+        &state,
+        &events_tx,
+        AuditEventKind::SessionEnded {
+            session_id,
+            device_id: audit_device_id,
+            device_name: web_display_name,
+            route: "Web".into(),
+            duration_secs: session_started_at.elapsed().as_secs(),
+            reason: disconnect_reason.clone(),
+            auto_locked: should_auto_lock,
+        },
+    );
     let _ = events_tx.send(HostEvent::ControllerDisconnected {
         session_id,
         reason: disconnect_reason,
     });
+    if should_auto_lock {
+        tokio::task::spawn_blocking(|| {
+            if let Err(e) = lock_host_screen() {
+                tracing::warn!("auto-lock screen after Web disconnect failed: {e}");
+            }
+        });
+    }
     let _ = NativeScreenCapturer::new; // keep import clean on non-test builds
     let _ = QualityPreset::Auto;
 
@@ -1551,6 +1660,7 @@ mod tests {
         cfg.clipboard_sync_enabled = false;
         let host_ident = cfg.identity().unwrap();
 
+        let audit_log = store.audit_log_store();
         let state = Arc::new(SharedHostState {
             config: RwLock::new(cfg),
             store,
@@ -1558,6 +1668,8 @@ mod tests {
             host_enabled: AtomicBool::new(true),
             active_session: RwLock::new(None),
             pending_approvals: RwLock::new(std::collections::HashMap::new()),
+            auth_limiter: crate::auth_guard::AuthRateLimiter::new(),
+            audit_log,
             next_id: AtomicU32::new(1),
             next_chat_id: std::sync::atomic::AtomicU64::new(1),
         });

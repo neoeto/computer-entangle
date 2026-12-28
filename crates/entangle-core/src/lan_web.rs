@@ -532,6 +532,7 @@ mod tests {
         cfg.clipboard_sync_enabled = false;
         let host_ident = cfg.identity().unwrap();
 
+        let audit_log = store.audit_log_store();
         let state = Arc::new(SharedHostState {
             config: RwLock::new(cfg),
             store,
@@ -539,6 +540,8 @@ mod tests {
             host_enabled: AtomicBool::new(true),
             active_session: RwLock::new(None),
             pending_approvals: RwLock::new(std::collections::HashMap::new()),
+            auth_limiter: crate::auth_guard::AuthRateLimiter::new(),
+            audit_log,
             next_id: AtomicU32::new(1),
             next_chat_id: std::sync::atomic::AtomicU64::new(1),
         });

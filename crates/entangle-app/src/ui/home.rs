@@ -11,7 +11,7 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length};
 
 use crate::app::{AddressBookEditor, EntangleApp, PeerOnlineState};
-use crate::message::{ConnectIntent, HomeTab, Message};
+use crate::message::{ConnectIntent, HomeTab, Message, PermissionKind};
 use crate::ui::icons;
 use crate::ui::settings::view_settings;
 use crate::ui::theme::{self, UiPalette};
@@ -469,6 +469,15 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
             ]
             .spacing(5)
             .align_y(Alignment::Center),
+            row![
+                text("权限:").size(11.5).color(p.text_secondary),
+                text(ctrl.permissions.summary_label())
+                    .size(11.5)
+                    .font(theme::FONT_MEDIUM)
+                    .color(p.text_primary),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         ]
         .spacing(7);
 
@@ -529,8 +538,24 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
         );
     }
 
-    // Pending manual approval prompt
+    // Pending manual approval prompt with per-session granular permission toggles
     if let Some(req) = &app.pending_approval {
+        let dp = app.approval_draft_perms;
+        let perm_chip = |label: &'static str, enabled: bool, kind: PermissionKind| {
+            button(
+                text(label)
+                    .size(11)
+                    .font(if enabled {
+                        theme::FONT_SEMIBOLD
+                    } else {
+                        theme::FONT_MEDIUM
+                    }),
+            )
+            .padding([3, 7])
+            .style(theme::chip_button(enabled))
+            .on_press(Message::ToggleApprovalPermission(kind))
+        };
+
         col = col.push(
             container(
                 column![
@@ -546,13 +571,27 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
                     text(format!("{} ({})", req.device_name, req.remote_addr))
                         .size(12)
                         .color(p.text_primary),
+                    column![
+                        text("本次会话授权权限（点击开关）")
+                            .size(11)
+                            .color(p.text_muted),
+                        row![
+                            perm_chip("键鼠", dp.allow_input, PermissionKind::Input),
+                            perm_chip("文件", dp.allow_file_transfer, PermissionKind::FileTransfer),
+                            perm_chip("剪贴板", dp.allow_clipboard, PermissionKind::Clipboard),
+                            perm_chip("音频", dp.allow_audio, PermissionKind::Audio),
+                            perm_chip("终端", dp.allow_terminal, PermissionKind::Terminal),
+                        ]
+                        .spacing(5),
+                    ]
+                    .spacing(5),
                     row![
                         button(
                             container(text("允许").size(12).font(theme::FONT_MEDIUM))
                                 .width(Length::Fill)
                                 .center_x(Length::Fill),
                         )
-                        .padding([6, 12])
+                        .padding([6, 8])
                         .width(Length::Fill)
                         .style(theme::primary_button)
                         .on_press(Message::RespondApproval {
@@ -560,11 +599,20 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
                             allow: true,
                         }),
                         button(
+                            container(text("仅观看").size(12).font(theme::FONT_MEDIUM))
+                                .width(Length::Fill)
+                                .center_x(Length::Fill),
+                        )
+                        .padding([6, 8])
+                        .width(Length::Fill)
+                        .style(theme::secondary_button)
+                        .on_press(Message::RespondApprovalViewOnly(req.request_id)),
+                        button(
                             container(text("拒绝").size(12).font(theme::FONT_MEDIUM))
                                 .width(Length::Fill)
                                 .center_x(Length::Fill),
                         )
-                        .padding([6, 12])
+                        .padding([6, 8])
                         .width(Length::Fill)
                         .style(theme::danger_ghost_button)
                         .on_press(Message::RespondApproval {
@@ -572,7 +620,7 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
                             allow: false,
                         }),
                     ]
-                    .spacing(8),
+                    .spacing(6),
                 ]
                 .spacing(8),
             )
@@ -1627,63 +1675,99 @@ fn view_trusted_list(app: &EntangleApp) -> Element<'_, Message> {
             PeerOnlineState::LanOnline | PeerOnlineState::WanOnline => p.accent_green,
             PeerOnlineState::Offline | PeerOnlineState::Unknown => p.text_muted,
         };
+        let dev_id = dev.device_id.clone();
+        let perms = dev.permissions;
+        let perm_toggle = |label: &'static str, enabled: bool, kind: PermissionKind| {
+            let id = dev_id.clone();
+            button(
+                text(label)
+                    .size(11)
+                    .font(if enabled {
+                        theme::FONT_SEMIBOLD
+                    } else {
+                        theme::FONT_MEDIUM
+                    }),
+            )
+            .padding([3, 8])
+            .style(theme::chip_button(enabled))
+            .on_press(Message::ToggleTrustedDevicePermission {
+                device_id: id,
+                kind,
+            })
+        };
+
         list = list.push(
             container(
-                row![
-                    os_avatar(dev.os, p),
-                    column![
-                        row![
-                            status_dot(dot_color, 7.0),
-                            text(&dev.name)
-                                .size(14.5)
-                                .font(theme::FONT_SEMIBOLD)
-                                .color(p.text_primary),
-                            container(text(os_label(dev.os)).size(11))
-                                .padding([2, 8])
-                                .style(theme::badge_container(p.accent_sky)),
+                column![
+                    row![
+                        os_avatar(dev.os, p),
+                        column![
+                            row![
+                                status_dot(dot_color, 7.0),
+                                text(&dev.name)
+                                    .size(14.5)
+                                    .font(theme::FONT_SEMIBOLD)
+                                    .color(p.text_primary),
+                                container(text(os_label(dev.os)).size(11))
+                                    .padding([2, 8])
+                                    .style(theme::badge_container(p.accent_sky)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            text(dev.device_id.as_str())
+                                .size(12)
+                                .font(theme::FONT_MONO)
+                                .color(p.text_secondary),
                         ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text(dev.device_id.as_str())
-                            .size(12)
-                            .font(theme::FONT_MONO)
-                            .color(p.text_secondary),
-                    ]
-                    .spacing(4),
-                    Space::new().width(Length::Fill),
-                    button(text("复制公钥").size(12))
+                        .spacing(4),
+                        Space::new().width(Length::Fill),
+                        button(text("复制公钥").size(12))
+                            .padding([6, 11])
+                            .style(theme::secondary_button)
+                            .on_press(Message::CopyText {
+                                value: dev.public_key_hex.clone(),
+                                tag: "system-service-public-key",
+                                label: "设备公钥",
+                            }),
+                        button(
+                            row![
+                                icons::icon(icons::BOOKMARK, 12.0, p.text_secondary),
+                                text("收藏").size(12),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
                         .padding([6, 11])
                         .style(theme::secondary_button)
-                        .on_press(Message::CopyText {
-                            value: dev.public_key_hex.clone(),
-                            tag: "system-service-public-key",
-                            label: "设备公钥",
-                        }),
-                    button(
-                        row![
-                            icons::icon(icons::BOOKMARK, 12.0, p.text_secondary),
-                            text("收藏").size(12),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 11])
-                    .style(theme::secondary_button)
-                    .on_press(Message::AddressBookSaveFromTrusted(dev.clone())),
-                    button(
-                        row![
-                            icons::icon(icons::TRASH, 13.0, p.text_danger_ghost),
-                            text("移除").size(12).font(theme::FONT_MEDIUM),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 12])
-                    .style(theme::danger_ghost_button)
-                    .on_press(Message::RevokeTrustedDevice(dev.device_id.clone())),
+                        .on_press(Message::AddressBookSaveFromTrusted(dev.clone())),
+                        button(
+                            row![
+                                icons::icon(icons::TRASH, 13.0, p.text_danger_ghost),
+                                text("移除").size(12).font(theme::FONT_MEDIUM),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 12])
+                        .style(theme::danger_ghost_button)
+                        .on_press(Message::RevokeTrustedDevice(dev.device_id.clone())),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("免密接入权限:")
+                            .size(11.5)
+                            .color(p.text_muted),
+                        perm_toggle("键鼠控制", perms.allow_input, PermissionKind::Input),
+                        perm_toggle("文件传输", perms.allow_file_transfer, PermissionKind::FileTransfer),
+                        perm_toggle("剪贴板", perms.allow_clipboard, PermissionKind::Clipboard),
+                        perm_toggle("远程音频", perms.allow_audio, PermissionKind::Audio),
+                        perm_toggle("远程终端", perms.allow_terminal, PermissionKind::Terminal),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center),
+                .spacing(9),
             )
             .padding([12, 14])
             .width(Length::Fill)

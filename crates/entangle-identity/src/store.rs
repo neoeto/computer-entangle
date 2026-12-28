@@ -2,10 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
-use entangle_proto::{DEFAULT_PORT, OsKind, VideoCodecKind};
+use entangle_proto::{DEFAULT_PORT, OsKind, SessionPermissions, VideoCodecKind};
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceId, DeviceIdentity, IdentityError};
+use crate::{AuditLogStore, DeviceId, DeviceIdentity, IdentityError};
 
 /// A previously paired / trusted controller device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub struct TrustedDevice {
     pub os: OsKind,
     pub public_key_hex: String,
     pub added_unix_secs: u64,
+    #[serde(default)]
+    pub permissions: SessionPermissions,
 }
 
 impl TrustedDevice {
@@ -133,6 +135,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub allow_screen_annotation: bool,
     #[serde(default)]
+    pub auto_lock_on_disconnect: bool,
+    #[serde(default)]
     pub prefer_exclusive_virtual_display: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
@@ -164,12 +168,54 @@ impl AppConfig {
             .any(|d| d.public_key_hex == target_hex)
     }
 
+    pub fn trusted_device_permissions(&self, pubkey: &[u8; 32]) -> Option<SessionPermissions> {
+        let target_hex = hex::encode(pubkey);
+        self.trusted_devices
+            .iter()
+            .find(|d| d.public_key_hex == target_hex)
+            .map(|d| d.permissions)
+    }
+
+    pub fn update_trusted_device_permissions(
+        &mut self,
+        device_id: &DeviceId,
+        permissions: SessionPermissions,
+    ) -> bool {
+        if let Some(dev) = self
+            .trusted_devices
+            .iter_mut()
+            .find(|d| &d.device_id == device_id)
+        {
+            dev.permissions = permissions;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn add_trusted_device(
         &mut self,
         device_id: DeviceId,
         name: String,
         os: OsKind,
         pubkey: [u8; 32],
+    ) {
+        self.add_trusted_device_with_permissions(
+            device_id,
+            name,
+            os,
+            pubkey,
+            SessionPermissions::full(),
+        );
+    }
+
+    pub fn add_trusted_device_with_permissions(
+        &mut self,
+        device_id: DeviceId,
+        name: String,
+        os: OsKind,
+        pubkey: [u8; 32],
+        permissions: SessionPermissions,
     ) {
         let pk_hex = hex::encode(pubkey);
         let now = std::time::SystemTime::now()
@@ -183,6 +229,7 @@ impl AppConfig {
         {
             existing.name = name;
             existing.os = os;
+            existing.permissions = permissions;
         } else {
             self.trusted_devices.push(TrustedDevice {
                 device_id,
@@ -190,6 +237,7 @@ impl AppConfig {
                 os,
                 public_key_hex: pk_hex,
                 added_unix_secs: now,
+                permissions,
             });
         }
     }
@@ -312,6 +360,16 @@ impl ConfigStore {
         &self.path
     }
 
+    /// Persistent security audit log store located beside `config.json`.
+    pub fn audit_log_store(&self) -> AuditLogStore {
+        let audit_path = self
+            .path
+            .parent()
+            .map(|p| p.join("audit.jsonl"))
+            .unwrap_or_else(|| PathBuf::from("audit.jsonl"));
+        AuditLogStore::from_path(audit_path)
+    }
+
     pub fn load_or_create(&self) -> Result<AppConfig, IdentityError> {
         if self.path.exists() {
             let content = fs::read_to_string(&self.path)?;
@@ -340,6 +398,7 @@ impl ConfigStore {
             allow_remote_terminal: true,
             allow_virtual_display: true,
             allow_screen_annotation: true,
+            auto_lock_on_disconnect: false,
             prefer_exclusive_virtual_display: false,
             check_updates_on_startup: true,
             lan_web_enabled: true,

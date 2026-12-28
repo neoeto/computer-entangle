@@ -1,5 +1,6 @@
 //! Device identity (Ed25519), self-signed mTLS certificates, TLS-bound auth, and trust store.
 
+pub mod audit;
 pub mod auth;
 pub mod cert;
 pub mod store;
@@ -10,6 +11,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
+pub use audit::*;
 pub use auth::*;
 pub use cert::*;
 pub use store::*;

@@ -87,13 +87,89 @@ pub async fn request_file_control(
     Ok(resp)
 }
 
-/// Host handler for a single `BiStreamKind::FileTransfer` stream (handles both Upload and Download).
-pub async fn serve_file_transfer_stream<W, R>(mut send: W, mut recv: R) -> Result<(), FileError>
+/// Summary of a host-side file transfer stream for security audit logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTransferAudit {
+    pub direction: TransferDirection,
+    pub remote_path: String,
+    pub bytes: u64,
+}
+
+/// Reject a `FileControl` stream when the host did not grant file-transfer permission.
+pub async fn reject_file_control_stream<W, R>(
+    mut send: W,
+    mut recv: R,
+    reason: &str,
+) -> Result<(), FileError>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    let offer: FileTransferMessage = read_framed(&mut recv, MAX_FILE_FRAME_BYTES).await?;
+    if read_framed::<_, FileControlRequest>(&mut recv, MAX_FILE_FRAME_BYTES)
+        .await
+        .is_ok()
+    {
+        let _ = write_framed(
+            &mut send,
+            &FileControlResponse::Error(reason.to_string()),
+            MAX_FILE_FRAME_BYTES,
+        )
+        .await;
+        let _ = send.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Reject a `FileTransfer` stream when the host did not grant file-transfer permission.
+pub async fn reject_file_transfer_stream<W, R>(
+    mut send: W,
+    mut recv: R,
+    reason: &str,
+) -> Result<(), FileError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    if let Ok(FileTransferMessage::Offer { transfer_id, .. }) =
+        read_framed::<_, FileTransferMessage>(&mut recv, MAX_FILE_FRAME_BYTES).await
+    {
+        let _ = write_framed(
+            &mut send,
+            &FileTransferMessage::Reject {
+                transfer_id,
+                reason: reason.to_string(),
+            },
+            MAX_FILE_FRAME_BYTES,
+        )
+        .await;
+        let _ = send.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Host handler for a single `BiStreamKind::FileTransfer` stream (handles both Upload and Download).
+pub async fn serve_file_transfer_stream<W, R>(send: W, recv: R) -> Result<(), FileError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let (_, res) = serve_file_transfer_stream_audited(send, recv).await;
+    res
+}
+
+/// Host handler for a `BiStreamKind::FileTransfer` stream returning transfer metadata for audit logs.
+pub async fn serve_file_transfer_stream_audited<W, R>(
+    mut send: W,
+    mut recv: R,
+) -> (Option<FileTransferAudit>, Result<(), FileError>)
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let offer: FileTransferMessage = match read_framed(&mut recv, MAX_FILE_FRAME_BYTES).await {
+        Ok(m) => m,
+        Err(e) => return (None, Err(e.into())),
+    };
     let FileTransferMessage::Offer {
         transfer_id,
         direction,
@@ -102,7 +178,7 @@ where
         requested_offset,
     } = offer
     else {
-        return Err(FileError::Rejected("expected Offer message".into()));
+        return (None, Err(FileError::Rejected("expected Offer message".into())));
     };
 
     let target = PathBuf::from(&remote_path);
@@ -119,7 +195,7 @@ where
                 .unwrap_or(0)
                 .min(total_size);
 
-            write_framed(
+            if let Err(e) = write_framed(
                 &mut send,
                 &FileTransferMessage::Accept {
                     transfer_id,
@@ -128,9 +204,19 @@ where
                 },
                 MAX_FILE_FRAME_BYTES,
             )
-            .await?;
+            .await
+            {
+                return (
+                    Some(FileTransferAudit {
+                        direction,
+                        remote_path,
+                        bytes: total_size,
+                    }),
+                    Err(e.into()),
+                );
+            }
 
-            receive_chunks_into_part(
+            let res = receive_chunks_into_part(
                 &mut send,
                 &mut recv,
                 transfer_id,
@@ -141,7 +227,15 @@ where
                 None,
                 None,
             )
-            .await
+            .await;
+            (
+                Some(FileTransferAudit {
+                    direction,
+                    remote_path,
+                    bytes: total_size,
+                }),
+                res,
+            )
         }
         TransferDirection::Download => {
             // Host is SENDING a local file to the controller.
@@ -157,7 +251,14 @@ where
                         MAX_FILE_FRAME_BYTES,
                     )
                     .await;
-                    return Ok(());
+                    return (
+                        Some(FileTransferAudit {
+                            direction,
+                            remote_path,
+                            bytes: 0,
+                        }),
+                        Err(FileError::Rejected("path is not a regular file".into())),
+                    );
                 }
                 Err(e) => {
                     let _ = write_framed(
@@ -169,13 +270,20 @@ where
                         MAX_FILE_FRAME_BYTES,
                     )
                     .await;
-                    return Ok(());
+                    return (
+                        Some(FileTransferAudit {
+                            direction,
+                            remote_path,
+                            bytes: 0,
+                        }),
+                        Err(FileError::Io(e)),
+                    );
                 }
             };
 
             let file_size = meta.len();
             let start_offset = requested_offset.min(file_size);
-            write_framed(
+            if let Err(e) = write_framed(
                 &mut send,
                 &FileTransferMessage::Accept {
                     transfer_id,
@@ -184,9 +292,19 @@ where
                 },
                 MAX_FILE_FRAME_BYTES,
             )
-            .await?;
+            .await
+            {
+                return (
+                    Some(FileTransferAudit {
+                        direction,
+                        remote_path,
+                        bytes: file_size,
+                    }),
+                    Err(e.into()),
+                );
+            }
 
-            send_file_chunks(
+            let res = send_file_chunks(
                 &mut send,
                 &mut recv,
                 transfer_id,
@@ -197,7 +315,15 @@ where
                 None,
                 None,
             )
-            .await
+            .await;
+            (
+                Some(FileTransferAudit {
+                    direction,
+                    remote_path,
+                    bytes: file_size,
+                }),
+                res,
+            )
         }
     }
 }

@@ -1,11 +1,13 @@
-use entangle_identity::ThemeMode;
+use entangle_identity::{AuditEventKind, AuditLogEntry, ThemeMode};
 use entangle_proto::VideoCodecKind;
 use entangle_transport::WanSignalingStatus;
-use iced::widget::{Space, button, column, container, row, rule, text, text_input, toggler};
+use iced::widget::{
+    Column, Space, button, column, container, row, rule, scrollable, text, text_input, toggler,
+};
 use iced::{Alignment, Color, Element, Length};
 
 use crate::app::EntangleApp;
-use crate::message::Message;
+use crate::message::{AuditFilter, Message};
 use crate::ui::theme::UiPalette;
 use crate::ui::{icons, theme};
 use crate::updater::CURRENT_VERSION;
@@ -116,9 +118,16 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
             ),
             toggle_row(
                 "陌生设备接入需本机人工确认",
-                "未在可信列表中的主控端发起连接时，弹出本机二次确认提示",
+                "未在可信列表中的主控端发起连接时，弹出本机二次确认提示（支持按会话勾选细粒度权限）",
                 app.config.require_manual_approval,
                 Message::SettingToggleManualApproval,
+                p,
+            ),
+            toggle_row(
+                "主控断开连接后自动锁定本机屏幕",
+                "当远程桌面控制会话结束时自动锁定操作系统屏幕，防止无人值守主机保持解锁状态",
+                app.config.auto_lock_on_disconnect,
+                Message::SettingToggleAutoLockOnDisconnect,
                 p,
             ),
             toggle_row(
@@ -377,10 +386,276 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
             .on_press(Message::SettingSave),
         ]
         .padding([6, 0]),
+        rule::horizontal(1).style(theme::rule_style),
+        // Section 4: Local Security Audit Log
+        view_audit_log_section(app, p),
     ]
     .spacing(16)
     .padding([4, 4])
     .into()
+}
+
+fn view_audit_log_section<'a>(
+    app: &'a EntangleApp,
+    p: &'static UiPalette,
+) -> Element<'a, Message> {
+    let filter_btn = |label: &'static str, filter: AuditFilter| {
+        let active = app.audit_filter == filter;
+        button(
+            text(label)
+                .size(11.5)
+                .font(if active {
+                    theme::FONT_SEMIBOLD
+                } else {
+                    theme::FONT_MEDIUM
+                }),
+        )
+        .padding([4, 10])
+        .style(theme::segmented_tab_button(active))
+        .on_press(Message::AuditLogFilterChanged(filter))
+    };
+
+    let filtered: Vec<&AuditLogEntry> = app
+        .audit_entries
+        .iter()
+        .filter(|e| match app.audit_filter {
+            AuditFilter::All => true,
+            AuditFilter::Session => e.category_tag() == "session",
+            AuditFilter::File => e.category_tag() == "file",
+            AuditFilter::Security => e.category_tag() == "security",
+        })
+        .collect();
+
+    let list_body: Element<'a, Message> = if filtered.is_empty() {
+        container(
+            text("暂无匹配的安全审计记录")
+                .size(12)
+                .color(p.text_muted),
+        )
+        .width(Length::Fill)
+        .padding([24, 16])
+        .center_x(Length::Fill)
+        .into()
+    } else {
+        let mut rows = Column::new().spacing(6);
+        for entry in filtered.iter().take(120) {
+            let (badge_text, badge_color, detail) = format_audit_entry(entry, p);
+            let ts = format_unix_utc(entry.timestamp_unix_secs);
+            rows = rows.push(
+                container(
+                    row![
+                        container(
+                            text(badge_text)
+                                .size(10.5)
+                                .font(theme::FONT_SEMIBOLD),
+                        )
+                        .padding([2, 7])
+                        .style(theme::badge_container(badge_color)),
+                        column![
+                            text(detail).size(12).color(p.text_primary),
+                            text(ts)
+                                .size(10.5)
+                                .font(theme::FONT_MONO)
+                                .color(p.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(theme::item_container),
+            );
+        }
+        scrollable(rows)
+            .height(Length::Fixed(240.0))
+            .direction(theme::slim_scrollbar())
+            .style(theme::scrollable_style)
+            .into()
+    };
+
+    column![
+        section_header(icons::SHIELD_ALERT, p.accent_amber, "本地安全审计日志", None, p),
+        text("持久化记录本机被控端的连接认证失败、自动轮换连接码、拒绝接入、会话起止、文件传输与安全策略变更（仅存于本机）。")
+            .size(11.5)
+            .color(p.text_muted),
+        row![
+            container(
+                row![
+                    filter_btn("全部", AuditFilter::All),
+                    filter_btn("会话", AuditFilter::Session),
+                    filter_btn("文件", AuditFilter::File),
+                    filter_btn("安全告警", AuditFilter::Security),
+                ]
+                .spacing(4),
+            )
+            .padding(3)
+            .style(theme::inset_well_container),
+            Space::new().width(Length::Fill),
+            button(
+                row![
+                    icons::icon(icons::REFRESH, 12.0, p.text_secondary),
+                    text("刷新").size(11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(theme::secondary_button)
+            .on_press(Message::AuditLogRefresh),
+            button(
+                row![
+                    icons::icon(icons::DOWNLOAD, 12.0, p.text_secondary),
+                    text("导出 JSON").size(11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(theme::secondary_button)
+            .on_press(Message::AuditLogExport),
+            button(
+                row![
+                    icons::icon(icons::TRASH, 12.0, p.text_danger_ghost),
+                    text("清空").size(11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(theme::danger_ghost_button)
+            .on_press(Message::AuditLogClear),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        container(list_body)
+            .padding(8)
+            .width(Length::Fill)
+            .style(theme::inset_well_container),
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn format_audit_entry(
+    entry: &AuditLogEntry,
+    p: &'static UiPalette,
+) -> (&'static str, Color, String) {
+    match &entry.kind {
+        AuditEventKind::AuthFailed {
+            source,
+            route,
+            reason,
+            pin_rotated,
+        } => {
+            let suffix = if *pin_rotated {
+                " [已自动轮换连接码]"
+            } else {
+                ""
+            };
+            (
+                "认证失败",
+                p.accent_red,
+                format!("[{route}] 来源 {source}: {reason}{suffix}"),
+            )
+        }
+        AuditEventKind::ApprovalDenied {
+            device_name,
+            device_id,
+            remote_addr,
+            reason,
+        } => (
+            "拒绝接入",
+            p.accent_amber,
+            format!("{device_name} ({device_id} · {remote_addr}): {reason}"),
+        ),
+        AuditEventKind::SessionStarted {
+            device_name,
+            route,
+            remote_addr,
+            session_mode,
+            permissions,
+            ..
+        } => (
+            "会话开始",
+            p.accent_green,
+            format!(
+                "{device_name} [{route}/{session_mode}] ({remote_addr}) · 权限: {}",
+                permissions.summary_label()
+            ),
+        ),
+        AuditEventKind::SessionEnded {
+            device_name,
+            route,
+            duration_secs,
+            reason,
+            auto_locked,
+            ..
+        } => {
+            let lock_tag = if *auto_locked { " · 已自动锁屏" } else { "" };
+            (
+                "会话结束",
+                p.accent_sky,
+                format!(
+                    "{device_name} [{route}] 时长 {}s · {reason}{lock_tag}",
+                    duration_secs
+                ),
+            )
+        }
+        AuditEventKind::FileTransferred {
+            device_name,
+            direction,
+            remote_path,
+            bytes,
+            ok,
+            ..
+        } => (
+            "文件传输",
+            if *ok { p.accent_cyan } else { p.accent_red },
+            format!(
+                "{device_name} [{direction}] {remote_path} ({}, {})",
+                format_bytes_compact(*bytes),
+                if *ok { "成功" } else { "失败" }
+            ),
+        ),
+        AuditEventKind::SecurityPolicyChanged { detail } => {
+            ("策略变更", p.accent_indigo, detail.clone())
+        }
+    }
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(mo <= 2);
+    format!("{year:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
 fn section_header<'a>(

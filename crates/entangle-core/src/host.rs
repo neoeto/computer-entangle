@@ -5,16 +5,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use entangle_files::{
     ClipboardFileVault, IndexClipboardOutcome, create_session_clipboard_staging_dir,
-    fetch_clipboard_file_offer, serve_clipboard_file_stream, serve_file_control_stream,
-    serve_file_transfer_stream,
+    fetch_clipboard_file_offer, reject_file_control_stream, reject_file_transfer_stream,
+    serve_clipboard_file_stream, serve_file_control_stream, serve_file_transfer_stream_audited,
 };
 use entangle_identity::{
-    AppConfig, ConfigStore, DeviceId, generate_salt, generate_six_digit_pin, verify_pin_proof,
-    verify_session_challenge,
+    AppConfig, AuditEventKind, AuditLogStore, ConfigStore, DeviceId, generate_salt,
+    generate_six_digit_pin, verify_pin_proof, verify_session_challenge,
 };
 use entangle_input::{
     ClipboardBridge, LocalClipboardUpdate, NativeCursorTracker, NativeInputInjector,
-    PrivacyModeGuard,
+    PrivacyModeGuard, lock_host_screen,
 };
 use entangle_media::{
     AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError,
@@ -27,13 +27,14 @@ use entangle_proto::{
     AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo,
     HostCapabilities, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2,
     PROTOCOL_V3, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage,
-    SessionMode, VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
+    SessionMode, SessionPermissions, VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
 };
 use entangle_transport::{QuicTransport, TransportSession};
 use parking_lot::RwLock;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::CoreError;
+use crate::auth_guard::AuthRateLimiter;
 
 /// Information about a currently connected remote controller.
 #[derive(Debug, Clone)]
@@ -44,6 +45,14 @@ pub struct ActiveControllerInfo {
     pub os: OsKind,
     pub remote_addr: SocketAddr,
     pub session_mode: SessionMode,
+    pub permissions: SessionPermissions,
+}
+
+/// Decision returned by the Host UI for a pending manual approval request.
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalDecision {
+    pub allowed: bool,
+    pub permissions: SessionPermissions,
 }
 
 /// Pending manual consent request shown in the Host UI when `require_manual_approval` is enabled.
@@ -76,6 +85,8 @@ pub enum HostEvent {
         session_id: u64,
         blank_screen: bool,
     },
+    SecurityAlert(String),
+    AuditLogUpdated,
     Error(String),
 }
 
@@ -106,9 +117,55 @@ pub(crate) struct SharedHostState {
     pub(crate) current_pin: RwLock<String>,
     pub(crate) host_enabled: AtomicBool,
     pub(crate) active_session: RwLock<Option<(ActiveControllerInfo, ActiveSessionHandle)>>,
-    pub(crate) pending_approvals: RwLock<std::collections::HashMap<u64, oneshot::Sender<bool>>>,
+    pub(crate) pending_approvals: RwLock<std::collections::HashMap<u64, oneshot::Sender<ApprovalDecision>>>,
+    pub(crate) auth_limiter: AuthRateLimiter,
+    pub(crate) audit_log: AuditLogStore,
     pub(crate) next_id: AtomicU32,
     pub(crate) next_chat_id: AtomicU64,
+}
+
+pub(crate) fn record_audit_event(
+    state: &SharedHostState,
+    events_tx: &broadcast::Sender<HostEvent>,
+    kind: AuditEventKind,
+) {
+    if state.audit_log.append(kind).is_ok() {
+        let _ = events_tx.send(HostEvent::AuditLogUpdated);
+    }
+}
+
+pub(crate) fn handle_pin_failure(
+    state: &SharedHostState,
+    events_tx: &broadcast::Sender<HostEvent>,
+    source_key: &str,
+    route: &str,
+    base_reason: &str,
+) -> String {
+    let outcome = state.auth_limiter.record_failure(source_key, true);
+    if outcome.rotate_pin {
+        let new_pin = generate_six_digit_pin();
+        *state.current_pin.write() = new_pin.clone();
+        let _ = events_tx.send(HostEvent::PinChanged(new_pin));
+        let _ = events_tx.send(HostEvent::SecurityAlert(
+            "检测到连续多次连接码认证失败，已自动刷新 6 位连接码".into(),
+        ));
+    }
+    let reason = if let Some(backoff) = outcome.backoff {
+        format!("{base_reason}（请 {} 秒后再试）", backoff.as_secs().max(1))
+    } else {
+        base_reason.to_string()
+    };
+    record_audit_event(
+        state,
+        events_tx,
+        AuditEventKind::AuthFailed {
+            source: source_key.to_string(),
+            route: route.to_string(),
+            reason: reason.clone(),
+            pin_rotated: outcome.rotate_pin,
+        },
+    );
+    reason
 }
 
 /// Handle for controlling the running `HostService` from any UI or headless daemon.
@@ -143,6 +200,7 @@ impl HostServiceHandle {
             config.lan_web_port
         };
 
+        let audit_log = store.audit_log_store();
         let state = Arc::new(SharedHostState {
             config: RwLock::new(config),
             store,
@@ -150,6 +208,8 @@ impl HostServiceHandle {
             host_enabled,
             active_session: RwLock::new(None),
             pending_approvals: RwLock::new(std::collections::HashMap::new()),
+            auth_limiter: AuthRateLimiter::new(),
+            audit_log,
             next_id: AtomicU32::new(1),
             next_chat_id: AtomicU64::new(1),
         });
@@ -311,6 +371,7 @@ impl HostServiceHandle {
     pub fn rotate_pin(&self) -> String {
         let new_pin = generate_six_digit_pin();
         *self.state.current_pin.write() = new_pin.clone();
+        self.state.auth_limiter.reset_global_pin_failures();
         let _ = self.events_tx.send(HostEvent::PinChanged(new_pin.clone()));
         new_pin
     }
@@ -396,9 +457,35 @@ impl HostServiceHandle {
     }
 
     pub fn respond_approval(&self, request_id: u64, allow: bool) {
+        self.respond_approval_with_permissions(request_id, allow, SessionPermissions::full());
+    }
+
+    pub fn respond_approval_with_permissions(
+        &self,
+        request_id: u64,
+        allow: bool,
+        permissions: SessionPermissions,
+    ) {
         if let Some(tx) = self.state.pending_approvals.write().remove(&request_id) {
-            let _ = tx.send(allow);
+            let _ = tx.send(ApprovalDecision {
+                allowed: allow,
+                permissions,
+            });
         }
+    }
+
+    pub fn audit_log(&self) -> AuditLogStore {
+        self.state.audit_log.clone()
+    }
+
+    pub fn record_policy_audit(&self, detail: impl Into<String>) {
+        record_audit_event(
+            &self.state,
+            &self.events_tx,
+            AuditEventKind::SecurityPolicyChanged {
+                detail: detail.into(),
+            },
+        );
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
@@ -410,6 +497,34 @@ impl HostServiceHandle {
         f(&mut cfg);
         let _ = self.state.store.save(&cfg);
     }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_pin_failure_for_test(&self, source_key: &str) -> String {
+        handle_pin_failure(
+            &self.state,
+            &self.events_tx,
+            source_key,
+            "Web",
+            "连接码或访问密码不正确",
+        )
+    }
+}
+
+async fn send_auth_rejection(ctrl_send: &mut quinn::SendStream, reason: String) {
+    let _ = write_framed(
+        ctrl_send,
+        &ControlMessage::AuthResult {
+            accepted: false,
+            reason: Some(reason),
+            capabilities: None,
+            displays: vec![],
+        },
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await;
+    let _ = ctrl_send.finish();
+    // Wait briefly for the peer to consume the rejection frame before dropping the QUIC connection
+    let _ = tokio::time::timeout(Duration::from_millis(400), ctrl_send.stopped()).await;
 }
 
 async fn handle_incoming_session(
@@ -446,17 +561,9 @@ async fn handle_incoming_session(
         protocol_version,
         PROTOCOL_VERSION | PROTOCOL_V3 | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
     ) {
-        let _ = write_framed(
+        send_auth_rejection(
             &mut ctrl_send,
-            &ControlMessage::AuthResult {
-                accepted: false,
-                reason: Some(format!(
-                    "协议版本不兼容 (对端 v{protocol_version}, 本机 v{PROTOCOL_VERSION})"
-                )),
-                capabilities: None,
-                displays: vec![],
-            },
-            MAX_CONTROL_FRAME_BYTES,
+            format!("协议版本不兼容 (对端 v{protocol_version}, 本机 v{PROTOCOL_VERSION})"),
         )
         .await;
         return Ok(());
@@ -468,31 +575,59 @@ async fn handle_incoming_session(
     // Bind protocol identity strictly to the mTLS certificate public key!
     if public_key != peer_cert_pk || DeviceId::from_public_key(&peer_cert_pk).as_str() != device_id
     {
-        let _ = write_framed(
-            &mut ctrl_send,
-            &ControlMessage::AuthResult {
-                accepted: false,
-                reason: Some("设备证书身份校验失败".into()),
-                capabilities: None,
-                displays: vec![],
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
+        send_auth_rejection(&mut ctrl_send, "设备证书身份校验失败".into()).await;
         return Ok(());
     }
 
-    let (is_trusted, require_manual, host_identity, host_name, preferred_codec, audio_allowed) = {
+    let (
+        trusted_perms,
+        require_manual,
+        host_identity,
+        host_name,
+        preferred_codec,
+        audio_allowed,
+        clipboard_global,
+        terminal_global,
+    ) = {
         let cfg = state.config.read();
         (
-            cfg.is_trusted_pubkey(&peer_cert_pk),
+            cfg.trusted_device_permissions(&peer_cert_pk),
             cfg.require_manual_approval,
             cfg.identity()?,
             cfg.device_name.clone(),
             cfg.preferred_codec,
             cfg.audio_enabled,
+            cfg.clipboard_sync_enabled,
+            cfg.allow_remote_terminal,
         )
     };
+    let is_trusted = trusted_perms.is_some();
+    let route_label = session.route_kind().label().to_string();
+    let source_key = if session.route_kind() == entangle_transport::TransportRouteKind::WanRelayed {
+        format!("wan:{device_id}")
+    } else {
+        format!("quic:{}", session.remote_address().ip())
+    };
+
+    // Pre-check brute-force cooldown BEFORE running expensive Argon2id PIN verification
+    if !is_trusted
+        && let Err(remaining) = state.auth_limiter.check_allowed(&source_key)
+    {
+        let secs = remaining.as_secs().max(1);
+        let reason = format!("尝试过于频繁，请在 {secs} 秒后重试");
+        record_audit_event(
+            &state,
+            &events_tx,
+            AuditEventKind::AuthFailed {
+                source: source_key,
+                route: route_label,
+                reason: reason.clone(),
+                pin_rotated: false,
+            },
+        );
+        send_auth_rejection(&mut ctrl_send, reason).await;
+        return Ok(());
+    }
 
     let method = if is_trusted {
         AuthMethod::TrustedKey
@@ -530,34 +665,14 @@ async fn handle_incoming_session(
 
     // Always verify Ed25519 signature over (tls_exporter || salt)
     if verify_session_challenge(&peer_cert_pk, &tls_exporter, &salt, &key_signature).is_err() {
-        let _ = write_framed(
-            &mut ctrl_send,
-            &ControlMessage::AuthResult {
-                accepted: false,
-                reason: Some("设备签名校验失败".into()),
-                capabilities: None,
-                displays: vec![],
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
+        send_auth_rejection(&mut ctrl_send, "设备签名校验失败".into()).await;
         return Ok(());
     }
 
     // Verify PIN or fixed password unless already trusted
     if method != AuthMethod::TrustedKey {
         let Some(proof) = pin_proof else {
-            let _ = write_framed(
-                &mut ctrl_send,
-                &ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: Some("需要输入 6 位连接码或访问密码".into()),
-                    capabilities: None,
-                    displays: vec![],
-                },
-                MAX_CONTROL_FRAME_BYTES,
-            )
-            .await;
+            send_auth_rejection(&mut ctrl_send, "需要输入 6 位连接码或访问密码".into()).await;
             return Ok(());
         };
 
@@ -571,22 +686,21 @@ async fn handle_incoming_session(
             .unwrap_or(false);
 
         if !pin_ok && !fixed_ok {
-            let _ = write_framed(
-                &mut ctrl_send,
-                &ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: Some("连接码或访问密码不正确".into()),
-                    capabilities: None,
-                    displays: vec![],
-                },
-                MAX_CONTROL_FRAME_BYTES,
-            )
-            .await;
+            let reason = handle_pin_failure(
+                &state,
+                &events_tx,
+                &source_key,
+                &route_label,
+                "连接码或访问密码不正确",
+            );
+            send_auth_rejection(&mut ctrl_send, reason).await;
             return Ok(());
         }
+        state.auth_limiter.record_success(&source_key);
     }
 
-    // Optional manual consent dialog
+    // Optional manual consent dialog (supports granular permissions chosen by host user)
+    let mut granted_base_perms = trusted_perms.unwrap_or_else(SessionPermissions::full);
     if method == AuthMethod::PinAndManualApproval {
         let req_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
         let (tx, rx) = oneshot::channel();
@@ -598,38 +712,52 @@ async fn handle_incoming_session(
             os: controller_os,
             remote_addr: session.remote_address(),
         }));
-        let approved = tokio::time::timeout(Duration::from_secs(30), rx)
+        let decision = tokio::time::timeout(Duration::from_secs(30), rx)
             .await
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or(false);
+            .unwrap_or(ApprovalDecision {
+                allowed: false,
+                permissions: SessionPermissions::view_only(),
+            });
         state.pending_approvals.write().remove(&req_id);
-        if !approved {
-            let _ = write_framed(
-                &mut ctrl_send,
-                &ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: Some("被控端拒绝了连接请求或等待超时".into()),
-                    capabilities: None,
-                    displays: vec![],
+        if !decision.allowed {
+            record_audit_event(
+                &state,
+                &events_tx,
+                AuditEventKind::ApprovalDenied {
+                    device_id: device_id.clone(),
+                    device_name: device_name.clone(),
+                    remote_addr: session.remote_address().to_string(),
+                    reason: "被控端拒绝了连接请求或等待超时".into(),
                 },
-                MAX_CONTROL_FRAME_BYTES,
-            )
-            .await;
+            );
+            send_auth_rejection(&mut ctrl_send, "被控端拒绝了连接请求或等待超时".into()).await;
             return Ok(());
         }
+        granted_base_perms = decision.permissions;
     }
 
     if request_trust && !is_trusted {
         let mut cfg = state.config.write();
-        cfg.add_trusted_device(
+        cfg.add_trusted_device_with_permissions(
             DeviceId(device_id.clone()),
             device_name.clone(),
             controller_os,
             peer_cert_pk,
+            granted_base_perms,
         );
         let _ = state.store.save(&cfg);
     }
+
+    // Intersect per-device / approval permissions with host global safety toggles
+    let effective_perms = SessionPermissions {
+        allow_input: granted_base_perms.allow_input,
+        allow_file_transfer: granted_base_perms.allow_file_transfer,
+        allow_clipboard: granted_base_perms.allow_clipboard && clipboard_global,
+        allow_audio: granted_base_perms.allow_audio && audio_allowed,
+        allow_terminal: granted_base_perms.allow_terminal && terminal_global,
+    };
 
     let mut initial_virtual_display: Option<VirtualDisplayGuard> = None;
     let mut displays = capturer.list_displays().unwrap_or_default();
@@ -675,14 +803,13 @@ async fn handle_incoming_session(
         }];
     }
 
-    let allow_terminal_initial = state.config.read().allow_remote_terminal;
     let caps = HostCapabilities {
         os: OsKind::current(),
         host_name,
         supported_video_codecs: supported_video_codecs(),
-        supports_audio: audio_allowed,
-        supports_file_transfer: true,
-        supports_clipboard: true,
+        supports_audio: effective_perms.allow_audio,
+        supports_file_transfer: effective_perms.allow_file_transfer,
+        supports_clipboard: effective_perms.allow_clipboard,
     };
 
     write_framed(
@@ -702,12 +829,21 @@ async fn handle_incoming_session(
         write_framed(
             &mut ctrl_send,
             &ControlMessage::HostFeatureFlags {
-                supports_headless: true,
-                supports_terminal: allow_terminal_initial,
+                supports_headless: effective_perms.allow_file_transfer
+                    || effective_perms.allow_terminal,
+                supports_terminal: effective_perms.allow_terminal,
             },
             MAX_CONTROL_FRAME_BYTES,
         )
         .await?;
+        if supports_v4 {
+            write_framed(
+                &mut ctrl_send,
+                &ControlMessage::SessionPermissionsUpdate(effective_perms),
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await?;
+        }
 
         match tokio::time::timeout(
             Duration::from_millis(1_500),
@@ -727,15 +863,34 @@ async fn handle_incoming_session(
         SessionMode::Desktop
     };
 
+    let session_started_at = Instant::now();
     let session_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
     let ctrl_info = ActiveControllerInfo {
         session_id,
-        device_id: DeviceId(device_id),
-        device_name,
+        device_id: DeviceId(device_id.clone()),
+        device_name: device_name.clone(),
         os: controller_os,
         remote_addr: session.remote_address(),
         session_mode,
+        permissions: effective_perms,
     };
+    record_audit_event(
+        &state,
+        &events_tx,
+        AuditEventKind::SessionStarted {
+            session_id,
+            device_id: device_id.clone(),
+            device_name: device_name.clone(),
+            os: controller_os,
+            route: route_label.clone(),
+            remote_addr: session.remote_address().to_string(),
+            session_mode: match session_mode {
+                SessionMode::Desktop => "Desktop".into(),
+                SessionMode::Headless => "Headless".into(),
+            },
+            permissions: effective_perms,
+        },
+    );
 
     // Shared control outbound channel (for Pong, ClipboardSync, DisplayList, VirtualDisplayState, ChatMessage)
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
@@ -762,11 +917,12 @@ async fn handle_incoming_session(
     // Headless file/terminal direct session: zero screen capture, zero virtual display,
     // zero video encoding, zero audio loopback, zero cursor/clipboard/input overhead.
     if session_mode == SessionMode::Headless {
-        let supports_terminal = state.config.read().allow_remote_terminal;
+        let supports_terminal =
+            effective_perms.allow_terminal && state.config.read().allow_remote_terminal;
         write_framed(
             &mut ctrl_send,
             &ControlMessage::HeadlessModeAck {
-                supports_file_transfer: true,
+                supports_file_transfer: effective_perms.allow_file_transfer,
                 supports_terminal,
             },
             MAX_CONTROL_FRAME_BYTES,
@@ -788,7 +944,10 @@ async fn handle_incoming_session(
         let stream_session = session.clone();
         let stream_running = running.clone();
         let stream_state = state.clone();
+        let stream_events = events_tx.clone();
         let stream_terminals = active_terminals.clone();
+        let audit_dev_id = device_id.clone();
+        let audit_dev_name = device_name.clone();
         let stream_task = tokio::spawn(async move {
             while stream_running.load(Ordering::Relaxed) {
                 let Ok((stream_kind, s_send, s_recv)) = stream_session.accept_bi_stream().await
@@ -796,15 +955,54 @@ async fn handle_incoming_session(
                     break;
                 };
                 let term_running = stream_running.clone();
-                let allow_term = stream_state.config.read().allow_remote_terminal;
+                let allow_term = effective_perms.allow_terminal
+                    && stream_state.config.read().allow_remote_terminal;
                 let term_counter = stream_terminals.clone();
+                let s_state = stream_state.clone();
+                let s_events = stream_events.clone();
+                let s_dev_id = audit_dev_id.clone();
+                let s_dev_name = audit_dev_name.clone();
                 tokio::spawn(async move {
                     match stream_kind {
                         BiStreamKind::FileControl => {
-                            let _ = serve_file_control_stream(s_send, s_recv).await;
+                            if effective_perms.allow_file_transfer {
+                                let _ = serve_file_control_stream(s_send, s_recv).await;
+                            } else {
+                                let _ = reject_file_control_stream(
+                                    s_send,
+                                    s_recv,
+                                    "被控端未授予文件传输权限",
+                                )
+                                .await;
+                            }
                         }
                         BiStreamKind::FileTransfer => {
-                            let _ = serve_file_transfer_stream(s_send, s_recv).await;
+                            if effective_perms.allow_file_transfer {
+                                let (meta, res) =
+                                    serve_file_transfer_stream_audited(s_send, s_recv).await;
+                                if let Some(info) = meta {
+                                    record_audit_event(
+                                        &s_state,
+                                        &s_events,
+                                        AuditEventKind::FileTransferred {
+                                            session_id,
+                                            device_id: s_dev_id,
+                                            device_name: s_dev_name,
+                                            direction: format!("{:?}", info.direction),
+                                            remote_path: info.remote_path,
+                                            bytes: info.bytes,
+                                            ok: res.is_ok(),
+                                        },
+                                    );
+                                }
+                            } else {
+                                let _ = reject_file_transfer_stream(
+                                    s_send,
+                                    s_recv,
+                                    "被控端未授予文件传输权限",
+                                )
+                                .await;
+                            }
                         }
                         BiStreamKind::Terminal => {
                             crate::terminal::serve_terminal_stream(
@@ -860,6 +1058,20 @@ async fn handle_incoming_session(
         {
             *active = None;
         }
+        drop(active);
+        record_audit_event(
+            &state,
+            &events_tx,
+            AuditEventKind::SessionEnded {
+                session_id,
+                device_id,
+                device_name,
+                route: route_label,
+                duration_secs: session_started_at.elapsed().as_secs(),
+                reason: disconnect_reason.clone(),
+                auto_locked: false,
+            },
+        );
         let _ = events_tx.send(HostEvent::ControllerDisconnected {
             session_id,
             reason: disconnect_reason,
@@ -965,7 +1177,7 @@ async fn handle_incoming_session(
     let viewer_overloaded = Arc::new(AtomicBool::new(false));
     let scale_percent = Arc::new(AtomicU8::new(100));
     let force_keyframe = Arc::new(AtomicBool::new(true));
-    let audio_streaming_enabled = Arc::new(AtomicBool::new(audio_allowed));
+    let audio_streaming_enabled = Arc::new(AtomicBool::new(effective_perms.allow_audio));
     let preferred_codec_slot = Arc::new(RwLock::new(preferred_codec));
     let quality_preset_slot = Arc::new(RwLock::new(QualityPreset::Auto));
     let viewport_slot = Arc::new(RwLock::new(ControllerViewport {
@@ -1012,7 +1224,10 @@ async fn handle_incoming_session(
     let file_running = running.clone();
     let file_cb_vault = clipboard_vault.clone();
     let file_state = state.clone();
+    let file_events = events_tx.clone();
     let file_terminals = active_terminals.clone();
+    let file_dev_id = device_id.clone();
+    let file_dev_name = device_name.clone();
     let file_task = tokio::spawn(async move {
         while file_running.load(Ordering::Relaxed) {
             let Ok((stream_kind, s_send, s_recv)) = file_session.accept_bi_stream().await else {
@@ -1020,18 +1235,59 @@ async fn handle_incoming_session(
             };
             let vault = file_cb_vault.clone();
             let term_running = file_running.clone();
-            let allow_term = file_state.config.read().allow_remote_terminal;
+            let allow_term =
+                effective_perms.allow_terminal && file_state.config.read().allow_remote_terminal;
             let term_counter = file_terminals.clone();
+            let f_state = file_state.clone();
+            let f_events = file_events.clone();
+            let f_dev_id = file_dev_id.clone();
+            let f_dev_name = file_dev_name.clone();
             tokio::spawn(async move {
                 match stream_kind {
                     BiStreamKind::FileControl => {
-                        let _ = serve_file_control_stream(s_send, s_recv).await;
+                        if effective_perms.allow_file_transfer {
+                            let _ = serve_file_control_stream(s_send, s_recv).await;
+                        } else {
+                            let _ = reject_file_control_stream(
+                                s_send,
+                                s_recv,
+                                "被控端未授予文件传输权限",
+                            )
+                            .await;
+                        }
                     }
                     BiStreamKind::FileTransfer => {
-                        let _ = serve_file_transfer_stream(s_send, s_recv).await;
+                        if effective_perms.allow_file_transfer {
+                            let (meta, res) =
+                                serve_file_transfer_stream_audited(s_send, s_recv).await;
+                            if let Some(info) = meta {
+                                record_audit_event(
+                                    &f_state,
+                                    &f_events,
+                                    AuditEventKind::FileTransferred {
+                                        session_id,
+                                        device_id: f_dev_id,
+                                        device_name: f_dev_name,
+                                        direction: format!("{:?}", info.direction),
+                                        remote_path: info.remote_path,
+                                        bytes: info.bytes,
+                                        ok: res.is_ok(),
+                                    },
+                                );
+                            }
+                        } else {
+                            let _ = reject_file_transfer_stream(
+                                s_send,
+                                s_recv,
+                                "被控端未授予文件传输权限",
+                            )
+                            .await;
+                        }
                     }
                     BiStreamKind::ClipboardFile => {
-                        let _ = serve_clipboard_file_stream(s_send, s_recv, vault).await;
+                        if effective_perms.allow_clipboard {
+                            let _ = serve_clipboard_file_stream(s_send, s_recv, vault).await;
+                        }
                     }
                     BiStreamKind::Terminal => {
                         crate::terminal::serve_terminal_stream(
@@ -2005,8 +2261,8 @@ async fn handle_incoming_session(
         }
     });
 
-    // Clipboard sync bridge on host (only if enabled & available)
-    let clipboard_enabled = state.config.read().clipboard_sync_enabled;
+    // Clipboard sync bridge on host (only if permitted & enabled)
+    let clipboard_enabled = effective_perms.allow_clipboard;
     let clipboard = Arc::new(parking_lot::Mutex::new(if clipboard_enabled && enable_native_input {
         ClipboardBridge::new()
             .ok()
@@ -2086,8 +2342,8 @@ async fn handle_incoming_session(
         }
     });
 
-    // Native input injector & privacy mode guard (created lazily when enabled)
-    let mut injector = if enable_native_input {
+    // Native input injector & privacy mode guard (created only when permitted)
+    let mut injector = if enable_native_input && effective_perms.allow_input {
         NativeInputInjector::new(controller_os).ok()
     } else {
         None
@@ -2145,10 +2401,13 @@ async fn handle_incoming_session(
                 viewer_overloaded.store(overloaded, Ordering::Relaxed);
             }
             ControlMessage::AudioControl { enabled } => {
-                audio_streaming_enabled.store(enabled, Ordering::Relaxed);
+                audio_streaming_enabled
+                    .store(enabled && effective_perms.allow_audio, Ordering::Relaxed);
             }
             ControlMessage::Input(ev) => {
-                if let Some(inj) = injector.as_mut() {
+                if effective_perms.allow_input
+                    && let Some(inj) = injector.as_mut()
+                {
                     let current_displays = displays_shared.read().clone();
                     let _ = inj.inject(&ev, &current_displays);
                 }
@@ -2191,7 +2450,10 @@ async fn handle_incoming_session(
                 block_local_input,
             } => {
                 let prev_blank = privacy_guard.state().0;
-                if enable_native_input && state.config.read().allow_privacy_mode {
+                if enable_native_input
+                    && effective_perms.allow_input
+                    && state.config.read().allow_privacy_mode
+                {
                     if let Err(e) = privacy_guard.apply(blank_screen, block_local_input) {
                         tracing::warn!("privacy mode apply failed: {e}");
                     }
@@ -2277,6 +2539,9 @@ async fn handle_incoming_session(
                 content_hash,
                 payload,
             } => {
+                if !effective_perms.allow_clipboard {
+                    continue;
+                }
                 // Cancel any older in-flight remote clipboard file download so stale offers never overwrite newer clipboard data.
                 if let Some(prev) = active_cb_file_cancel.lock().take() {
                     prev.store(true, Ordering::Relaxed);
@@ -2379,13 +2644,43 @@ async fn handle_incoming_session(
     cursor_task.abort();
     ctrl_writer.abort();
 
-    let mut active = state.active_session.write();
-    if active
-        .as_ref()
-        .is_some_and(|(info, _)| info.session_id == session_id)
-    {
-        *active = None;
+    let was_still_active = {
+        let mut active = state.active_session.write();
+        if active
+            .as_ref()
+            .is_some_and(|(info, _)| info.session_id == session_id)
+        {
+            *active = None;
+            true
+        } else {
+            false
+        }
+    };
+    let mut auto_locked = false;
+    if was_still_active && enable_native_input && state.config.read().auto_lock_on_disconnect {
+        match lock_host_screen() {
+            Ok(()) => {
+                auto_locked = true;
+                tracing::info!("host screen auto-locked after remote controller disconnected");
+            }
+            Err(e) => {
+                tracing::warn!("auto-lock on disconnect failed: {e}");
+            }
+        }
     }
+    record_audit_event(
+        &state,
+        &events_tx,
+        AuditEventKind::SessionEnded {
+            session_id,
+            device_id,
+            device_name,
+            route: route_label,
+            duration_secs: session_started_at.elapsed().as_secs(),
+            reason: disconnect_reason.clone(),
+            auto_locked,
+        },
+    );
     let _ = events_tx.send(HostEvent::ControllerDisconnected {
         session_id,
         reason: disconnect_reason,

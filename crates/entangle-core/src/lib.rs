@@ -6,6 +6,7 @@
 //! - `ClientSession`: connects to a remote host, decodes video/audio, forwards input/clipboard,
 //!   and manages resumable file transfers.
 
+pub mod auth_guard;
 pub mod client;
 pub mod host;
 pub mod lan_web;
@@ -20,6 +21,7 @@ pub mod system_service;
 pub mod terminal;
 pub mod web_bridge;
 
+pub use auth_guard::*;
 pub use client::*;
 pub use host::*;
 pub use permissions::*;

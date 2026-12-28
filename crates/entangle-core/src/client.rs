@@ -22,7 +22,7 @@ use entangle_proto::{
     CursorShape, DisplayInfo, FileControlRequest, FileControlResponse, HostCapabilities,
     InputEvent, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_V3,
     PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage, SessionMode,
-    VideoCodecKind, read_framed, write_framed,
+    SessionPermissions, VideoCodecKind, read_framed, write_framed,
 };
 use entangle_transport::{
     EndpointLocator, QuicTransport, TransportConnector, TransportRouteKind, TransportSession,
@@ -168,6 +168,7 @@ pub struct ClientSessionHandle {
     supports_high_refresh: bool,
     supports_terminal: Arc<AtomicBool>,
     supports_support_tools: bool,
+    granted_permissions: Arc<RwLock<SessionPermissions>>,
     virtual_display: Arc<RwLock<VirtualDisplayStatus>>,
     virtual_display_notice: Arc<RwLock<Option<String>>>,
     viewer_refresh: Arc<AtomicU8>,
@@ -526,6 +527,13 @@ impl ClientSessionHandle {
                 supports_high_refresh: false,
                 supports_terminal: Arc::new(AtomicBool::new(false)),
                 supports_support_tools: false,
+                granted_permissions: Arc::new(RwLock::new(SessionPermissions {
+                    allow_input: true,
+                    allow_file_transfer: false,
+                    allow_clipboard: false,
+                    allow_audio: false,
+                    allow_terminal: false,
+                })),
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
@@ -618,10 +626,20 @@ impl ClientSessionHandle {
                 writer_running.store(false, Ordering::Relaxed);
             });
 
-            // Control reader task (keepalive Pong, Disconnect, feature updates, quick chat)
+            let initial_perms = SessionPermissions {
+                allow_input: false,
+                allow_file_transfer: capabilities.supports_file_transfer,
+                allow_clipboard: false,
+                allow_audio: false,
+                allow_terminal: supports_terminal_initial,
+            };
+            let granted_permissions = Arc::new(RwLock::new(initial_perms));
+
+            // Control reader task (keepalive Pong, Disconnect, feature updates, quick chat, permissions)
             let r_running = running.clone();
             let r_disc = disconnect_kind.clone();
             let r_term = supports_terminal.clone();
+            let r_perms = granted_permissions.clone();
             let r_chat_inbox = chat_inbox.clone();
             let r_chat_tx = chat_tx.clone();
             tokio::spawn(async move {
@@ -638,6 +656,12 @@ impl ClientSessionHandle {
                             ..
                         } => {
                             r_term.store(st, Ordering::Relaxed);
+                        }
+                        ControlMessage::SessionPermissionsUpdate(perms) => {
+                            *r_perms.write() = perms;
+                            if !perms.allow_terminal {
+                                r_term.store(false, Ordering::Relaxed);
+                            }
                         }
                         ControlMessage::ChatMessage(chat) => {
                             if let Some(clean) = chat.sanitized() {
@@ -706,6 +730,7 @@ impl ClientSessionHandle {
                 supports_high_refresh: false,
                 supports_terminal,
                 supports_support_tools: supports_v4,
+                granted_permissions,
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
@@ -728,6 +753,13 @@ impl ClientSessionHandle {
         }
 
         let supports_terminal = Arc::new(AtomicBool::new(supports_v3));
+        let granted_permissions = Arc::new(RwLock::new(SessionPermissions {
+            allow_input: true,
+            allow_file_transfer: capabilities.supports_file_transfer,
+            allow_clipboard: capabilities.supports_clipboard,
+            allow_audio: capabilities.supports_audio,
+            allow_terminal: supports_v3,
+        }));
         let virtual_display = Arc::new(RwLock::new(VirtualDisplayStatus::default()));
         let virtual_display_notice: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
@@ -911,6 +943,8 @@ impl ClientSessionHandle {
         let r_displays = displays_arc.clone();
         let r_telemetry = telemetry.clone();
         let r_supports_term = supports_terminal.clone();
+        let r_perms = granted_permissions.clone();
+        let r_audio_muted = audio_muted.clone();
         let r_vdisp = virtual_display.clone();
         let r_vdisp_notice = virtual_display_notice.clone();
         let r_active_display = active_display.clone();
@@ -1048,6 +1082,18 @@ impl ClientSessionHandle {
                         ..
                     } => {
                         r_supports_term.store(st, Ordering::Relaxed);
+                    }
+                    ControlMessage::SessionPermissionsUpdate(perms) => {
+                        *r_perms.write() = perms;
+                        if !perms.allow_terminal {
+                            r_supports_term.store(false, Ordering::Relaxed);
+                        }
+                        if !perms.allow_clipboard {
+                            r_cb_enabled.store(false, Ordering::Relaxed);
+                        }
+                        if !perms.allow_audio {
+                            r_audio_muted.store(true, Ordering::Relaxed);
+                        }
                     }
                     ControlMessage::VirtualDisplayState {
                         supported,
@@ -1371,6 +1417,7 @@ impl ClientSessionHandle {
             supports_high_refresh,
             supports_terminal,
             supports_support_tools: supports_v4,
+            granted_permissions,
             virtual_display,
             virtual_display_notice,
             viewer_refresh,
@@ -1410,6 +1457,11 @@ impl ClientSessionHandle {
 
     pub fn supports_support_tools(&self) -> bool {
         !self.is_system_service_only() && self.supports_support_tools
+    }
+
+    /// Fine-grained capabilities granted by the remote Host for this session.
+    pub fn granted_permissions(&self) -> SessionPermissions {
+        *self.granted_permissions.read()
     }
 
     pub fn chat_subscription(&self) -> watch::Receiver<u64> {
@@ -1633,11 +1685,14 @@ impl ClientSessionHandle {
     }
 
     pub fn send_input(&self, event: InputEvent) {
-        if self.is_system_service_only()
-            && !self
+        if self.is_system_service_only() {
+            if !self
                 .console_status()
                 .is_some_and(|s| s.desktop_streaming && s.input_allowed)
-        {
+            {
+                return;
+            }
+        } else if !self.granted_permissions().allow_input {
             return;
         }
         let _ = self.ctrl_tx.try_send(ControlMessage::Input(event));
@@ -2629,5 +2684,455 @@ mod tests {
         assert!(blocked.is_err(), "annotations should be ignored when host disables them");
 
         client.disconnect();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_pin_rate_limit_auto_rotation_and_audit_log() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.require_manual_approval = false;
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.lan_web_enabled = false;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_transport = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_transport.local_addr();
+        let capturer = Arc::new(MockScreenCapturer::new(320, 240));
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+        let initial_pin = host.current_pin();
+        let wrong_pin = if initial_pin == "000000" {
+            "999999".to_string()
+        } else {
+            "000000".to_string()
+        };
+        let mut host_events = host.subscribe();
+
+        let ctrl_id = DeviceIdentity::generate();
+        let ctrl_transport = QuicTransport::bind_addr(
+            ctrl_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        let try_connect = |pin: String| {
+            let ct = ctrl_transport.clone();
+            let cid = ctrl_id.clone();
+            let expected = host_id.device_id().clone();
+            async move {
+                ClientSessionHandle::connect(
+                    &ct,
+                    &cid,
+                    ConnectRequest {
+                        locator: EndpointLocator::LanDirect {
+                            addr: host_addr,
+                            expected_device_id: Some(expected),
+                        },
+                        pin_or_password: Some(pin),
+                        request_trust: false,
+                        device_name: "Brute Force Tester".into(),
+                        preferred_codec: Some(VideoCodecKind::H264),
+                        enable_audio: false,
+                        enable_clipboard: false,
+                        session_mode: SessionMode::Desktop,
+                    },
+                )
+                .await
+            }
+        };
+
+        // Attempts 1 & 2: rejected without cooldown
+        for _ in 0..2 {
+            let err = try_connect(wrong_pin.clone()).await.err().expect("must fail");
+            assert!(
+                matches!(err, CoreError::AuthRejected(ref msg) if msg.contains("不正确")),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Attempt 3: triggers 5-second per-source cooldown
+        let err3 = try_connect(wrong_pin.clone()).await.err().expect("must fail");
+        assert!(
+            matches!(err3, CoreError::AuthRejected(ref msg) if msg.contains("秒后再试")),
+            "expected cooldown notice on 3rd failure, got: {err3:?}"
+        );
+
+        // Attempt 4 immediately from same IP: pre-rejected before Argon2
+        let err4 = try_connect(initial_pin.clone()).await.err().expect("must be rate-limited");
+        assert!(
+            matches!(err4, CoreError::AuthRejected(ref msg) if msg.contains("尝试过于频繁")),
+            "expected rate-limit rejection even with right PIN during cooldown, got: {err4:?}"
+        );
+
+        // Trigger 2 more wrong-PIN failures via different sources on the shared AuthRateLimiter
+        // (simulating distributed/Web attempts) to reach global 5-failure auto-PIN rotation
+        host.simulate_pin_failure_for_test("web:ENT-ATTACK-1");
+        host.simulate_pin_failure_for_test("web:ENT-ATTACK-2");
+
+        let rotated_pin = host.current_pin();
+        assert_ne!(
+            rotated_pin, initial_pin,
+            "5 global consecutive PIN failures must auto-rotate PIN"
+        );
+
+        let mut saw_pin_changed = false;
+        let mut saw_alert = false;
+        while let Ok(ev) = host_events.try_recv() {
+            match ev {
+                crate::HostEvent::PinChanged(p) if p == rotated_pin => saw_pin_changed = true,
+                crate::HostEvent::SecurityAlert(msg) if msg.contains("自动刷新") => {
+                    saw_alert = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_pin_changed, "expected HostEvent::PinChanged");
+        assert!(saw_alert, "expected HostEvent::SecurityAlert");
+
+        // Audit log must record AuthFailed entries including the pin_rotated=true event
+        let entries = host.audit_log().load_recent(50);
+        assert!(
+            entries.iter().any(|e| matches!(
+                e.kind,
+                entangle_identity::AuditEventKind::AuthFailed {
+                    pin_rotated: true,
+                    ..
+                }
+            )),
+            "expected pin_rotated=true AuthFailed entry in audit log: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_fine_grained_permissions_and_file_audit() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.require_manual_approval = false;
+        host_cfg.audio_enabled = true;
+        host_cfg.clipboard_sync_enabled = true;
+        host_cfg.allow_remote_terminal = true;
+        host_cfg.lan_web_enabled = false;
+        let host_id = host_cfg.identity().unwrap();
+
+        let ctrl_id = DeviceIdentity::generate();
+        host_cfg.add_trusted_device_with_permissions(
+            ctrl_id.device_id().clone(),
+            "Restricted Viewer".into(),
+            OsKind::current(),
+            ctrl_id.public_key_bytes(),
+            entangle_proto::SessionPermissions::view_only(),
+        );
+        host_store.save(&host_cfg).unwrap();
+
+        let host_transport = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_transport.local_addr();
+        let capturer = Arc::new(MockScreenCapturer::new(320, 240));
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+
+        let ctrl_transport = QuicTransport::bind_addr(
+            ctrl_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        // 1. Connect with view-only trusted device permissions
+        let client = ClientSessionHandle::connect(
+            &ctrl_transport,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: None,
+                request_trust: false,
+                device_name: "Restricted Viewer".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await
+        .expect("trusted view-only connect should succeed");
+
+        // Wait for SessionPermissionsUpdate propagation and host active_controller registration
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.granted_permissions() != entangle_proto::SessionPermissions::view_only()
+                || host.active_controller().is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("client should receive view-only SessionPermissionsUpdate");
+
+        assert_eq!(
+            host.active_controller().unwrap().permissions,
+            entangle_proto::SessionPermissions::view_only()
+        );
+
+        // File control must be rejected server-side
+        let file_resp = client
+            .file_control(FileControlRequest::ListRoots)
+            .await
+            .expect("file control should return structured error");
+        assert!(
+            matches!(file_resp, FileControlResponse::Error(ref m) if m.contains("未授予文件传输权限")),
+            "expected file transfer permission error, got: {file_resp:?}"
+        );
+
+        // Remote terminal must be rejected when allow_terminal is false
+        let term_err = client.open_terminal(80, 24, None, None).await.err();
+        assert!(
+            matches!(term_err, Some(CoreError::AuthRejected(_))),
+            "expected terminal rejection, got: {term_err:?}"
+        );
+
+        client.disconnect();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 2. Grant file transfer permission to the trusted device, upload a file, and verify audit log
+        let file_only_perms = entangle_proto::SessionPermissions {
+            allow_file_transfer: true,
+            ..entangle_proto::SessionPermissions::view_only()
+        };
+        host.update_config(|cfg| {
+            cfg.update_trusted_device_permissions(ctrl_id.device_id(), file_only_perms);
+        });
+
+        let client2 = ClientSessionHandle::connect(
+            &ctrl_transport,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: None,
+                request_trust: false,
+                device_name: "Restricted Viewer".into(),
+                preferred_codec: None,
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Headless,
+            },
+        )
+        .await
+        .expect("headless file-enabled reconnect should succeed");
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_file = src_dir.path().join("audit_sample.txt");
+        let payload = b"entangle-security-audit-payload";
+        std::fs::write(&src_file, payload).unwrap();
+        let dest_path = host_dir
+            .path()
+            .join("uploaded_sample.txt")
+            .to_string_lossy()
+            .into_owned();
+
+        client2
+            .upload_file(
+                1,
+                src_file,
+                dest_path.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
+            )
+            .await
+            .expect("upload should succeed when allow_file_transfer=true");
+
+        client2.disconnect();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let audit = host.audit_log().load_recent(50);
+        assert!(
+            audit.iter().any(|e| matches!(
+                e.kind,
+                entangle_identity::AuditEventKind::SessionStarted { permissions, .. }
+                    if permissions == entangle_proto::SessionPermissions::view_only()
+            )),
+            "expected view-only SessionStarted in audit log"
+        );
+        assert!(
+            audit.iter().any(|e| matches!(
+                e.kind,
+                entangle_identity::AuditEventKind::FileTransferred {
+                    ref remote_path,
+                    bytes,
+                    ok: true,
+                    ..
+                } if remote_path == &dest_path && bytes == payload.len() as u64
+            )),
+            "expected FileTransferred entry in audit log: {audit:?}"
+        );
+        assert!(
+            audit.iter().any(|e| matches!(
+                e.kind,
+                entangle_identity::AuditEventKind::SessionEnded { .. }
+            )),
+            "expected SessionEnded entry in audit log"
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_manual_approval_view_only_and_denial_audit() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.require_manual_approval = true;
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.lan_web_enabled = false;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_transport = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_transport.local_addr();
+        let capturer = Arc::new(MockScreenCapturer::new(320, 240));
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+        let pin = host.current_pin();
+        let mut host_events = host.subscribe();
+
+        let ctrl_id = DeviceIdentity::generate();
+        let ctrl_transport = QuicTransport::bind_addr(
+            ctrl_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        // 1. Deny first manual approval request
+        let host_deny = host.clone();
+        let deny_task = tokio::spawn(async move {
+            while let Ok(ev) = host_events.recv().await {
+                if let crate::HostEvent::ApprovalRequested(req) = ev {
+                    host_deny.respond_approval_with_permissions(
+                        req.request_id,
+                        false,
+                        entangle_proto::SessionPermissions::view_only(),
+                    );
+                    break;
+                }
+            }
+            host_events
+        });
+
+        let denied = ClientSessionHandle::connect(
+            &ctrl_transport,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: Some(pin.clone()),
+                request_trust: false,
+                device_name: "Stranger Laptop".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await;
+        assert!(matches!(denied, Err(CoreError::AuthRejected(_))));
+        let mut host_events = deny_task.await.unwrap();
+
+        // 2. Approve second manual request as view-only
+        let host_allow = host.clone();
+        let allow_task = tokio::spawn(async move {
+            while let Ok(ev) = host_events.recv().await {
+                if let crate::HostEvent::ApprovalRequested(req) = ev {
+                    host_allow.respond_approval_with_permissions(
+                        req.request_id,
+                        true,
+                        entangle_proto::SessionPermissions::view_only(),
+                    );
+                    break;
+                }
+            }
+        });
+
+        let client = ClientSessionHandle::connect(
+            &ctrl_transport,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: Some(pin),
+                request_trust: false,
+                device_name: "Stranger Laptop".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await
+        .expect("view-only manual approval should succeed");
+        allow_task.await.unwrap();
+
+        // Intersected with host_cfg.audio_enabled = false, allow_audio is also false
+        let expected_effective = entangle_proto::SessionPermissions {
+            allow_audio: false,
+            ..entangle_proto::SessionPermissions::view_only()
+        };
+        let wait_res = tokio::time::timeout(Duration::from_secs(3), async {
+            while client.granted_permissions() != expected_effective {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            wait_res.is_ok(),
+            "client should receive view-only permissions intersected with host globals, got {:?}, host_active={:?}",
+            client.granted_permissions(),
+            host.active_controller().map(|c| c.permissions),
+        );
+
+        client.disconnect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let audit = host.audit_log().load_recent(20);
+        assert!(
+            audit.iter().any(|e| matches!(
+                e.kind,
+                entangle_identity::AuditEventKind::ApprovalDenied { .. }
+            )),
+            "expected ApprovalDenied in audit log: {audit:?}"
+        );
     }
 }

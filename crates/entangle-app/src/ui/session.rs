@@ -168,6 +168,8 @@ pub fn view_session<'a>(
     }
 
     let displays = state.handle.displays();
+    let granted = state.handle.granted_permissions();
+    let effective_view_only = state.view_only || !granted.allow_input;
     let telemetry = state.handle.telemetry();
     let frame = state.handle.latest_frame_for_display(state.active_display_id);
     let has_frame = frame.is_some();
@@ -222,7 +224,7 @@ pub fn view_session<'a>(
         scale_factor: state.scale_factor,
         sharpen_enabled: state.sharpen_enabled,
         remote_cursor: state.handle.remote_cursor(),
-        view_only: state.view_only || menu_open,
+        view_only: effective_view_only || menu_open,
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -369,7 +371,7 @@ pub fn view_session<'a>(
             Element::from(ImeCanvas::new(
                 window_id,
                 state.ime_passthrough
-                    && !state.view_only
+                    && !effective_view_only
                     && !menu_open
                     && !terminal_focused
                     && !state.annotation_mode
@@ -582,12 +584,13 @@ pub fn view_session<'a>(
                 SessionToolbarMenu::Tools,
             ))
             .into()
-        } else if state.view_only || state.privacy_mode {
-            let (badge_icon, badge_label) = match (state.view_only, state.privacy_mode) {
-                (true, true) => (icons::SHIELD_ALERT, "防护"),
-                (true, false) => (icons::EYE, "只读"),
-                (false, true) => (icons::SHIELD_ALERT, "隐私"),
-                (false, false) => unreachable!(),
+        } else if effective_view_only || state.privacy_mode {
+            let (badge_icon, badge_label) = match (effective_view_only, !granted.allow_input, state.privacy_mode) {
+                (true, _, true) => (icons::SHIELD_ALERT, "防护"),
+                (true, true, false) => (icons::EYE, "只读(受限)"),
+                (true, false, false) => (icons::EYE, "只读"),
+                (false, _, true) => (icons::SHIELD_ALERT, "隐私"),
+                (false, _, false) => unreachable!(),
             };
             button(
                 row![
@@ -798,7 +801,7 @@ pub fn view_session<'a>(
                     p,
                 ));
             }
-        } else {
+        } else if granted.allow_file_transfer {
             bar = bar.push(with_tooltip(
                 button(
                     row![
@@ -815,6 +818,25 @@ pub fn view_session<'a>(
                 .style(theme::primary_button)
                 .on_press(Message::SessionOpenFileManager(window_id)),
                 "打开双栏文件传输管理器",
+                p,
+            ));
+        } else {
+            bar = bar.push(with_tooltip(
+                button(
+                    row![
+                        icons::icon(icons::FOLDER, 13.5, p.text_muted),
+                        text("文件")
+                            .size(12)
+                            .font(theme::FONT_MEDIUM)
+                            .color(p.text_muted)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::toolbar_button(false)),
+                "被控端未授予文件传输权限",
                 p,
             ));
         }
@@ -1486,45 +1508,67 @@ fn view_input_popover<'a>(
     state: &'a SessionWindowState,
     p: &'static UiPalette,
 ) -> Element<'a, Message> {
+    let granted = state.handle.granted_permissions();
     let mut col = Column::new().spacing(11);
 
-    // 1. Bidirectional Clipboard
-    col = col.push(
-        button(
-            row![
-                icons::icon(
-                    icons::CLIPBOARD,
-                    14.0,
-                    if state.clipboard_enabled {
-                        p.accent_sky
-                    } else {
-                        p.text_secondary
-                    },
-                ),
-                column![
-                    text("双向剪贴板同步")
-                        .size(12)
-                        .font(theme::FONT_SEMIBOLD)
-                        .color(p.text_primary),
-                    text("本机与远端自动同步文本、图片与文件")
-                        .size(10.5)
-                        .color(p.text_secondary),
+    if !granted.allow_input {
+        col = col.push(
+            container(
+                row![
+                    icons::icon(icons::SHIELD_ALERT, 13.5, p.accent_amber),
+                    text("当前会话已被被控端限制为只读观摩，键鼠输入已禁用")
+                        .size(11.5)
+                        .color(p.accent_amber),
                 ]
-                .spacing(2)
-                .width(Length::Fill),
-                state_badge(state.clipboard_enabled, p.accent_sky),
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 9])
+            .width(Length::Fill)
+            .style(theme::alert_card_container(p.accent_amber)),
+        );
+    }
+
+    // 1. Bidirectional Clipboard
+    let cb_active = state.clipboard_enabled && granted.allow_clipboard;
+    let mut cb_btn = button(
+        row![
+            icons::icon(
+                icons::CLIPBOARD,
+                14.0,
+                if cb_active {
+                    p.accent_sky
+                } else {
+                    p.text_secondary
+                },
+            ),
+            column![
+                text("双向剪贴板同步")
+                    .size(12)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(p.text_primary),
+                text(if granted.allow_clipboard {
+                    "本机与远端自动同步文本、图片与文件"
+                } else {
+                    "被控端未授予剪贴板同步权限"
+                })
+                .size(10.5)
+                .color(p.text_secondary),
             ]
-            .spacing(9)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([8, 10])
-        .style(theme::popover_toggle_card(
-            state.clipboard_enabled,
-            p.accent_sky,
-        ))
-        .on_press(Message::SessionToggleClipboard(window_id)),
-    );
+            .spacing(2)
+            .width(Length::Fill),
+            state_badge(cb_active, p.accent_sky),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 10])
+    .style(theme::popover_toggle_card(cb_active, p.accent_sky));
+    if granted.allow_clipboard {
+        cb_btn = cb_btn.on_press(Message::SessionToggleClipboard(window_id));
+    }
+    col = col.push(cb_btn);
 
     // 2. Keymap Mode
     let is_smart = matches!(state.keymap_mode, KeyMapMode::SmartCrossOs);
@@ -1650,12 +1694,52 @@ fn view_audio_popover<'a>(
     state: &'a SessionWindowState,
     p: &'static UiPalette,
 ) -> Element<'a, Message> {
+    let granted = state.handle.granted_permissions();
     let pct = (state.audio_volume * 100.0).round() as u32;
-    let status_text = if state.audio_muted {
+    let status_text = if !granted.allow_audio {
+        "被控端未授权".to_string()
+    } else if state.audio_muted {
         "已静音".to_string()
     } else {
         format!("{pct}%")
     };
+
+    let mut mute_btn = button(
+        row![
+            icons::icon(
+                if state.audio_muted || !granted.allow_audio {
+                    icons::VOLUME_OFF
+                } else {
+                    icons::VOLUME_ON
+                },
+                14.0,
+                if state.audio_muted || !granted.allow_audio {
+                    p.text_muted
+                } else {
+                    p.accent_sky
+                },
+            ),
+            text(if !granted.allow_audio {
+                "未授权"
+            } else if state.audio_muted {
+                "取消静音"
+            } else {
+                "静音"
+            })
+            .size(11.5)
+            .font(theme::FONT_MEDIUM)
+            .wrapping(Wrapping::None),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 9])
+    .style(theme::toolbar_button(
+        granted.allow_audio && !state.audio_muted,
+    ));
+    if granted.allow_audio {
+        mute_btn = mute_btn.on_press(Message::SessionToggleAudioMute(window_id));
+    }
 
     column![
         row![
@@ -1667,7 +1751,7 @@ fn view_audio_popover<'a>(
             text(status_text)
                 .size(11.5)
                 .font(theme::FONT_MONO)
-                .color(if state.audio_muted {
+                .color(if state.audio_muted || !granted.allow_audio {
                     p.text_muted
                 } else {
                     p.accent_sky
@@ -1675,32 +1759,7 @@ fn view_audio_popover<'a>(
         ]
         .align_y(Alignment::Center),
         row![
-            button(
-                row![
-                    icons::icon(
-                        if state.audio_muted {
-                            icons::VOLUME_OFF
-                        } else {
-                            icons::VOLUME_ON
-                        },
-                        14.0,
-                        if state.audio_muted {
-                            p.text_muted
-                        } else {
-                            p.accent_sky
-                        },
-                    ),
-                    text(if state.audio_muted { "取消静音" } else { "静音" })
-                        .size(11.5)
-                        .font(theme::FONT_MEDIUM)
-                        .wrapping(Wrapping::None),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 9])
-            .style(theme::toolbar_button(!state.audio_muted))
-            .on_press(Message::SessionToggleAudioMute(window_id)),
+            mute_btn,
             slider(0.0..=1.2, state.audio_volume, move |v| {
                 Message::SessionAudioVolume(window_id, v)
             })
@@ -1787,16 +1846,18 @@ fn view_tools_popover<'a>(
     ]
     .spacing(6);
 
-    let view_only_card = button(
+    let granted = state.handle.granted_permissions();
+    let effective_view_only = state.view_only || !granted.allow_input;
+    let mut view_only_card = button(
         row![
             icons::icon(
-                if state.view_only {
+                if effective_view_only {
                     icons::EYE
                 } else {
                     icons::EYE_OFF
                 },
                 14.0,
-                if state.view_only {
+                if effective_view_only {
                     p.accent_amber
                 } else {
                     p.text_secondary
@@ -1807,13 +1868,17 @@ fn view_tools_popover<'a>(
                     .size(12)
                     .font(theme::FONT_SEMIBOLD)
                     .color(p.text_primary),
-                text("仅观看画面，不向远端发送键鼠操作")
-                    .size(10.5)
-                    .color(p.text_secondary),
+                text(if !granted.allow_input {
+                    "被控端限制为只读观摩，无法开启键鼠操作"
+                } else {
+                    "仅观看画面，不向远端发送键鼠操作"
+                })
+                .size(10.5)
+                .color(p.text_secondary),
             ]
             .spacing(2)
             .width(Length::Fill),
-            state_badge(state.view_only, p.accent_amber),
+            state_badge(effective_view_only, p.accent_amber),
         ]
         .spacing(9)
         .align_y(Alignment::Center),
@@ -1821,10 +1886,12 @@ fn view_tools_popover<'a>(
     .width(Length::Fill)
     .padding([8, 10])
     .style(theme::popover_toggle_card(
-        state.view_only,
+        effective_view_only,
         p.accent_amber,
-    ))
-    .on_press(Message::SessionToggleViewOnly(window_id));
+    ));
+    if granted.allow_input {
+        view_only_card = view_only_card.on_press(Message::SessionToggleViewOnly(window_id));
+    }
 
     let privacy_card = button(
         row![
