@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_sas;
 
 use std::error::Error;
 use std::io;

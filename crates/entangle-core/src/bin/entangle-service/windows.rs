@@ -14,6 +14,8 @@ use windows_sys::Win32::System::Services::{
     StartServiceCtrlDispatcherW,
 };
 
+use crate::windows_sas::WindowsSas;
+
 const NAME: &str = "ComputerEntangleService";
 static DIRECTORY: OnceLock<SystemServiceDirectory> = OnceLock::new();
 static STOP: Notify = Notify::const_new();
@@ -60,7 +62,7 @@ fn run(status: SERVICE_STATUS_HANDLE) -> Result<(), Box<dyn std::error::Error>> 
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let service = SystemService::bind_default(directory.clone())?;
+        let service = SystemService::bind_default(directory.clone())?.with_sas(WindowsSas);
         report(status, SERVICE_RUNNING, false)?;
         service
             .run(

@@ -29,6 +29,7 @@ use entangle_transport::{
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, watch};
 
+use crate::system_sas_client::{SystemSasClient, SystemSasStatus};
 use crate::CoreError;
 
 /// A single file discovered during recursive remote directory traversal:
@@ -138,7 +139,7 @@ pub struct ClientSessionHandle {
     pub connect_request: ConnectRequest,
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     ctrl_tx: mpsc::Sender<ControlMessage>,
-    system_service_only: bool,
+    system_sas: Option<SystemSasClient>,
     supports_high_refresh: bool,
     viewer_refresh: Arc<AtomicU8>,
     active_display: Arc<AtomicU32>,
@@ -310,21 +311,13 @@ impl ClientSessionHandle {
             }
             let running = Arc::new(AtomicBool::new(true));
             let disconnect_kind = Arc::new(RwLock::new(DisconnectKind::StillConnected));
-            let reader_running = running.clone();
-            let reader_disconnect = disconnect_kind.clone();
-            tokio::spawn(async move {
-                let message = read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await;
-                match message {
-                    Ok(ControlMessage::Disconnect { reason }) => {
-                        let mut state = reader_disconnect.write();
-                        if *state == DisconnectKind::StillConnected {
-                            *state = DisconnectKind::RemoteClosed(reason);
-                        }
-                    }
-                    _ => mark_network_lost(&reader_disconnect),
-                }
-                reader_running.store(false, Ordering::Relaxed);
-            });
+            let system_sas = SystemSasClient::start(
+                session.clone(),
+                ctrl_send,
+                ctrl_recv,
+                running.clone(),
+                disconnect_kind.clone(),
+            );
             let telemetry = Arc::new(RwLock::new(SessionTelemetry {
                 route: Some(session.route_kind()),
                 ..Default::default()
@@ -340,7 +333,7 @@ impl ClientSessionHandle {
                 connect_request,
                 displays: Arc::default(),
                 ctrl_tx,
-                system_service_only: true,
+                system_sas: Some(system_sas),
                 supports_high_refresh: false,
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
                 active_display: Arc::new(AtomicU32::new(0)),
@@ -933,7 +926,7 @@ impl ClientSessionHandle {
             connect_request: req,
             displays: displays_arc,
             ctrl_tx,
-            system_service_only: false,
+            system_sas: None,
             supports_high_refresh,
             viewer_refresh,
             active_display,
@@ -956,11 +949,23 @@ impl ClientSessionHandle {
     }
 
     pub fn is_system_service_only(&self) -> bool {
-        self.system_service_only
+        self.system_sas.is_some()
+    }
+
+    pub fn system_sas_status(&self) -> Option<SystemSasStatus> {
+        self.system_sas.as_ref().map(SystemSasClient::status)
+    }
+
+    pub fn request_system_sas(&self) {
+        if self.is_connected()
+            && let Some(sas) = &self.system_sas
+        {
+            sas.request();
+        }
     }
 
     fn require_desktop(&self) -> Result<(), CoreError> {
-        if self.system_service_only {
+        if self.is_system_service_only() {
             return Err(CoreError::DesktopUnavailable);
         }
         Ok(())
@@ -1229,7 +1234,7 @@ impl ClientSessionHandle {
     }
 }
 
-fn mark_network_lost(slot: &RwLock<DisconnectKind>) {
+pub(crate) fn mark_network_lost(slot: &RwLock<DisconnectKind>) {
     let mut guard = slot.write();
     if *guard == DisconnectKind::StillConnected {
         *guard = DisconnectKind::NetworkLost;

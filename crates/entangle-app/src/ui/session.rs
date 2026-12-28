@@ -1,5 +1,7 @@
+use entangle_core::SystemSasFeedback;
 use entangle_proto::{
-    ChromaMode, DisplayInfo, KeyMapMode, QualityPreset, ResolutionAdaptMode, SpecialCombo,
+    ChromaMode, DisplayInfo, KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, SpecialCombo,
+    SystemSasAvailability, SystemSasOutcome,
 };
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
@@ -34,6 +36,53 @@ pub fn view_session<'a>(
         ]
         .spacing(14)
         .align_x(Alignment::Center);
+        if state.handle.is_connected()
+            && state.handle.host_os == OsKind::Windows
+            && let Some(sas) = state.handle.system_sas_status()
+        {
+            let mut send_sas =
+                button(text("发送 Ctrl+Alt+Del").size(13)).style(theme::primary_button);
+            if sas.availability == Some(SystemSasAvailability::Available)
+                && sas.feedback != SystemSasFeedback::Pending
+            {
+                send_sas = send_sas.on_press(Message::SessionSendSpecial(
+                    window_id,
+                    SpecialCombo::CtrlAltDelete,
+                ));
+            }
+            content = content.push(send_sas);
+
+            let detail = match sas.availability {
+                None => Some("正在检查 Windows 安全注意序列策略。"),
+                Some(SystemSasAvailability::PolicyBlocked) => {
+                    Some("Windows 策略未允许服务发送 Ctrl+Alt+Del。")
+                }
+                Some(SystemSasAvailability::NoActiveConsole) => {
+                    Some("正在等待被控机的物理控制台。")
+                }
+                Some(SystemSasAvailability::Unavailable) => {
+                    Some("当前系统服务的 Ctrl+Alt+Del 不可用。")
+                }
+                Some(SystemSasAvailability::Available) => None,
+            };
+            if let Some(detail) = detail {
+                content = content.push(text(detail).color(p.text_secondary));
+            }
+            let feedback = match sas.feedback {
+                SystemSasFeedback::Pending => Some("正在发送请求……"),
+                SystemSasFeedback::Reply(SystemSasOutcome::Requested) => {
+                    Some("已向 Windows 请求 Ctrl+Alt+Del。")
+                }
+                SystemSasFeedback::Reply(SystemSasOutcome::RateLimited) => {
+                    Some("请求过于频繁，请稍后重试。")
+                }
+                SystemSasFeedback::TimedOut => Some("等待系统服务回执超时。"),
+                _ => None,
+            };
+            if let Some(feedback) = feedback {
+                content = content.push(text(feedback).color(p.text_secondary));
+            }
+        }
         if let Some(reconnect) = &state.reconnect {
             let status = reconnect
                 .last_error

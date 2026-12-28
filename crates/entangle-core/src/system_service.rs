@@ -5,14 +5,17 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use entangle_identity::{DeviceId, DeviceIdentity, generate_salt, verify_session_challenge};
 use entangle_proto::{
     AuthMethod, BiStreamKind, ControlMessage, DEFAULT_SYSTEM_SERVICE_PORT, HostCapabilities,
-    LEGACY_PROTOCOL_VERSION, OsKind, PROTOCOL_VERSION, read_framed, write_framed,
+    LEGACY_PROTOCOL_VERSION, OsKind, PROTOCOL_VERSION, ProtoError, SystemSasAvailability,
+    SystemSasOutcome, read_framed, write_framed,
 };
 use entangle_transport::{LanDiscovery, QuicTransport, TransportSession};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout};
@@ -21,8 +24,34 @@ use crate::CoreError;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const APPROVAL_POLL: Duration = Duration::from_secs(1);
-const CONTROL_LIMIT: usize = 4096;
+pub(crate) const CONTROL_LIMIT: usize = 4096;
 const MAX_SESSIONS: usize = 32;
+const SAS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Supplied only by an OS service that supports the platform's secure attention sequence.
+pub trait SystemSas: Send + Sync {
+    fn availability(&self) -> SystemSasAvailability;
+    fn request(&self) -> SystemSasOutcome;
+}
+
+struct SasControl {
+    backend: Box<dyn SystemSas>,
+    last_request: Mutex<Option<Instant>>,
+}
+
+impl SasControl {
+    fn request(&self, still_approved: impl FnOnce() -> bool) -> Option<SystemSasOutcome> {
+        let mut last = self.last_request.lock();
+        if !still_approved() {
+            return None;
+        }
+        if last.is_some_and(|at| at.elapsed() < SAS_INTERVAL) {
+            return Some(SystemSasOutcome::RateLimited);
+        }
+        *last = Some(Instant::now());
+        Some(self.backend.request())
+    }
+}
 
 /// Files below the administrator-owned directory installed for the service.
 /// Each approval is a separate file so changes to different devices cannot overwrite each other.
@@ -149,6 +178,7 @@ pub struct SystemService {
     transport: QuicTransport,
     directory: SystemServiceDirectory,
     name: String,
+    sas: Option<Arc<SasControl>>,
 }
 
 impl SystemService {
@@ -171,6 +201,7 @@ impl SystemService {
             transport,
             directory,
             name: config.name,
+            sas: None,
         })
     }
 
@@ -185,6 +216,14 @@ impl SystemService {
             directory,
             (Ipv4Addr::UNSPECIFIED, DEFAULT_SYSTEM_SERVICE_PORT).into(),
         )
+    }
+
+    pub fn with_sas(mut self, backend: impl SystemSas + 'static) -> Self {
+        self.sas = Some(Arc::new(SasControl {
+            backend: Box::new(backend),
+            last_request: Mutex::new(None),
+        }));
+        self
     }
 
     pub async fn run(self, stop: impl Future<Output = ()>, advertise: bool) {
@@ -215,8 +254,11 @@ impl SystemService {
                         let identity = self.transport.identity().clone();
                         let name = self.name.clone();
                         let directory = self.directory.clone();
+                        let sas = self.sas.clone();
                         sessions.spawn(async move {
-                            if let Err(error) = serve_session(&session, &identity, &name, &directory).await {
+                            if let Err(error) =
+                                serve_session(&session, &identity, &name, &directory, sas.as_deref()).await
+                            {
                                 tracing::debug!(%error, "System service session ended");
                             }
                             session.close("system service session ended");
@@ -241,6 +283,7 @@ async fn serve_session(
     identity: &DeviceIdentity,
     name: &str,
     directory: &SystemServiceDirectory,
+    sas: Option<&SasControl>,
 ) -> Result<(), CoreError> {
     let peer_key = session.peer_public_key()?;
     let handshake = async {
@@ -342,41 +385,105 @@ async fn serve_session(
         Ok((send, recv, approval))
     };
 
-    let (mut send, _recv, approved_at) = timeout(AUTH_TIMEOUT, handshake)
+    let (mut send, mut recv, approved_at) = timeout(AUTH_TIMEOUT, handshake)
         .await
         .map_err(|_| CoreError::AuthRejected("system service authentication timed out".into()))??;
     let device_id = DeviceId::from_public_key(&peer_key);
     tracing::info!(device = %device_id.as_str(), "System service connection approved");
 
-    let mut approval = interval(APPROVAL_POLL);
-    loop {
-        tokio::select! {
-            () = session.closed() => return Ok(()),
-            _ = approval.tick() => {
+    {
+        let controls = async {
+            loop {
+                let message = match read_framed(&mut recv, CONTROL_LIMIT).await {
+                    Ok(message) => message,
+                    // The first version of the client finishes its send stream after auth.
+                    // Its status connection must still remain live and subject to revocation.
+                    Err(ProtoError::UnexpectedEof) => return std::future::pending().await,
+                    Err(error) => return Err(CoreError::from(error)),
+                };
+
                 if directory.approval(&peer_key) != approved_at {
-                    let _ = timeout(APPROVAL_POLL, async {
-                        let _ = write_framed(
-                            &mut send,
-                            &ControlMessage::Disconnect { reason: "系统服务访问权限已撤销".into() },
-                            CONTROL_LIMIT,
-                        ).await;
-                        let _ = send.finish();
-                        let _ = send.stopped().await;
-                    }).await;
                     return Ok(());
+                }
+                let reply = match message {
+                    ControlMessage::SystemSasQuery => ControlMessage::SystemSasAvailability(
+                        sas.map_or(SystemSasAvailability::Unavailable, |sas| {
+                            sas.backend.availability()
+                        }),
+                    ),
+                    ControlMessage::SystemSasRequest { request_id } => {
+                        let outcome = match sas {
+                            Some(sas) => {
+                                let Some(outcome) =
+                                    sas.request(|| directory.approval(&peer_key) == approved_at)
+                                else {
+                                    return Ok(());
+                                };
+                                outcome
+                            }
+                            None => {
+                                SystemSasOutcome::Unavailable(SystemSasAvailability::Unavailable)
+                            }
+                        };
+                        tracing::info!(device = %device_id.as_str(), ?outcome, "System service SAS request");
+                        ControlMessage::SystemSasResult {
+                            request_id,
+                            outcome,
+                        }
+                    }
+                    _ => {
+                        return Err(CoreError::AuthRejected(
+                            "unsupported system service command".into(),
+                        ));
+                    }
+                };
+                write_framed(&mut send, &reply, CONTROL_LIMIT).await?;
+            }
+        };
+        tokio::pin!(controls);
+        let mut approval = interval(APPROVAL_POLL);
+        loop {
+            tokio::select! {
+                () = session.closed() => return Ok(()),
+                result = &mut controls => {
+                    result?;
+                    break;
+                }
+                _ = approval.tick() => {
+                    if directory.approval(&peer_key) != approved_at {
+                        break;
+                    }
                 }
             }
         }
     }
+
+    let _ = timeout(APPROVAL_POLL, async {
+        let _ = write_framed(
+            &mut send,
+            &ControlMessage::Disconnect {
+                reason: "系统服务访问权限已撤销".into(),
+            },
+            CONTROL_LIMIT,
+        )
+        .await;
+        let _ = send.finish();
+        let _ = send.stopped().await;
+    })
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use entangle_transport::EndpointLocator;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::{ClientSessionHandle, ConnectRequest, DisconnectKind};
+    use crate::{
+        ClientSessionHandle, ConnectRequest, DisconnectKind, SystemSasFeedback, SystemSasStatus,
+    };
 
     #[tokio::test]
     async fn system_service_requires_individual_approval_and_disconnects_revoked_devices() {
@@ -459,6 +566,125 @@ mod tests {
         let rejected = ClientSessionHandle::connect(&transport, &approved, request).await;
         assert!(matches!(rejected, Err(CoreError::AuthRejected(_))));
         stop_tx.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    struct MockSas {
+        allowed: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl SystemSas for MockSas {
+        fn availability(&self) -> SystemSasAvailability {
+            if self.allowed.load(Ordering::Relaxed) {
+                SystemSasAvailability::Available
+            } else {
+                SystemSasAvailability::PolicyBlocked
+            }
+        }
+
+        fn request(&self) -> SystemSasOutcome {
+            let status = self.availability();
+            if status != SystemSasAvailability::Available {
+                return SystemSasOutcome::Unavailable(status);
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            SystemSasOutcome::Requested
+        }
+    }
+
+    async fn wait_for_sas_status(
+        session: &ClientSessionHandle,
+        matches: impl Fn(SystemSasStatus) -> bool,
+    ) {
+        timeout(Duration::from_secs(6), async {
+            loop {
+                if session.system_sas_status().is_some_and(&matches) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected system SAS status");
+    }
+
+    #[tokio::test]
+    async fn system_sas_checks_policy_on_request_and_rate_limits_across_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = SystemServiceDirectory::new(temp.path().to_path_buf());
+        directory.initialize("Test SAS service").unwrap();
+        let controller = DeviceIdentity::generate();
+        directory
+            .set_approved(&controller.public_key_bytes(), true)
+            .unwrap();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bind = (Ipv4Addr::LOCALHOST, 0).into();
+        let service = SystemService::bind(directory.clone(), bind)
+            .unwrap()
+            .with_sas(MockSas {
+                allowed: allowed.clone(),
+                calls: calls.clone(),
+            });
+        let request = ConnectRequest {
+            locator: EndpointLocator::LanDirect {
+                addr: (Ipv4Addr::LOCALHOST, service.port()).into(),
+                expected_device_id: Some(directory.info().unwrap().1),
+            },
+            pin_or_password: None,
+            request_trust: false,
+            device_name: "Test SAS controller".into(),
+            preferred_codec: None,
+            enable_audio: false,
+            enable_clipboard: false,
+        };
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(service.run(
+            async {
+                let _ = stopped.await;
+            },
+            false,
+        ));
+        let transport = QuicTransport::bind_addr(controller.clone(), bind).unwrap();
+        let first = ClientSessionHandle::connect(&transport, &controller, request.clone())
+            .await
+            .unwrap();
+        let second = ClientSessionHandle::connect(&transport, &controller, request)
+            .await
+            .unwrap();
+        let ready =
+            |status: SystemSasStatus| status.availability == Some(SystemSasAvailability::Available);
+        wait_for_sas_status(&first, ready).await;
+        wait_for_sas_status(&second, ready).await;
+
+        // A previously advertised capability cannot authorize a later request.
+        allowed.store(false, Ordering::Relaxed);
+        first.request_system_sas();
+        wait_for_sas_status(&first, |status| {
+            status.feedback
+                == SystemSasFeedback::Reply(SystemSasOutcome::Unavailable(
+                    SystemSasAvailability::PolicyBlocked,
+                ))
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        allowed.store(true, Ordering::Relaxed);
+        wait_for_sas_status(&first, ready).await;
+        first.request_system_sas();
+        wait_for_sas_status(&first, |status| {
+            status.feedback == SystemSasFeedback::Reply(SystemSasOutcome::Requested)
+        })
+        .await;
+        second.request_system_sas();
+        wait_for_sas_status(&second, |status| {
+            status.feedback == SystemSasFeedback::Reply(SystemSasOutcome::RateLimited)
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        stop.send(()).unwrap();
         server.await.unwrap();
     }
 }

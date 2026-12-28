@@ -19,7 +19,8 @@ use entangle_identity::{
 };
 use entangle_proto::{
     CanonicalKey, ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent,
-    KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, TransferDirection, VideoCodecKind,
+    KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, SpecialCombo, TransferDirection,
+    VideoCodecKind,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
@@ -1680,7 +1681,11 @@ impl EntangleApp {
             Message::SessionSendSpecial(win_id, combo) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.open_toolbar_menu = None;
-                    if !s.view_only {
+                    if s.handle.is_system_service_only() {
+                        if combo == SpecialCombo::CtrlAltDelete {
+                            s.handle.request_system_sas();
+                        }
+                    } else if !s.view_only {
                         s.handle.send_input(InputEvent::SpecialCombo(combo));
                     }
                 }

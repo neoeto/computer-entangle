@@ -32,6 +32,22 @@ pub enum AuthMethod {
     SystemServiceKey,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemSasAvailability {
+    Available,
+    PolicyBlocked,
+    NoActiveConsole,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemSasOutcome {
+    /// The service called the OS API. It cannot observe whether Windows acted on the request.
+    Requested,
+    Unavailable(SystemSasAvailability),
+    RateLimited,
+}
+
 /// Capabilities negotiated upon successful authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCapabilities {
@@ -207,5 +223,16 @@ pub enum ControlMessage {
     },
     VideoFrameRate {
         target_fps: u8,
+    },
+
+    // Negotiated after system-service authentication. Older services ignore the query.
+    SystemSasQuery,
+    SystemSasAvailability(SystemSasAvailability),
+    SystemSasRequest {
+        request_id: u64,
+    },
+    SystemSasResult {
+        request_id: u64,
+        outcome: SystemSasOutcome,
     },
 }

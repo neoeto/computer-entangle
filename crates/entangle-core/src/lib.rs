@@ -10,12 +10,14 @@ pub mod client;
 pub mod host;
 pub mod lan_web;
 pub mod permissions;
+mod system_sas_client;
 pub mod system_service;
 pub mod web_bridge;
 
 pub use client::*;
 pub use host::*;
 pub use permissions::*;
+pub use system_sas_client::{SystemSasFeedback, SystemSasStatus};
 pub use web_bridge::*;
 
 #[derive(Debug, thiserror::Error)]
