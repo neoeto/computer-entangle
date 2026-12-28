@@ -65,6 +65,34 @@ fn default_true() -> bool {
     true
 }
 
+/// UI appearance theme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+            Self::System => "跟随系统",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::System,
+            Self::System => Self::Dark,
+        }
+    }
+}
+
 /// Configuration for public-internet (WAN) connectivity via Cloudflare Workers signaling + relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WanConfig {
@@ -104,6 +132,8 @@ pub struct AppConfig {
     pub lan_web_enabled: bool,
     #[serde(default = "default_lan_web_port")]
     pub lan_web_port: u16,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
     #[serde(default)]
     pub wan: WanConfig,
 }
@@ -302,6 +332,7 @@ impl ConfigStore {
             check_updates_on_startup: true,
             lan_web_enabled: true,
             lan_web_port: default_lan_web_port(),
+            theme_mode: ThemeMode::Dark,
             wan: WanConfig {
                 enabled: false,
                 signaling_url: String::new(),
@@ -402,5 +433,33 @@ mod tests {
         assert_eq!(sorted.len(), 2);
         assert_eq!(sorted[0].id, "home-mac", "pinned entry must sort first");
         assert_eq!(sorted[1].mac_address.as_deref(), Some("AA:BB:CC:11:22:33"));
+    }
+
+    #[test]
+    fn theme_mode_defaults_to_dark_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::from_dir(dir.path());
+        let mut cfg = store.load_or_create().unwrap();
+        assert_eq!(cfg.theme_mode, ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.next(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.next(), ThemeMode::System);
+        assert_eq!(ThemeMode::System.next(), ThemeMode::Dark);
+
+        // Simulate legacy config.json without `theme_mode` field
+        let mut val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        val.as_object_mut().unwrap().remove("theme_mode");
+        let legacy: AppConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.theme_mode, ThemeMode::Dark);
+
+        cfg.theme_mode = ThemeMode::Light;
+        store.save(&cfg).unwrap();
+        assert_eq!(store.load_or_create().unwrap().theme_mode, ThemeMode::Light);
+
+        cfg.theme_mode = ThemeMode::System;
+        store.save(&cfg).unwrap();
+        assert_eq!(
+            store.load_or_create().unwrap().theme_mode,
+            ThemeMode::System
+        );
     }
 }

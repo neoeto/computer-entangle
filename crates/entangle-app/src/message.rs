@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use entangle_core::ClientSessionHandle;
-use entangle_identity::{DeviceId, RecentPeer, TrustedDevice};
+use entangle_identity::{DeviceId, RecentPeer, ThemeMode, TrustedDevice};
 use entangle_proto::{
     ChromaMode, FileEntry, InputEvent, KeyMapMode, QualityPreset, ResolutionAdaptMode,
     SpecialCombo, VideoCodecKind,
@@ -52,6 +52,7 @@ pub enum Message {
     },
     WindowClosed(window::Id),
     SystemEvent(window::Id, Event),
+    SystemThemeChanged(iced::theme::Mode),
 
     // Background polling / ticks
     Tick,
@@ -215,6 +216,8 @@ pub enum Message {
     },
 
     // Settings & Updates
+    SettingSelectTheme(ThemeMode),
+    CycleThemeMode,
     SettingDeviceNameChanged(String),
     SettingFixedPasswordChanged(String),
     SettingToggleManualApproval(bool),

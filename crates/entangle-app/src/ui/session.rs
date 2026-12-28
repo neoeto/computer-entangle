@@ -14,11 +14,13 @@ use crate::message::{Message, SessionToolbarMenu};
 use crate::renderer::VideoCanvasProgram;
 use crate::renderer::ime::ImeCanvas;
 use crate::renderer::pipeline::ViewScaleMode;
-use crate::ui::{icons, theme};
+use crate::ui::theme::{self, UiPalette};
+use crate::ui::icons;
 
 pub fn view_session<'a>(
     window_id: window::Id,
     state: &'a SessionWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let displays = state.handle.displays();
     let telemetry = state.handle.telemetry();
@@ -33,7 +35,7 @@ pub fn view_session<'a>(
         None => "连接中",
     };
     let codec_short = compact_codec_label(&telemetry.codec_label, telemetry.is_hardware);
-    let stats_color = telemetry_color(telemetry.rtt_ms, telemetry.fps);
+    let stats_color = telemetry_color(telemetry.rtt_ms, telemetry.fps, p);
     let res_prefix = if telemetry.frame_width > 0 && telemetry.frame_height > 0 {
         format!("{}x{} · ", telemetry.frame_width, telemetry.frame_height)
     } else {
@@ -87,7 +89,7 @@ pub fn view_session<'a>(
             )
         };
         let mut rc_col = column![
-            container(icons::icon(icons::REFRESH, 22.0, theme::ACCENT_AMBER))
+            container(icons::icon(icons::REFRESH, 22.0, p.accent_amber))
                 .width(Length::Fixed(50.0))
                 .height(Length::Fixed(50.0))
                 .center_x(Length::Fill)
@@ -96,20 +98,16 @@ pub fn view_session<'a>(
             text("连接已断开 · 自动恢复中")
                 .size(15)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY),
+                .color(p.text_primary),
             text(status_line)
                 .size(12.5)
-                .color(theme::TEXT_SECONDARY),
+                .color(p.text_secondary),
         ]
         .spacing(10)
         .align_x(Alignment::Center);
 
         if let Some(err) = &rc.last_error {
-            rc_col = rc_col.push(
-                text(err)
-                    .size(11.5)
-                    .color(Color::from_rgb(0.99, 0.72, 0.72)),
-            );
+            rc_col = rc_col.push(text(err).size(11.5).color(p.text_error));
         }
 
         let mut retry_btn = button(
@@ -156,11 +154,11 @@ pub fn view_session<'a>(
         if !state.ime_preedit.is_empty() {
             let preedit_pill = container(
                 row![
-                    icons::icon(icons::LANGUAGES, 13.0, theme::ACCENT_SKY),
+                    icons::icon(icons::LANGUAGES, 13.0, p.accent_sky),
                     text(&state.ime_preedit)
                         .size(13)
                         .font(theme::FONT_MEDIUM)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(p.text_primary),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -182,7 +180,7 @@ pub fn view_session<'a>(
     } else {
         let waiting_card = container(
             column![
-                container(icons::icon(icons::VIDEO, 24.0, theme::ACCENT_SKY))
+                container(icons::icon(icons::VIDEO, 24.0, p.accent_sky))
                     .width(Length::Fixed(52.0))
                     .height(Length::Fixed(52.0))
                     .center_x(Length::Fill)
@@ -191,13 +189,13 @@ pub fn view_session<'a>(
                 text("正在同步远端画面...")
                     .size(15)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(p.text_primary),
                 text(format!(
                     "{} ({}) · {}",
                     state.handle.host_name, state.handle.host_device_id, route_label
                 ))
                 .size(12)
-                .color(theme::TEXT_SECONDARY),
+                .color(p.text_secondary),
             ]
             .spacing(10)
             .align_x(Alignment::Center),
@@ -224,8 +222,8 @@ pub fn view_session<'a>(
         if let Some(notice) = &state.session_notice {
             let toast = container(
                 row![
-                    icons::icon(icons::CHECK_CIRCLE, 14.0, theme::ACCENT_GREEN),
-                    text(notice).size(12).color(theme::TEXT_PRIMARY),
+                    icons::icon(icons::CHECK_CIRCLE, 14.0, p.accent_green),
+                    text(notice).size(12).color(p.text_primary),
                 ]
                 .spacing(7)
                 .align_y(Alignment::Center),
@@ -268,8 +266,10 @@ pub fn view_session<'a>(
                 display_open,
                 display_open,
                 Message::SessionToggleToolbarMenu(window_id, SessionToolbarMenu::Display),
+                p,
             ),
             "显示器切换、画质档位、视图缩放、分辨率适配、锐化与色度",
+            p,
         ));
 
         // Group 2: Input, Clipboard & Remote shortcuts popover trigger
@@ -281,8 +281,10 @@ pub fn view_session<'a>(
                 input_open,
                 input_open,
                 Message::SessionToggleToolbarMenu(window_id, SessionToolbarMenu::Input),
+                p,
             ),
             "剪贴板同步、跨系统键位映射、输入法直通、Ctrl+Alt+Del 与锁屏",
+            p,
         ));
 
         // Group 3: Audio mute & volume popover trigger
@@ -292,12 +294,17 @@ pub fn view_session<'a>(
         } else {
             icons::VOLUME_ON
         };
-        let audio_icon_color = if audio_open {
-            theme::ACCENT_SKY
-        } else if state.audio_muted {
-            theme::TEXT_MUTED
+        let active_tb_accent = if p.is_dark {
+            p.accent_sky
         } else {
-            theme::ACCENT_SKY
+            p.accent_blue_deep
+        };
+        let audio_icon_color = if audio_open {
+            active_tb_accent
+        } else if state.audio_muted {
+            p.text_muted
+        } else {
+            p.accent_sky
         };
         let mut audio_content = row![icons::icon(audio_icon, 13.5, audio_icon_color)]
             .spacing(4)
@@ -322,9 +329,9 @@ pub fn view_session<'a>(
             },
             10.5,
             if audio_open {
-                theme::ACCENT_SKY
+                active_tb_accent
             } else {
-                theme::TEXT_MUTED
+                p.text_muted
             },
         ));
         bar = bar.push(with_tooltip(
@@ -336,6 +343,7 @@ pub fn view_session<'a>(
                     SessionToolbarMenu::Audio,
                 )),
             "远程声音开关与音量调节",
+            p,
         ));
 
         // Group 4: Capture (Screenshot / Record) & Safety (View-only / Privacy) popover trigger
@@ -347,7 +355,7 @@ pub fn view_session<'a>(
         let tools_btn: Element<'a, Message> = if let Some(elapsed) = &rec_elapsed {
             button(
                 row![
-                    icons::icon(icons::RECORD_DOT, 13.0, theme::ACCENT_RED),
+                    icons::icon(icons::RECORD_DOT, 13.0, p.accent_red),
                     text(elapsed.clone())
                         .size(11.5)
                         .font(theme::FONT_MONO_BOLD)
@@ -359,14 +367,14 @@ pub fn view_session<'a>(
                             icons::CHEVRON_DOWN
                         },
                         10.5,
-                        theme::ACCENT_RED,
+                        p.accent_red,
                     ),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
             )
             .padding([5, 8])
-            .style(theme::toolbar_alert_button(theme::ACCENT_RED))
+            .style(theme::toolbar_alert_button(p.accent_red))
             .on_press(Message::SessionToggleToolbarMenu(
                 window_id,
                 SessionToolbarMenu::Tools,
@@ -381,7 +389,7 @@ pub fn view_session<'a>(
             };
             button(
                 row![
-                    icons::icon(badge_icon, 13.0, theme::ACCENT_AMBER),
+                    icons::icon(badge_icon, 13.0, p.accent_amber),
                     text(badge_label)
                         .size(12)
                         .font(theme::FONT_SEMIBOLD)
@@ -393,14 +401,14 @@ pub fn view_session<'a>(
                             icons::CHEVRON_DOWN
                         },
                         10.5,
-                        theme::ACCENT_AMBER,
+                        p.accent_amber,
                     ),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
             )
             .padding([5, 8])
-            .style(theme::toolbar_alert_button(theme::ACCENT_AMBER))
+            .style(theme::toolbar_alert_button(p.accent_amber))
             .on_press(Message::SessionToggleToolbarMenu(
                 window_id,
                 SessionToolbarMenu::Tools,
@@ -413,11 +421,13 @@ pub fn view_session<'a>(
                 tools_open,
                 tools_open,
                 Message::SessionToggleToolbarMenu(window_id, SessionToolbarMenu::Tools),
+                p,
             )
         };
         bar = bar.push(with_tooltip(
             tools_btn,
             "截屏、本地 MP4 录屏、只读观摩与隐私防窥模式",
+            p,
         ));
 
         bar = bar.push(toolbar_sep());
@@ -439,6 +449,7 @@ pub fn view_session<'a>(
             .style(theme::primary_button)
             .on_press(Message::SessionOpenFileManager(window_id)),
             "打开双栏文件传输管理器",
+            p,
         ));
 
         bar = bar.push(Space::new().width(Length::Fill));
@@ -511,6 +522,7 @@ pub fn view_session<'a>(
                     SessionToolbarMenu::Telemetry,
                 )),
             "点击查看完整链路遥测详情",
+            p,
         ));
 
         // Direct window controls: Fullscreen, Collapse, Disconnect (always visible!)
@@ -523,9 +535,9 @@ pub fn view_session<'a>(
                 },
                 13.5,
                 if state.fullscreen {
-                    theme::ACCENT_SKY
+                    active_tb_accent
                 } else {
-                    theme::TEXT_SECONDARY
+                    p.text_secondary
                 },
             ))
             .padding([5, 7])
@@ -536,14 +548,16 @@ pub fn view_session<'a>(
             } else {
                 "进入全屏"
             },
+            p,
         ));
 
         bar = bar.push(with_tooltip(
-            button(icons::icon(icons::CHEVRON_UP, 14.0, theme::TEXT_SECONDARY))
+            button(icons::icon(icons::CHEVRON_UP, 14.0, p.text_secondary))
                 .padding([5, 7])
                 .style(theme::toolbar_button(false))
                 .on_press(Message::SessionToggleToolbar(window_id)),
             "收起工具栏（顶部悬浮胶囊模式）",
+            p,
         ));
 
         bar = bar.push(
@@ -577,6 +591,7 @@ pub fn view_session<'a>(
                 &telemetry,
                 stats_color,
                 rec_elapsed,
+                p,
             );
 
             stack![canvas_area, backdrop, popover_layer].into()
@@ -589,11 +604,14 @@ pub fn view_session<'a>(
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(theme::toolbar_container),
-            body,
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::session_canvas_container),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::root_container)
+        .style(theme::session_canvas_container)
         .into()
     } else {
         // Collapsed state: 100% full-height canvas with a compact centered floating glass pill
@@ -604,17 +622,17 @@ pub fn view_session<'a>(
                 text(&state.handle.host_name)
                     .size(12)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(p.text_primary)
                     .wrapping(Wrapping::None),
-                text("·").size(12).color(theme::TEXT_MUTED),
+                text("·").size(12).color(p.text_muted),
                 text(compact_stats)
                     .size(11.5)
                     .font(theme::FONT_MONO)
-                    .color(theme::TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .wrapping(Wrapping::None),
                 button(
                     row![
-                        icons::icon(icons::CHEVRON_DOWN, 13.0, theme::TEXT_PRIMARY),
+                        icons::icon(icons::CHEVRON_DOWN, 13.0, p.text_primary),
                         text("展开")
                             .size(11.5)
                             .font(theme::FONT_MEDIUM)
@@ -641,7 +659,7 @@ pub fn view_session<'a>(
         container(stack![canvas_area, overlay])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::root_container)
+            .style(theme::session_canvas_container)
             .into()
     }
 }
@@ -656,6 +674,7 @@ fn view_toolbar_popover<'a>(
     telemetry: &entangle_core::SessionTelemetry,
     stats_color: Color,
     rec_elapsed: Option<String>,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let win_w = state.logical_size.width.max(360.0);
     let win_h = state.logical_size.height.max(320.0);
@@ -667,7 +686,7 @@ fn view_toolbar_popover<'a>(
                 368.0,
                 false,
                 10.0,
-                view_display_popover(window_id, state, displays),
+                view_display_popover(window_id, state, displays, p),
             ),
             SessionToolbarMenu::Input => {
                 let left = if displays.len() > 1 && win_w >= 820.0 {
@@ -675,7 +694,7 @@ fn view_toolbar_popover<'a>(
                 } else {
                     82.0
                 };
-                (316.0, false, left, view_input_popover(window_id, state))
+                (316.0, false, left, view_input_popover(window_id, state, p))
             }
             SessionToolbarMenu::Audio => {
                 let left = if displays.len() > 1 && win_w >= 820.0 {
@@ -683,7 +702,7 @@ fn view_toolbar_popover<'a>(
                 } else {
                     156.0
                 };
-                (268.0, false, left, view_audio_popover(window_id, state))
+                (268.0, false, left, view_audio_popover(window_id, state, p))
             }
             SessionToolbarMenu::Tools => {
                 let mut left = if displays.len() > 1 && win_w >= 820.0 {
@@ -696,21 +715,22 @@ fn view_toolbar_popover<'a>(
                     292.0,
                     false,
                     left,
-                    view_tools_popover(window_id, state, rec_elapsed),
+                    view_tools_popover(window_id, state, rec_elapsed, p),
                 )
             }
             SessionToolbarMenu::Telemetry => (
                 300.0,
                 true,
                 0.0,
-                view_telemetry_popover(state, route_label, telemetry, stats_color),
+                view_telemetry_popover(state, route_label, telemetry, stats_color, p),
             ),
         };
 
     let effective_width = panel_width.min((win_w - 20.0).max(220.0));
 
     let inner = scrollable(container(content).padding([12, 14]).width(Length::Fill))
-        .direction(theme::slim_scrollbar());
+        .direction(theme::slim_scrollbar())
+        .style(theme::scrollable_style);
 
     let card = container(inner)
         .width(Length::Fixed(effective_width))
@@ -759,6 +779,7 @@ fn view_display_popover<'a>(
     window_id: window::Id,
     state: &'a SessionWindowState,
     displays: &[DisplayInfo],
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(11);
 
@@ -768,7 +789,7 @@ fn view_display_popover<'a>(
             text("显示器")
                 .size(11.5)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_SECONDARY),
+                .color(p.text_secondary),
             Space::new().width(Length::Fill),
         ]
         .align_y(Alignment::Center);
@@ -778,7 +799,7 @@ fn view_display_popover<'a>(
                 text("Ctrl/Cmd+Alt+1..9")
                     .size(10.5)
                     .font(theme::FONT_MONO)
-                    .color(theme::TEXT_MUTED),
+                    .color(p.text_muted),
             );
         }
 
@@ -824,7 +845,7 @@ fn view_display_popover<'a>(
             disp_rows = disp_rows.push(
                 button(
                     row![
-                        icons::icon(icons::SPLIT_WINDOW, 13.0, theme::ACCENT_SKY),
+                        icons::icon(icons::SPLIT_WINDOW, 13.0, p.accent_sky),
                         text("在独立窗口分窗显示另一块屏幕")
                             .size(11.5)
                             .font(theme::FONT_MEDIUM)
@@ -870,7 +891,7 @@ fn view_display_popover<'a>(
     .spacing(5);
     col = col.push(
         column![
-            section_label(icons::SLIDERS, "画质与码率档位", state.quality.label()),
+            section_label(icons::SLIDERS, "画质与码率档位", state.quality.label(), p),
             quality_row,
         ]
         .spacing(6),
@@ -897,7 +918,7 @@ fn view_display_popover<'a>(
     .spacing(5);
     col = col.push(
         column![
-            section_label(icons::FIT_SCREEN, "视图缩放", state.scale_mode.label()),
+            section_label(icons::FIT_SCREEN, "视图缩放", state.scale_mode.label(), p),
             scale_row,
         ]
         .spacing(6),
@@ -924,7 +945,7 @@ fn view_display_popover<'a>(
     .spacing(5);
     col = col.push(
         column![
-            section_label(icons::RESOLUTION, "分辨率适配", state.adapt_mode.label()),
+            section_label(icons::RESOLUTION, "分辨率适配", state.adapt_mode.label(), p),
             adapt_row,
         ]
         .spacing(6),
@@ -941,9 +962,9 @@ fn view_display_popover<'a>(
                     icons::SPARKLES,
                     13.0,
                     if state.sharpen_enabled {
-                        theme::ACCENT_SKY
+                        p.accent_sky
                     } else {
-                        theme::TEXT_SECONDARY
+                        p.text_secondary
                     },
                 ),
                 text(if state.sharpen_enabled {
@@ -994,6 +1015,7 @@ fn view_display_popover<'a>(
 fn view_input_popover<'a>(
     window_id: window::Id,
     state: &'a SessionWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(11);
 
@@ -1005,23 +1027,23 @@ fn view_input_popover<'a>(
                     icons::CLIPBOARD,
                     14.0,
                     if state.clipboard_enabled {
-                        theme::ACCENT_SKY
+                        p.accent_sky
                     } else {
-                        theme::TEXT_SECONDARY
+                        p.text_secondary
                     },
                 ),
                 column![
                     text("双向剪贴板同步")
                         .size(12)
                         .font(theme::FONT_SEMIBOLD)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(p.text_primary),
                     text("本机与远端自动同步文本、图片与文件")
                         .size(10.5)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(p.text_secondary),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                state_badge(state.clipboard_enabled, theme::ACCENT_SKY),
+                state_badge(state.clipboard_enabled, p.accent_sky),
             ]
             .spacing(9)
             .align_y(Alignment::Center),
@@ -1030,7 +1052,7 @@ fn view_input_popover<'a>(
         .padding([8, 10])
         .style(theme::popover_toggle_card(
             state.clipboard_enabled,
-            theme::ACCENT_SKY,
+            p.accent_sky,
         ))
         .on_press(Message::SessionToggleClipboard(window_id)),
     );
@@ -1046,7 +1068,8 @@ fn view_input_popover<'a>(
                     "Cmd ↔ Ctrl 智能互转"
                 } else {
                     "物理键位原样透传"
-                }
+                },
+                p,
             ),
             row![
                 segmented_choice(
@@ -1075,7 +1098,8 @@ fn view_input_popover<'a>(
                     "本机输入法直传"
                 } else {
                     "使用远端输入法"
-                }
+                },
+                p,
             ),
             row![
                 segmented_choice(
@@ -1102,7 +1126,7 @@ fn view_input_popover<'a>(
             text("远端系统快捷键")
                 .size(11.5)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_SECONDARY),
+                .color(p.text_secondary),
             row![
                 button(
                     container(
@@ -1124,7 +1148,7 @@ fn view_input_popover<'a>(
                 button(
                     container(
                         row![
-                            icons::icon(icons::LOCK, 12.5, theme::TEXT_PRIMARY),
+                            icons::icon(icons::LOCK, 12.5, p.text_primary),
                             text("锁定屏幕")
                                 .size(11.5)
                                 .font(theme::FONT_MEDIUM)
@@ -1155,6 +1179,7 @@ fn view_input_popover<'a>(
 fn view_audio_popover<'a>(
     window_id: window::Id,
     state: &'a SessionWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let pct = (state.audio_volume * 100.0).round() as u32;
     let status_text = if state.audio_muted {
@@ -1168,15 +1193,15 @@ fn view_audio_popover<'a>(
             text("远程音频")
                 .size(12)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY),
+                .color(p.text_primary),
             Space::new().width(Length::Fill),
             text(status_text)
                 .size(11.5)
                 .font(theme::FONT_MONO)
                 .color(if state.audio_muted {
-                    theme::TEXT_MUTED
+                    p.text_muted
                 } else {
-                    theme::ACCENT_SKY
+                    p.accent_sky
                 }),
         ]
         .align_y(Alignment::Center),
@@ -1191,9 +1216,9 @@ fn view_audio_popover<'a>(
                         },
                         14.0,
                         if state.audio_muted {
-                            theme::TEXT_MUTED
+                            p.text_muted
                         } else {
-                            theme::ACCENT_SKY
+                            p.accent_sky
                         },
                     ),
                     text(if state.audio_muted { "取消静音" } else { "静音" })
@@ -1225,6 +1250,7 @@ fn view_tools_popover<'a>(
     window_id: window::Id,
     state: &'a SessionWindowState,
     rec_elapsed: Option<String>,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let is_recording = rec_elapsed.is_some();
     let rec_label = match rec_elapsed {
@@ -1236,7 +1262,7 @@ fn view_tools_popover<'a>(
         button(
             container(
                 row![
-                    icons::icon(icons::CAMERA, 13.5, theme::TEXT_PRIMARY),
+                    icons::icon(icons::CAMERA, 13.5, p.text_primary),
                     text("原画截屏")
                         .size(12)
                         .font(theme::FONT_MEDIUM)
@@ -1259,9 +1285,9 @@ fn view_tools_popover<'a>(
                         icons::RECORD_DOT,
                         13.5,
                         if is_recording {
-                            theme::ACCENT_RED
+                            p.accent_red
                         } else {
-                            theme::TEXT_SECONDARY
+                            p.text_secondary
                         },
                     ),
                     text(rec_label)
@@ -1283,7 +1309,7 @@ fn view_tools_popover<'a>(
         .padding([7, 8])
         .style(move |t, s| {
             if is_recording {
-                theme::toolbar_alert_button(theme::ACCENT_RED)(t, s)
+                theme::toolbar_alert_button(p.accent_red)(t, s)
             } else {
                 theme::toolbar_button(false)(t, s)
             }
@@ -1302,23 +1328,23 @@ fn view_tools_popover<'a>(
                 },
                 14.0,
                 if state.view_only {
-                    theme::ACCENT_AMBER
+                    p.accent_amber
                 } else {
-                    theme::TEXT_SECONDARY
+                    p.text_secondary
                 },
             ),
             column![
                 text("只读观摩模式")
                     .size(12)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(p.text_primary),
                 text("仅观看画面，不向远端发送键鼠操作")
                     .size(10.5)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(p.text_secondary),
             ]
             .spacing(2)
             .width(Length::Fill),
-            state_badge(state.view_only, theme::ACCENT_AMBER),
+            state_badge(state.view_only, p.accent_amber),
         ]
         .spacing(9)
         .align_y(Alignment::Center),
@@ -1327,7 +1353,7 @@ fn view_tools_popover<'a>(
     .padding([8, 10])
     .style(theme::popover_toggle_card(
         state.view_only,
-        theme::ACCENT_AMBER,
+        p.accent_amber,
     ))
     .on_press(Message::SessionToggleViewOnly(window_id));
 
@@ -1337,23 +1363,23 @@ fn view_tools_popover<'a>(
                 icons::SHIELD_ALERT,
                 14.0,
                 if state.privacy_mode {
-                    theme::ACCENT_AMBER
+                    p.accent_amber
                 } else {
-                    theme::TEXT_SECONDARY
+                    p.text_secondary
                 },
             ),
             column![
                 text("隐私防窥模式")
                     .size(12)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(p.text_primary),
                 text("黑屏遮蔽被控端显示器并锁定本地键鼠")
                     .size(10.5)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(p.text_secondary),
             ]
             .spacing(2)
             .width(Length::Fill),
-            state_badge(state.privacy_mode, theme::ACCENT_AMBER),
+            state_badge(state.privacy_mode, p.accent_amber),
         ]
         .spacing(9)
         .align_y(Alignment::Center),
@@ -1362,7 +1388,7 @@ fn view_tools_popover<'a>(
     .padding([8, 10])
     .style(theme::popover_toggle_card(
         state.privacy_mode,
-        theme::ACCENT_AMBER,
+        p.accent_amber,
     ))
     .on_press(Message::SessionTogglePrivacyMode(window_id));
 
@@ -1371,7 +1397,7 @@ fn view_tools_popover<'a>(
             text("画面捕获")
                 .size(11.5)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_SECONDARY),
+                .color(p.text_secondary),
             capture_row,
         ]
         .spacing(6),
@@ -1380,7 +1406,7 @@ fn view_tools_popover<'a>(
             text("会话防护")
                 .size(11.5)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_SECONDARY),
+                .color(p.text_secondary),
             view_only_card,
             privacy_card,
         ]
@@ -1395,6 +1421,7 @@ fn view_telemetry_popover<'a>(
     route_label: &'static str,
     telemetry: &entangle_core::SessionTelemetry,
     stats_color: Color,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let resolution = if telemetry.frame_width > 0 && telemetry.frame_height > 0 {
         format!("{} × {}", telemetry.frame_width, telemetry.frame_height)
@@ -1415,7 +1442,7 @@ fn view_telemetry_popover<'a>(
             text(&state.handle.host_name)
                 .size(12.5)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY),
+                .color(p.text_primary),
             Space::new().width(Length::Fill),
             container(
                 text(route_label)
@@ -1429,23 +1456,29 @@ fn view_telemetry_popover<'a>(
         .spacing(6)
         .align_y(Alignment::Center),
         rule::horizontal(1).style(theme::rule_style),
-        telemetry_row("设备 ID", state.handle.host_device_id.to_string(), true),
-        telemetry_row("视频分辨率", resolution, true),
-        telemetry_row("往返延迟", format!("{:.1} ms", telemetry.rtt_ms), true),
+        telemetry_row("设备 ID", state.handle.host_device_id.to_string(), true, p),
+        telemetry_row("视频分辨率", resolution, true, p),
+        telemetry_row("往返延迟", format!("{:.1} ms", telemetry.rtt_ms), true, p),
         telemetry_row(
             "帧率 / 码率",
             format!("{:.0} fps · {:.1} Mbps", telemetry.fps, telemetry.rx_mbps),
             true,
+            p,
         ),
-        telemetry_row("视频解码", codec_desc, false),
+        telemetry_row("视频解码", codec_desc, false, p),
     ]
     .spacing(7)
     .into()
 }
 
-fn telemetry_row<'a>(label: &'static str, value: String, mono: bool) -> Element<'a, Message> {
+fn telemetry_row<'a>(
+    label: &'static str,
+    value: String,
+    mono: bool,
+    p: &'static UiPalette,
+) -> Element<'a, Message> {
     row![
-        text(label).size(11.5).color(theme::TEXT_SECONDARY),
+        text(label).size(11.5).color(p.text_secondary),
         Space::new().width(Length::Fill),
         text(value)
             .size(11.5)
@@ -1454,7 +1487,7 @@ fn telemetry_row<'a>(label: &'static str, value: String, mono: bool) -> Element<
             } else {
                 theme::FONT_MEDIUM
             })
-            .color(theme::TEXT_PRIMARY),
+            .color(p.text_primary),
     ]
     .align_y(Alignment::Center)
     .into()
@@ -1466,17 +1499,19 @@ fn toolbar_group_button<'a>(
     active: bool,
     open: bool,
     on_press: Message,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
+    let active_accent = if p.is_dark {
+        p.accent_sky
+    } else {
+        p.accent_blue_deep
+    };
     let icon_color = if active {
-        theme::ACCENT_SKY
+        active_accent
     } else {
-        theme::TEXT_SECONDARY
+        p.text_secondary
     };
-    let chev_color = if open {
-        theme::ACCENT_SKY
-    } else {
-        theme::TEXT_MUTED
-    };
+    let chev_color = if open { active_accent } else { p.text_muted };
     button(
         row![
             icons::icon(svg_bytes, 13.0, icon_color),
@@ -1511,15 +1546,16 @@ fn section_label<'a>(
     svg_bytes: &'static [u8],
     title: &'static str,
     current: &'static str,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     row![
-        icons::icon(svg_bytes, 12.5, theme::TEXT_MUTED),
+        icons::icon(svg_bytes, 12.5, p.text_muted),
         text(title)
             .size(11.5)
             .font(theme::FONT_SEMIBOLD)
-            .color(theme::TEXT_SECONDARY),
+            .color(p.text_secondary),
         Space::new().width(Length::Fill),
-        text(current).size(11).color(theme::ACCENT_SKY),
+        text(current).size(11).color(p.accent_sky),
     ]
     .spacing(5)
     .align_y(Alignment::Center)
@@ -1621,10 +1657,11 @@ fn toolbar_sep<'a>() -> Element<'a, Message> {
 fn with_tooltip<'a>(
     content: impl Into<Element<'a, Message>>,
     tip: &'static str,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     tooltip(
         content,
-        container(text(tip).size(11.5).color(theme::TEXT_PRIMARY))
+        container(text(tip).size(11.5).color(p.text_primary))
             .padding([5, 9])
             .style(theme::tooltip_container),
         Position::Bottom,
@@ -1641,16 +1678,16 @@ fn status_dot<'a>(color: Color, size: f32) -> Element<'a, Message> {
         .into()
 }
 
-fn telemetry_color(rtt_ms: f32, fps: f32) -> Color {
+fn telemetry_color(rtt_ms: f32, fps: f32, p: &'static UiPalette) -> Color {
     if fps <= 0.1 && rtt_ms <= 0.1 {
-        theme::ACCENT_SKY
+        p.accent_sky
     } else if rtt_ms < 30.0 {
-        theme::ACCENT_GREEN
+        p.accent_green
     } else if rtt_ms < 80.0 {
-        theme::ACCENT_SKY
+        p.accent_sky
     } else if rtt_ms < 150.0 {
-        theme::ACCENT_AMBER
+        p.accent_amber
     } else {
-        theme::ACCENT_RED
+        p.accent_red
     }
 }

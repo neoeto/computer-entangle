@@ -4,6 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Computer Entangle · Web 主控端</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("entangle_web_theme") || "dark";
+          var prefersLight =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+          var resolved = mode === "light" || (mode === "system" && prefersLight) ? "light" : "dark";
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.style.colorScheme = resolved;
+        } catch (e) {}
+      })();
+    </script>
     <link
       rel="icon"
       type="image/svg+xml"

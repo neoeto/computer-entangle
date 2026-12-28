@@ -15,7 +15,7 @@ use entangle_files::{
     TransferProgress, collect_local_files_recursive, default_home_dir, list_dir, list_roots,
 };
 use entangle_identity::{
-    AddressBookEntry, AppConfig, ConfigStore, DeviceId, DeviceIdentity,
+    AddressBookEntry, AppConfig, ConfigStore, DeviceId, DeviceIdentity, ThemeMode,
 };
 use entangle_proto::{
     CanonicalKey, ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent,
@@ -257,6 +257,7 @@ pub struct EntangleApp {
     pub next_session_key: u64,
 
     // Home UI state
+    pub system_theme_mode: iced::theme::Mode,
     pub home_tab: HomeTab,
     pub host_enabled: bool,
     pub current_pin: String,
@@ -353,7 +354,7 @@ impl EntangleApp {
             HomeTab::LanDiscovery
         };
 
-        let mut boot_tasks = Vec::new();
+        let mut boot_tasks = vec![iced::system::theme().map(Message::SystemThemeChanged)];
         if args.minimized {
             boot_tasks.push(Task::done(Message::Tick));
         } else {
@@ -390,6 +391,7 @@ impl EntangleApp {
             pending_sessions: BTreeMap::new(),
             pending_files: BTreeMap::new(),
             next_session_key: 1,
+            system_theme_mode: iced::theme::Mode::None,
             home_tab: initial_tab,
             host_enabled,
             current_pin,
@@ -447,8 +449,20 @@ impl EntangleApp {
         }
     }
 
+    pub fn resolved_dark(&self) -> bool {
+        match self.config.theme_mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => !matches!(self.system_theme_mode, iced::theme::Mode::Light),
+        }
+    }
+
+    pub fn palette(&self) -> &'static theme::UiPalette {
+        theme::palette(self.resolved_dark())
+    }
+
     pub fn theme(&self, _window_id: window::Id) -> Theme {
-        theme::entangle_theme()
+        theme::entangle_theme(self.resolved_dark())
     }
 
     pub fn is_copied(&self, tag: &str) -> bool {
@@ -464,6 +478,7 @@ impl EntangleApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             window::close_events().map(Message::WindowClosed),
+            iced::system::theme_changes().map(Message::SystemThemeChanged),
             iced::event::listen_with(|event, _status, id| match event {
                 Event::Keyboard(_)
                 | Event::Window(window::Event::FileDropped(_))
@@ -511,10 +526,11 @@ impl EntangleApp {
     }
 
     pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
+        let p = self.palette();
         match self.windows.get(&window_id) {
             Some(WindowKind::Main) => home::view_home(self),
-            Some(WindowKind::Session(s)) => session::view_session(window_id, s),
-            Some(WindowKind::Files(f)) => files::view_files(window_id, f),
+            Some(WindowKind::Session(s)) => session::view_session(window_id, s, p),
+            Some(WindowKind::Files(f)) => files::view_files(window_id, f, p),
             None => home::view_home(self),
         }
     }
@@ -522,6 +538,24 @@ impl EntangleApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NoOp => Task::none(),
+            Message::SystemThemeChanged(mode) => {
+                self.system_theme_mode = mode;
+                Task::none()
+            }
+            Message::SettingSelectTheme(mode) => {
+                if self.config.theme_mode != mode {
+                    self.config.theme_mode = mode;
+                    self.persist_config();
+                }
+                Task::none()
+            }
+            Message::CycleThemeMode => {
+                let next = self.config.theme_mode.next();
+                self.config.theme_mode = next;
+                self.persist_config();
+                self.set_status_banner(format!("外观主题已切换为「{}」", next.label()));
+                Task::none()
+            }
             Message::MainWindowOpened(id) => {
                 apply_macos_dock_icon();
                 self.ensure_tray_initialized();

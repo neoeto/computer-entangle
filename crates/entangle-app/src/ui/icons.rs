@@ -112,6 +112,12 @@ pub const SPLIT_WINDOW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" view
 
 pub const GRID: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>"#;
 
+pub const SUN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>"#;
+
+pub const MOON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>"#;
+
+pub const SUN_MOON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.9 4.9 1.4 1.4"/><path d="m17.7 17.7 1.4 1.4"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.3 17.7-1.4 1.4"/><path d="m19.1 4.9-1.4 1.4"/></svg>"#;
+
 /// Render an embedded monochrome SVG icon tinted to the requested color.
 pub fn icon<'a>(svg_bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Message> {
     svg(svg::Handle::from_memory(svg_bytes))
@@ -144,10 +150,36 @@ const RADAR_DIAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewB
   <circle cx="60" cy="60" r="1.4" fill="#E0F2FE"/>
 </svg>"##;
 
+const RADAR_DIAL_LIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <radialGradient id="radarApertureLight" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.14"/>
+      <stop offset="62%" stop-color="#0284C7" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="60" cy="60" r="52" fill="url(#radarApertureLight)"/>
+  <circle cx="60" cy="60" r="52" fill="none" stroke="#0284C7" stroke-opacity="0.46" stroke-width="1.3"/>
+  <circle cx="60" cy="60" r="35" fill="none" stroke="#0284C7" stroke-opacity="0.30" stroke-width="1.1"/>
+  <circle cx="60" cy="60" r="18" fill="none" stroke="#0284C7" stroke-opacity="0.26" stroke-width="1.1"/>
+  <line x1="8" y1="60" x2="112" y2="60" stroke="#0284C7" stroke-opacity="0.18" stroke-width="0.9"/>
+  <line x1="60" y1="8" x2="60" y2="112" stroke="#0284C7" stroke-opacity="0.18" stroke-width="0.9"/>
+  <line x1="60" y1="5" x2="60" y2="11" stroke="#0284C7" stroke-opacity="0.72" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="60" y1="109" x2="60" y2="115" stroke="#0284C7" stroke-opacity="0.72" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="5" y1="60" x2="11" y2="60" stroke="#0284C7" stroke-opacity="0.72" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="109" y1="60" x2="115" y2="60" stroke="#0284C7" stroke-opacity="0.72" stroke-width="1.4" stroke-linecap="round"/>
+  <circle cx="60" cy="60" r="6.5" fill="#0284C7" fill-opacity="0.18"/>
+  <circle cx="60" cy="60" r="3.2" fill="#0284C7"/>
+  <circle cx="60" cy="60" r="1.4" fill="#FFFFFF"/>
+</svg>"##;
+
 static RADAR_DIAL_HANDLE: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(RADAR_DIAL_SVG));
 
-static RADAR_SWEEP_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
+static RADAR_DIAL_LIGHT_HANDLE: LazyLock<svg::Handle> =
+    LazyLock::new(|| svg::Handle::from_memory(RADAR_DIAL_LIGHT_SVG));
+
+fn build_radar_sweep_handle(trail_hex: &str, beam_hex: &str, tip_hex: &str) -> svg::Handle {
     // Build a smooth 84-degree trailing radar sweep sector (24 thin slices) behind the
     // 12 o'clock leading scan beam so rotating clockwise produces a fluid phosphor trail.
     const CX: f64 = 60.0;
@@ -173,7 +205,7 @@ static RADAR_SWEEP_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
         let t = (i as f64 + 0.5) / SLICES as f64;
         let opacity = 0.008 + 0.34 * t * t;
         doc.push_str(&format!(
-            r##"<path d="M {CX:.2} {CY:.2} L {x1:.2} {y1:.2} A {R:.2} {R:.2} 0 0 1 {x2:.2} {y2:.2} Z" fill="#22D3EE" fill-opacity="{opacity:.3}"/>"##,
+            r##"<path d="M {CX:.2} {CY:.2} L {x1:.2} {y1:.2} A {R:.2} {R:.2} 0 0 1 {x2:.2} {y2:.2} Z" fill="{trail_hex}" fill-opacity="{opacity:.3}"/>"##,
         ));
     }
 
@@ -182,27 +214,44 @@ static RADAR_SWEEP_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
     let rim_x1 = CX + 52.0 * rim_a1.sin();
     let rim_y1 = CY - 52.0 * rim_a1.cos();
     doc.push_str(&format!(
-        r##"<path d="M {rim_x1:.2} {rim_y1:.2} A 52 52 0 0 1 60.00 8.00" fill="none" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="1.8" stroke-linecap="round"/>"##,
+        r##"<path d="M {rim_x1:.2} {rim_y1:.2} A 52 52 0 0 1 60.00 8.00" fill="none" stroke="{beam_hex}" stroke-opacity="0.82" stroke-width="1.8" stroke-linecap="round"/>"##,
     ));
 
     // Crisp glowing leading scan line + outer tip beacon
-    doc.push_str(
-        r##"<line x1="60" y1="60" x2="60" y2="8.5" stroke="#38BDF8" stroke-opacity="0.95" stroke-width="1.9" stroke-linecap="round"/>
-  <circle cx="60" cy="8.5" r="2.6" fill="#38BDF8" fill-opacity="0.45"/>
-  <circle cx="60" cy="8.5" r="1.4" fill="#E0F2FE"/>
+    doc.push_str(&format!(
+        r##"<line x1="60" y1="60" x2="60" y2="8.5" stroke="{beam_hex}" stroke-opacity="0.95" stroke-width="1.9" stroke-linecap="round"/>
+  <circle cx="60" cy="8.5" r="2.6" fill="{beam_hex}" fill-opacity="0.45"/>
+  <circle cx="60" cy="8.5" r="1.4" fill="{tip_hex}"/>
 </svg>"##,
-    );
+    ));
 
     svg::Handle::from_memory(doc.into_bytes())
-});
+}
+
+static RADAR_SWEEP_HANDLE: LazyLock<svg::Handle> =
+    LazyLock::new(|| build_radar_sweep_handle("#22D3EE", "#38BDF8", "#E0F2FE"));
+
+static RADAR_SWEEP_LIGHT_HANDLE: LazyLock<svg::Handle> =
+    LazyLock::new(|| build_radar_sweep_handle("#0EA5E9", "#0284C7", "#FFFFFF"));
 
 /// Large transparent animated radar scanner (concentric rings + GPU-rotated glowing sweep beam).
-pub fn radar_scanner<'a>(angle_rad: f32, size: f32) -> Element<'a, Message> {
-    let dial = svg(RADAR_DIAL_HANDLE.clone())
+pub fn radar_scanner<'a>(angle_rad: f32, size: f32, is_dark: bool) -> Element<'a, Message> {
+    let dial_handle = if is_dark {
+        RADAR_DIAL_HANDLE.clone()
+    } else {
+        RADAR_DIAL_LIGHT_HANDLE.clone()
+    };
+    let sweep_handle = if is_dark {
+        RADAR_SWEEP_HANDLE.clone()
+    } else {
+        RADAR_SWEEP_LIGHT_HANDLE.clone()
+    };
+
+    let dial = svg(dial_handle)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size));
 
-    let sweep = svg(RADAR_SWEEP_HANDLE.clone())
+    let sweep = svg(sweep_handle)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .rotation(Rotation::Floating(Radians(angle_rad)));

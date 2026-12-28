@@ -11,6 +11,16 @@ import {
   type LanDirectInfo,
   type QualityPreset,
 } from "./session";
+import {
+  applyWebTheme,
+  cycleWebThemeMode,
+  loadWebThemeMode,
+  saveWebThemeMode,
+  subscribeSystemTheme,
+  themeModeIconSvg,
+  themeModeLabel,
+  type WebThemeMode,
+} from "./theme";
 
 interface RecentDevice {
   deviceId: string;
@@ -50,6 +60,7 @@ function escapeHtml(s: string): string {
 
 class EntangleWebApp {
   private root: HTMLElement;
+  private themeMode: WebThemeMode;
   private serverUrl: string;
   private authToken: string;
   private targetDeviceId = "";
@@ -85,6 +96,13 @@ class EntangleWebApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    this.themeMode = loadWebThemeMode();
+    applyWebTheme(this.themeMode);
+    subscribeSystemTheme(() => {
+      if (this.themeMode === "system") {
+        applyWebTheme(this.themeMode);
+      }
+    });
     const savedUrl = localStorage.getItem(STORAGE_SERVER_URL);
     this.serverUrl = savedUrl ?? window.location.origin;
     this.authToken = localStorage.getItem(STORAGE_AUTH_TOKEN) ?? "";
@@ -106,6 +124,28 @@ class EntangleWebApp {
       : { state: "offline", text: "被控端已暂停接入" };
     if (!this.connecting && !this.detachInput) {
       this.renderConnectView();
+    }
+  }
+
+  private toggleTheme(): void {
+    this.themeMode = cycleWebThemeMode(this.themeMode);
+    saveWebThemeMode(this.themeMode);
+    applyWebTheme(this.themeMode);
+    this.syncThemeToggleUi();
+  }
+
+  private syncThemeToggleUi(): void {
+    const label = themeModeLabel(this.themeMode);
+    const icon = themeModeIconSvg(this.themeMode);
+    const connectBtn = this.root.querySelector<HTMLButtonElement>("#btn-connect-theme");
+    if (connectBtn) {
+      connectBtn.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
+      connectBtn.title = `外观主题：${label}（点击切换）`;
+    }
+    const tbBtn = this.root.querySelector<HTMLButtonElement>("#btn-theme");
+    if (tbBtn) {
+      tbBtn.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
+      tbBtn.title = `外观主题：${label}（点击切换）`;
     }
   }
 
@@ -221,19 +261,29 @@ class EntangleWebApp {
       <div class="connect-shell">
         <div class="connect-layout">
           <section class="brand-pane">
-            <div class="brand-mark">
-              <div class="brand-icon" aria-hidden="true">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="2" y="3" width="20" height="14" rx="3"></rect>
-                  <path d="M8 21h8"></path>
-                  <path d="M12 17v4"></path>
-                  <circle cx="12" cy="10" r="2.5"></circle>
-                </svg>
+            <div class="brand-header">
+              <div class="brand-mark">
+                <div class="brand-icon" aria-hidden="true">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="3" width="20" height="14" rx="3"></rect>
+                    <path d="M8 21h8"></path>
+                    <path d="M12 17v4"></path>
+                    <circle cx="12" cy="10" r="2.5"></circle>
+                  </svg>
+                </div>
+                <div>
+                  <div class="brand-title">Computer Entangle</div>
+                  <div class="brand-subtitle">Web 免安装主控端 · Zero-Install Controller</div>
+                </div>
               </div>
-              <div>
-                <div class="brand-title">Computer Entangle</div>
-                <div class="brand-subtitle">Web 免安装主控端 · Zero-Install Controller</div>
-              </div>
+              <button
+                type="button"
+                class="theme-toggle"
+                id="btn-connect-theme"
+                title="外观主题：${escapeHtml(themeModeLabel(this.themeMode))}（点击切换）"
+              >
+                ${themeModeIconSvg(this.themeMode)}<span>${escapeHtml(themeModeLabel(this.themeMode))}</span>
+              </button>
             </div>
 
             <h1 class="hero-headline">${isLanMode ? "局域网直连，打开浏览器即刻低延迟远控" : "打开浏览器，即刻安全操控你的远程桌面"}</h1>
@@ -320,6 +370,10 @@ class EntangleWebApp {
     advBtn?.addEventListener("click", () => {
       this.showAdvanced = !this.showAdvanced;
       this.renderConnectView();
+    });
+
+    this.root.querySelector("#btn-connect-theme")?.addEventListener("click", () => {
+      this.toggleTheme();
     });
 
     this.root.querySelector("#mode-lan")?.addEventListener("click", () => {
@@ -521,6 +575,13 @@ class EntangleWebApp {
           <button class="tb-btn" id="btn-clipboard" title="收发双向文本剪贴板">剪贴板</button>
           <button class="tb-btn" id="btn-screenshot" title="保存当前远端原画截图">截屏</button>
           <button class="tb-btn" id="btn-fullscreen" title="全屏显示">全屏</button>
+          <button
+            class="tb-btn"
+            id="btn-theme"
+            title="外观主题：${escapeHtml(themeModeLabel(this.themeMode))}（点击切换）"
+          >
+            ${themeModeIconSvg(this.themeMode)}<span>${escapeHtml(themeModeLabel(this.themeMode))}</span>
+          </button>
           <button class="tb-btn active" id="btn-pin" title="固定/自动隐藏工具栏">固定栏</button>
           <button class="tb-btn danger" id="btn-disconnect">断开</button>
         </header>
@@ -643,6 +704,11 @@ class EntangleWebApp {
       } else {
         document.exitFullscreen?.().catch(() => {});
       }
+    });
+
+    this.root.querySelector("#btn-theme")?.addEventListener("click", () => {
+      this.toggleTheme();
+      this.showToast(`外观主题已切换为「${themeModeLabel(this.themeMode)}」`);
     });
 
     const btnPin = this.root.querySelector<HTMLButtonElement>("#btn-pin")!;

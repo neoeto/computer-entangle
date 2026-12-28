@@ -9,6 +9,7 @@ import {
 } from "../src/crypto";
 import { isSupportedW3cKeyCode, mapClientCoordsToNormalized, mapMouseButton } from "../src/input";
 import { buildLanDirectWsUrl } from "../src/session";
+import { cycleWebThemeMode, isWebThemeMode, resolveWebTheme, themeModeLabel } from "../src/theme";
 import { VideoChunkAssembler, parseH264CodecFromAnnexB } from "../src/video";
 
 describe("web-client E2EE crypto (entangle-web-v1)", () => {
@@ -120,5 +121,25 @@ describe("web-client input mapping", () => {
     expect(buildLanDirectWsUrl("http://127.0.0.1:29481")).toBe(
       "ws://127.0.0.1:29481/lan-ws",
     );
+  });
+});
+
+describe("web-client theme switching", () => {
+  it("resolves dark, light, and system preferences accurately", () => {
+    expect(resolveWebTheme("dark", true)).toBe("dark");
+    expect(resolveWebTheme("dark", false)).toBe("dark");
+    expect(resolveWebTheme("light", true)).toBe("light");
+    expect(resolveWebTheme("light", false)).toBe("light");
+    expect(resolveWebTheme("system", true)).toBe("light");
+    expect(resolveWebTheme("system", false)).toBe("dark");
+  });
+
+  it("cycles theme modes and validates persisted values", () => {
+    expect(cycleWebThemeMode("dark")).toBe("light");
+    expect(cycleWebThemeMode("light")).toBe("system");
+    expect(cycleWebThemeMode("system")).toBe("dark");
+    expect(isWebThemeMode("light")).toBe(true);
+    expect(isWebThemeMode("invalid")).toBe(false);
+    expect(themeModeLabel("light")).toBe("浅色");
   });
 });

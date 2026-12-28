@@ -12,7 +12,8 @@ use iced::{Alignment, Color, Element, Length, mouse, window};
 
 use crate::app::{FileActionDialog, FilesWindowState};
 use crate::message::Message;
-use crate::ui::{icons, theme};
+use crate::ui::icons;
+use crate::ui::theme::{self, UiPalette};
 
 const SIZE_COL_WIDTH: f32 = 72.0;
 const ACTION_COL_WIDTH: f32 = 86.0;
@@ -20,6 +21,7 @@ const ACTION_COL_WIDTH: f32 = 86.0;
 pub fn view_files<'a>(
     window_id: window::Id,
     state: &'a FilesWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let shortcut_hint = if cfg!(target_os = "macos") {
         "Esc / ⌘W 关闭"
@@ -29,24 +31,24 @@ pub fn view_files<'a>(
 
     let header_bar = container(
         row![
-            icons::icon(icons::FOLDER, 16.0, theme::ACCENT_SKY),
+            icons::icon(icons::FOLDER, 16.0, p.accent_sky),
             text("文件传输")
                 .size(14)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY)
+                .color(p.text_primary)
                 .wrapping(Wrapping::None),
             container(
                 row![
                     text(&state.handle.host_name)
                         .size(11.5)
                         .font(theme::FONT_MEDIUM)
-                        .color(theme::TEXT_PRIMARY)
+                        .color(p.text_primary)
                         .wrapping(Wrapping::None)
                         .shaping(Shaping::Advanced),
                     text(format!("({})", state.handle.host_device_id))
                         .size(11.5)
                         .font(theme::FONT_MONO)
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .wrapping(Wrapping::None),
                 ]
                 .spacing(5)
@@ -57,11 +59,11 @@ pub fn view_files<'a>(
             Space::new().width(Length::Fill),
             text(shortcut_hint)
                 .size(11)
-                .color(theme::TEXT_MUTED)
+                .color(p.text_muted)
                 .wrapping(Wrapping::None),
             button(
                 row![
-                    icons::icon(icons::CLOSE, 13.0, Color::from_rgb(0.99, 0.58, 0.58)),
+                    icons::icon(icons::CLOSE, 13.0, p.text_danger_ghost),
                     text("关闭")
                         .size(12)
                         .font(theme::FONT_SEMIBOLD)
@@ -81,9 +83,9 @@ pub fn view_files<'a>(
     .width(Length::Fill)
     .style(theme::toolbar_container);
 
-    let local_pane = view_local_pane(window_id, state);
-    let remote_pane = view_remote_pane(window_id, state);
-    let queue_pane = view_transfer_queue(window_id, state);
+    let local_pane = view_local_pane(window_id, state, p);
+    let remote_pane = view_remote_pane(window_id, state, p);
+    let queue_pane = view_transfer_queue(window_id, state, p);
 
     let body = column![
         row![local_pane, remote_pane]
@@ -105,6 +107,7 @@ pub fn view_files<'a>(
 fn view_local_pane<'a>(
     window_id: window::Id,
     state: &'a FilesWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let current_path_str = state.local_dir.to_string_lossy().into_owned();
     let active_root = best_matching_root(&current_path_str, &state.local_roots);
@@ -138,7 +141,7 @@ fn view_local_pane<'a>(
     let mut action_bar = row![
         button(
             row![
-                icons::icon(icons::FOLDER_PLUS, 12.5, theme::TEXT_SECONDARY),
+                icons::icon(icons::FOLDER_PLUS, 12.5, p.text_secondary),
                 text("新建").size(11.5).wrapping(Wrapping::None),
             ]
             .spacing(4)
@@ -158,7 +161,7 @@ fn view_local_pane<'a>(
         action_bar = action_bar.push(
             button(
                 row![
-                    icons::icon(icons::EDIT, 12.0, theme::TEXT_SECONDARY),
+                    icons::icon(icons::EDIT, 12.0, p.text_secondary),
                     text("重命名").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
@@ -176,7 +179,7 @@ fn view_local_pane<'a>(
         action_bar = action_bar.push(
             button(
                 row![
-                    icons::icon(icons::TRASH, 12.0, theme::ACCENT_RED),
+                    icons::icon(icons::TRASH, 12.0, p.accent_red),
                     text(format!("删除({sel_count})"))
                         .size(11.5)
                         .wrapping(Wrapping::None),
@@ -212,11 +215,11 @@ fn view_local_pane<'a>(
 
     let mut list = Column::new().spacing(2);
     if let Some(err) = &state.local_error {
-        list = list.push(error_alert(err));
+        list = list.push(error_alert(err, p));
     }
     if state.local_entries.is_empty() {
         list = list.push(
-            container(text("此目录为空").size(12.5).color(theme::TEXT_MUTED))
+            container(text("此目录为空").size(12.5).color(p.text_muted))
                 .width(Length::Fill)
                 .padding([32, 0])
                 .center_x(Length::Fill),
@@ -233,7 +236,7 @@ fn view_local_pane<'a>(
                 Element<'_, Message>,
             ) = if entry.is_dir {
                 (
-                    icons::icon(icons::FOLDER, 16.0, theme::ACCENT_AMBER),
+                    icons::icon(icons::FOLDER, 16.0, p.accent_amber),
                     "目录".to_string(),
                     button(
                         row![
@@ -256,7 +259,7 @@ fn view_local_pane<'a>(
                 )
             } else {
                 (
-                    icons::icon(icons::FILE, 15.5, theme::ACCENT_SKY),
+                    icons::icon(icons::FILE, 15.5, p.accent_sky),
                     format_bytes(entry.size),
                     button(
                         row![
@@ -279,9 +282,13 @@ fn view_local_pane<'a>(
                 )
             };
 
-            let name_cell = clipped_entry_name(&entry.name, entry_icon, entry.is_dir, move || {
-                Message::FilesLocalNavigate(window_id, entry_path.clone())
-            });
+            let name_cell = clipped_entry_name(
+                &entry.name,
+                entry_icon,
+                entry.is_dir,
+                move || Message::FilesLocalNavigate(window_id, entry_path.clone()),
+                p,
+            );
 
             list = list.push(
                 container(
@@ -296,7 +303,7 @@ fn view_local_pane<'a>(
                         text(size_str)
                             .size(11.5)
                             .font(theme::FONT_MONO)
-                            .color(theme::TEXT_SECONDARY)
+                            .color(p.text_secondary)
                             .wrapping(Wrapping::None)
                             .width(Length::Fixed(SIZE_COL_WIDTH))
                             .align_x(Alignment::End),
@@ -337,11 +344,11 @@ fn view_local_pane<'a>(
 
     let mut content = column![
         row![
-            icons::icon(icons::HARD_DRIVE, 16.0, theme::ACCENT_SKY),
+            icons::icon(icons::HARD_DRIVE, 16.0, p.accent_sky),
             text("本地文件")
                 .size(15)
                 .font(theme::FONT_SEMIBOLD)
-                .color(theme::TEXT_PRIMARY)
+                .color(p.text_primary)
                 .wrapping(Wrapping::None),
             container(
                 text(state.local_entries.len().to_string())
@@ -354,7 +361,7 @@ fn view_local_pane<'a>(
             Space::new().width(Length::Fill),
             button(
                 row![
-                    icons::icon(icons::ARROW_UP, 12.0, theme::TEXT_SECONDARY),
+                    icons::icon(icons::ARROW_UP, 12.0, p.text_secondary),
                     text("上级").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
@@ -365,7 +372,7 @@ fn view_local_pane<'a>(
             .on_press(Message::FilesLocalUp(window_id)),
             button(
                 row![
-                    icons::icon(icons::REFRESH, 12.0, theme::TEXT_SECONDARY),
+                    icons::icon(icons::REFRESH, 12.0, p.text_secondary),
                     text("刷新").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
@@ -391,13 +398,14 @@ fn view_local_pane<'a>(
     if let Some(dialog) = &state.dialog
         && !dialog.is_remote()
     {
-        content = content.push(view_inline_dialog(window_id, dialog));
+        content = content.push(view_inline_dialog(window_id, dialog, p));
     }
 
     content = content
         .push(table_header(
             all_selected,
             Message::FilesToggleSelectAllLocal(window_id),
+            p,
         ))
         .push(rule::horizontal(1).style(theme::rule_style))
         .push(
@@ -418,6 +426,7 @@ fn view_local_pane<'a>(
 fn view_remote_pane<'a>(
     window_id: window::Id,
     state: &'a FilesWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let active_root = best_matching_root(&state.remote_dir, &state.remote_roots);
 
@@ -449,7 +458,7 @@ fn view_remote_pane<'a>(
     let mut action_bar = row![
         button(
             row![
-                icons::icon(icons::FOLDER_PLUS, 12.5, theme::TEXT_SECONDARY),
+                icons::icon(icons::FOLDER_PLUS, 12.5, p.text_secondary),
                 text("新建").size(11.5).wrapping(Wrapping::None),
             ]
             .spacing(4)
@@ -469,7 +478,7 @@ fn view_remote_pane<'a>(
         action_bar = action_bar.push(
             button(
                 row![
-                    icons::icon(icons::EDIT, 12.0, theme::TEXT_SECONDARY),
+                    icons::icon(icons::EDIT, 12.0, p.text_secondary),
                     text("重命名").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
@@ -487,7 +496,7 @@ fn view_remote_pane<'a>(
         action_bar = action_bar.push(
             button(
                 row![
-                    icons::icon(icons::TRASH, 12.0, theme::ACCENT_RED),
+                    icons::icon(icons::TRASH, 12.0, p.accent_red),
                     text(format!("删除({sel_count})"))
                         .size(11.5)
                         .wrapping(Wrapping::None),
@@ -523,7 +532,7 @@ fn view_remote_pane<'a>(
 
     let mut list = Column::new().spacing(2);
     if let Some(err) = &state.remote_error {
-        list = list.push(error_alert(err));
+        list = list.push(error_alert(err, p));
     } else if state.remote_entries.is_empty() {
         let empty_msg = if state.remote_dir.is_empty() {
             "正在读取远端目录..."
@@ -531,7 +540,7 @@ fn view_remote_pane<'a>(
             "此目录为空"
         };
         list = list.push(
-            container(text(empty_msg).size(12.5).color(theme::TEXT_MUTED))
+            container(text(empty_msg).size(12.5).color(p.text_muted))
                 .width(Length::Fill)
                 .padding([32, 0])
                 .center_x(Length::Fill),
@@ -549,7 +558,7 @@ fn view_remote_pane<'a>(
             Element<'_, Message>,
         ) = if entry.is_dir {
             (
-                icons::icon(icons::FOLDER, 16.0, theme::ACCENT_AMBER),
+                icons::icon(icons::FOLDER, 16.0, p.accent_amber),
                 "目录".to_string(),
                 button(
                     row![
@@ -572,7 +581,7 @@ fn view_remote_pane<'a>(
             )
         } else {
             (
-                icons::icon(icons::FILE, 15.5, theme::ACCENT_SKY),
+                icons::icon(icons::FILE, 15.5, p.accent_sky),
                 format_bytes(entry.size),
                 button(
                     row![
@@ -595,9 +604,13 @@ fn view_remote_pane<'a>(
             )
         };
 
-        let name_cell = clipped_entry_name(&entry.name, entry_icon, entry.is_dir, move || {
-            Message::FilesRemoteNavigate(window_id, nav_path.clone())
-        });
+        let name_cell = clipped_entry_name(
+            &entry.name,
+            entry_icon,
+            entry.is_dir,
+            move || Message::FilesRemoteNavigate(window_id, nav_path.clone()),
+            p,
+        );
 
         list = list.push(
             container(
@@ -612,7 +625,7 @@ fn view_remote_pane<'a>(
                     text(size_str)
                         .size(11.5)
                         .font(theme::FONT_MONO)
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .wrapping(Wrapping::None)
                         .width(Length::Fixed(SIZE_COL_WIDTH))
                         .align_x(Alignment::End),
@@ -657,12 +670,12 @@ fn view_remote_pane<'a>(
 
     let mut content = column![
         row![
-            icons::icon(icons::GLOBE, 16.0, theme::ACCENT_CYAN),
+            icons::icon(icons::GLOBE, 16.0, p.accent_cyan),
             container(
                 text(format!("远端文件 ({})", state.handle.host_name))
                     .size(15)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(p.text_primary)
                     .wrapping(Wrapping::None)
                     .shaping(Shaping::Advanced),
             )
@@ -678,7 +691,7 @@ fn view_remote_pane<'a>(
             Space::new().width(Length::Fill),
             button(
                 row![
-                    icons::icon(icons::ARROW_UP, 12.0, theme::TEXT_SECONDARY),
+                    icons::icon(icons::ARROW_UP, 12.0, p.text_secondary),
                     text("上级").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
@@ -689,7 +702,7 @@ fn view_remote_pane<'a>(
             .on_press(Message::FilesRemoteUp(window_id)),
             button(
                 row![
-                    icons::icon(icons::REFRESH, 12.0, theme::TEXT_SECONDARY),
+                    icons::icon(icons::REFRESH, 12.0, p.text_secondary),
                     text("刷新").size(11.5).wrapping(Wrapping::None),
                 ]
                 .spacing(4)
@@ -715,13 +728,14 @@ fn view_remote_pane<'a>(
     if let Some(dialog) = &state.dialog
         && dialog.is_remote()
     {
-        content = content.push(view_inline_dialog(window_id, dialog));
+        content = content.push(view_inline_dialog(window_id, dialog, p));
     }
 
     content = content
         .push(table_header(
             all_selected,
             Message::FilesToggleSelectAllRemote(window_id),
+            p,
         ))
         .push(rule::horizontal(1).style(theme::rule_style))
         .push(
@@ -747,11 +761,12 @@ fn clipped_entry_name<'a>(
     icon: Element<'a, Message>,
     is_dir: bool,
     on_open: impl Fn() -> Message,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let label = container(
         text(name)
             .size(13)
-            .color(theme::TEXT_PRIMARY)
+            .color(p.text_primary)
             .wrapping(Wrapping::None)
             .shaping(Shaping::Advanced),
     )
@@ -764,7 +779,7 @@ fn clipped_entry_name<'a>(
             container(
                 text(name)
                     .size(11.5)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(p.text_primary)
                     .shaping(Shaping::Advanced),
             )
             .max_width(420.0)
@@ -796,11 +811,12 @@ fn clipped_entry_name<'a>(
 fn view_inline_dialog<'a>(
     window_id: window::Id,
     dialog: &'a FileActionDialog,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     match dialog {
         FileActionDialog::CreateDir { name, .. } => container(
             row![
-                icons::icon(icons::FOLDER_PLUS, 14.0, theme::ACCENT_SKY),
+                icons::icon(icons::FOLDER_PLUS, 14.0, p.accent_sky),
                 text_input("输入新文件夹名称...", name)
                     .on_input(move |v| Message::FilesDialogInputChanged(window_id, v))
                     .on_submit(Message::FilesDialogConfirm(window_id))
@@ -827,11 +843,11 @@ fn view_inline_dialog<'a>(
         )
         .padding([7, 10])
         .width(Length::Fill)
-        .style(theme::alert_card_container(theme::ACCENT_BLUE))
+        .style(theme::alert_card_container(p.accent_blue))
         .into(),
         FileActionDialog::Rename { new_name, .. } => container(
             row![
-                icons::icon(icons::EDIT, 14.0, theme::ACCENT_SKY),
+                icons::icon(icons::EDIT, 14.0, p.accent_sky),
                 text_input("输入新名称...", new_name)
                     .on_input(move |v| Message::FilesDialogInputChanged(window_id, v))
                     .on_submit(Message::FilesDialogConfirm(window_id))
@@ -858,7 +874,7 @@ fn view_inline_dialog<'a>(
         )
         .padding([7, 10])
         .width(Length::Fill)
-        .style(theme::alert_card_container(theme::ACCENT_BLUE))
+        .style(theme::alert_card_container(p.accent_blue))
         .into(),
         FileActionDialog::ConfirmDelete { targets, .. } => {
             let summary = if targets.len() == 1 {
@@ -868,10 +884,10 @@ fn view_inline_dialog<'a>(
             };
             container(
                 row![
-                    icons::icon(icons::ALERT_TRIANGLE, 14.0, theme::ACCENT_RED),
+                    icons::icon(icons::ALERT_TRIANGLE, 14.0, p.accent_red),
                     text(summary)
                         .size(12)
-                        .color(Color::from_rgb(0.99, 0.78, 0.78))
+                        .color(p.text_error)
                         .shaping(Shaping::Advanced)
                         .width(Length::Fill),
                     button(
@@ -893,19 +909,19 @@ fn view_inline_dialog<'a>(
             )
             .padding([7, 10])
             .width(Length::Fill)
-            .style(theme::alert_card_container(theme::ACCENT_RED))
+            .style(theme::alert_card_container(p.accent_red))
             .into()
         }
     }
 }
 
-fn error_alert<'a>(err: &'a str) -> Element<'a, Message> {
+fn error_alert<'a>(err: &'a str, p: &'static UiPalette) -> Element<'a, Message> {
     container(
         row![
-            icons::icon(icons::ALERT_TRIANGLE, 14.0, theme::ACCENT_RED),
+            icons::icon(icons::ALERT_TRIANGLE, 14.0, p.accent_red),
             text(err)
                 .size(12)
-                .color(Color::from_rgb(0.99, 0.72, 0.72))
+                .color(p.text_error)
                 .shaping(Shaping::Advanced),
         ]
         .spacing(6)
@@ -913,13 +929,14 @@ fn error_alert<'a>(err: &'a str) -> Element<'a, Message> {
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(theme::alert_card_container(theme::ACCENT_RED))
+    .style(theme::alert_card_container(p.accent_red))
     .into()
 }
 
 fn view_transfer_queue<'a>(
     window_id: window::Id,
     state: &'a FilesWindowState,
+    p: &'static UiPalette,
 ) -> Element<'a, Message> {
     let mut rows = Column::new().spacing(8);
     if state.transfers.is_empty() {
@@ -927,7 +944,7 @@ fn view_transfer_queue<'a>(
             container(
                 text("暂无文件传输任务。支持点击进入目录、地址栏回车跳转、勾选批量传输及拖拽上传。")
                     .size(12.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(p.text_muted),
             )
             .width(Length::Fill)
             .padding([24, 8])
@@ -936,8 +953,8 @@ fn view_transfer_queue<'a>(
     } else {
         for task in &state.transfers {
             let (dir_label, dir_color) = match task.direction {
-                TransferDirection::Upload => ("上传", theme::ACCENT_CYAN),
-                TransferDirection::Download => ("下载", theme::ACCENT_GREEN),
+                TransferDirection::Upload => ("上传", p.accent_cyan),
+                TransferDirection::Download => ("下载", p.accent_green),
             };
             let pct = if task.total_bytes > 0 {
                 (task.bytes_done as f32 / task.total_bytes as f32).clamp(0.0, 1.0)
@@ -953,21 +970,21 @@ fn view_transfer_queue<'a>(
                         pct * 100.0,
                         format_bytes(task.speed_bytes_per_sec)
                     ),
-                    theme::TEXT_SECONDARY,
+                    p.text_secondary,
                     dir_color,
                 ),
                 TransferStatus::Completed => (
                     "已完成 · BLAKE3 校验通过".into(),
-                    theme::ACCENT_GREEN,
-                    theme::ACCENT_GREEN,
+                    p.accent_green,
+                    p.accent_green,
                 ),
                 TransferStatus::Cancelled => (
                     "已取消 · 保留 .part 断点".into(),
-                    theme::ACCENT_AMBER,
-                    theme::ACCENT_AMBER,
+                    p.accent_amber,
+                    p.accent_amber,
                 ),
                 TransferStatus::Failed(e) => {
-                    (format!("失败: {e}"), theme::ACCENT_RED, theme::ACCENT_RED)
+                    (format!("失败: {e}"), p.accent_red, p.accent_red)
                 }
             };
 
@@ -993,7 +1010,7 @@ fn view_transfer_queue<'a>(
                 text(&task.file_name)
                     .size(12.5)
                     .font(theme::FONT_MEDIUM)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(p.text_primary)
                     .wrapping(Wrapping::None)
                     .shaping(Shaping::Advanced),
             )
@@ -1047,7 +1064,7 @@ fn view_transfer_queue<'a>(
                 text("传输队列")
                     .size(14.5)
                     .font(theme::FONT_SEMIBOLD)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(p.text_primary)
                     .wrapping(Wrapping::None),
                 container(
                     text(state.transfers.len().to_string())
@@ -1058,10 +1075,10 @@ fn view_transfer_queue<'a>(
                 .padding([1, 7])
                 .style(theme::count_chip_container(!state.transfers.is_empty())),
                 Space::new().width(Length::Fill),
-                icons::icon(icons::SHIELD_CHECK, 13.5, theme::TEXT_MUTED),
+                icons::icon(icons::SHIELD_CHECK, 13.5, p.text_muted),
                 text("BLAKE3 校验 · 断点续传 · 支持文件夹递归")
                     .size(11.5)
-                    .color(theme::TEXT_MUTED)
+                    .color(p.text_muted)
                     .wrapping(Wrapping::None),
             ]
             .spacing(7)
@@ -1079,7 +1096,11 @@ fn view_transfer_queue<'a>(
     .into()
 }
 
-fn table_header<'a>(all_selected: bool, on_toggle_all: Message) -> Element<'a, Message> {
+fn table_header<'a>(
+    all_selected: bool,
+    on_toggle_all: Message,
+    p: &'static UiPalette,
+) -> Element<'a, Message> {
     row![
         checkbox(all_selected)
             .size(15)
@@ -1087,18 +1108,18 @@ fn table_header<'a>(all_selected: bool, on_toggle_all: Message) -> Element<'a, M
             .on_toggle(move |_| on_toggle_all.clone()),
         text("名称")
             .size(11.5)
-            .color(theme::TEXT_MUTED)
+            .color(p.text_muted)
             .wrapping(Wrapping::None)
             .width(Length::Fill),
         text("大小")
             .size(11.5)
-            .color(theme::TEXT_MUTED)
+            .color(p.text_muted)
             .wrapping(Wrapping::None)
             .width(Length::Fixed(SIZE_COL_WIDTH))
             .align_x(Alignment::End),
         text("操作")
             .size(11.5)
-            .color(theme::TEXT_MUTED)
+            .color(p.text_muted)
             .wrapping(Wrapping::None)
             .width(Length::Fixed(ACTION_COL_WIDTH))
             .align_x(Alignment::End),

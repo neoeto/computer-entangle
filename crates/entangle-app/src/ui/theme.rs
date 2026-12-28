@@ -9,38 +9,269 @@ use iced::widget::{
 use iced::{Background, Border, Color, Font, Radians, Shadow, Theme, Vector};
 
 // ============================================================================
-// Deep Midnight Tech Palette (derived directly from assets/icon.svg)
+// Semantic UI Palette (Entangle Midnight Dark & Entangle Daylight Light)
 // ============================================================================
 
-pub const BG_CANVAS_TOP: Color = Color::from_rgb(0.039, 0.063, 0.118); // #0A101E
-pub const BG_CANVAS_BOTTOM: Color = Color::from_rgb(0.024, 0.039, 0.075); // #060A13
-pub const BG_ROOT: Color = Color::from_rgb(0.031, 0.051, 0.098); // #080D19
-pub const BG_SURFACE: Color = Color::from_rgb(0.055, 0.086, 0.153); // #0E1627
-pub const BG_ELEVATED: Color = Color::from_rgb(0.082, 0.125, 0.220); // #152038
-pub const BG_INSET: Color = Color::from_rgb(0.031, 0.055, 0.106); // #080E1B
-pub const BG_ROW_ALT: Color = Color::from_rgb(0.067, 0.102, 0.176); // #111A2D
+#[derive(Debug, Clone, Copy)]
+pub struct UiPalette {
+    pub is_dark: bool,
 
-pub const HERO_GRAD_START: Color = Color::from_rgb(0.086, 0.145, 0.267); // #162544
-pub const HERO_GRAD_END: Color = Color::from_rgb(0.051, 0.086, 0.161); // #0D1629
+    // Canvas & Surfaces
+    pub bg_canvas_top: Color,
+    pub bg_canvas_bottom: Color,
+    pub bg_root: Color,
+    pub bg_surface: Color,
+    pub bg_elevated: Color,
+    pub bg_inset: Color,
+    pub bg_row_alt: Color,
+    pub bg_row_stripe: Color,
 
-pub const BORDER_SUBTLE: Color = Color::from_rgb(0.114, 0.173, 0.290); // #1D2C4A
-pub const BORDER_STRONG: Color = Color::from_rgb(0.169, 0.251, 0.408); // #2B4068
-pub const BORDER_INSET: Color = Color::from_rgb(0.102, 0.153, 0.259); // #1A2742
+    // Hero PIN Card
+    pub hero_grad_start: Color,
+    pub hero_grad_end: Color,
+    pub hero_border: Color,
+    pub hero_shadow: Color,
 
-pub const TEXT_PRIMARY: Color = Color::from_rgb(0.945, 0.961, 0.976); // #F1F5F9
-pub const TEXT_SECONDARY: Color = Color::from_rgb(0.580, 0.639, 0.722); // #94A3B8
-pub const TEXT_MUTED: Color = Color::from_rgb(0.392, 0.455, 0.545); // #64748B
+    // Borders
+    pub border_subtle: Color,
+    pub border_strong: Color,
+    pub border_inset: Color,
 
-pub const ACCENT_BLUE: Color = Color::from_rgb(0.231, 0.510, 0.965); // #3B82F6
-pub const ACCENT_BLUE_DEEP: Color = Color::from_rgb(0.145, 0.388, 0.922); // #2563EB
-pub const ACCENT_BLUE_LIGHT: Color = Color::from_rgb(0.376, 0.647, 0.980); // #60A5FA
-pub const ACCENT_CYAN: Color = Color::from_rgb(0.133, 0.827, 0.933); // #22D3EE
-pub const ACCENT_SKY: Color = Color::from_rgb(0.220, 0.741, 0.973); // #38BDF8
-pub const ACCENT_INDIGO: Color = Color::from_rgb(0.506, 0.549, 0.973); // #818CF8
+    // Shadows
+    pub shadow_sidebar: Color,
+    pub shadow_card: Color,
+    pub shadow_popover: Color,
+    pub shadow_floating: Color,
+    pub shadow_tooltip: Color,
 
-pub const ACCENT_GREEN: Color = Color::from_rgb(0.063, 0.725, 0.506); // #10B981
-pub const ACCENT_AMBER: Color = Color::from_rgb(0.961, 0.620, 0.043); // #F59E0B
-pub const ACCENT_RED: Color = Color::from_rgb(0.937, 0.267, 0.267); // #EF4444
+    // Overlays & Bars
+    pub toolbar_bg: Color,
+    pub popover_bg: Color,
+    pub floating_pill_bg: Color,
+    pub floating_pill_border: Color,
+    pub tooltip_bg: Color,
+    pub waiting_overlay_bg: Color,
+
+    // Typography
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_error: Color,
+    pub text_danger_ghost: Color,
+    pub text_danger_ghost_hover: Color,
+
+    // Accents & Status
+    pub accent_blue: Color,
+    pub accent_blue_deep: Color,
+    pub accent_blue_light: Color,
+    pub accent_cyan: Color,
+    pub accent_sky: Color,
+    pub accent_indigo: Color,
+    pub accent_green: Color,
+    pub accent_amber: Color,
+    pub accent_red: Color,
+
+    // Interactive States
+    pub primary_hover_start: Color,
+    pub primary_hover_end: Color,
+    pub primary_pressed: Color,
+    pub primary_disabled_bg: Color,
+    pub secondary_hover_bg: Color,
+    pub secondary_pressed_bg: Color,
+    pub ghost_hover_bg: Color,
+    pub ghost_pressed_bg: Color,
+    pub tab_hover_bg: Color,
+    pub toolbar_hover_bg: Color,
+    pub toolbar_pressed_bg: Color,
+    pub popover_card_hover_bg: Color,
+    pub popover_card_pressed_bg: Color,
+    pub chip_hover_bg: Color,
+    pub count_chip_inactive_bg: Color,
+
+    // Inputs & Controls
+    pub input_bg: Color,
+    pub input_hover_bg: Color,
+    pub input_focus_bg: Color,
+    pub input_disabled_bg: Color,
+    pub toggler_off_bg: Color,
+    pub toggler_off_hover_bg: Color,
+    pub toggler_off_knob: Color,
+    pub checkbox_unchecked_bg: Color,
+    pub slider_rail_bg: Color,
+    pub progress_track_bg: Color,
+    pub progress_border: Color,
+    pub scrollbar_idle: Color,
+    pub scrollbar_hover: Color,
+    pub toolbar_divider: Color,
+}
+
+/// Deep Midnight Tech Palette (derived directly from assets/icon.svg)
+pub const DARK_PALETTE: UiPalette = UiPalette {
+    is_dark: true,
+
+    bg_canvas_top: Color::from_rgb(0.039, 0.063, 0.118),    // #0A101E
+    bg_canvas_bottom: Color::from_rgb(0.024, 0.039, 0.075), // #060A13
+    bg_root: Color::from_rgb(0.031, 0.051, 0.098),          // #080D19
+    bg_surface: Color::from_rgb(0.055, 0.086, 0.153),       // #0E1627
+    bg_elevated: Color::from_rgb(0.082, 0.125, 0.220),      // #152038
+    bg_inset: Color::from_rgb(0.031, 0.055, 0.106),         // #080E1B
+    bg_row_alt: Color::from_rgb(0.067, 0.102, 0.176),       // #111A2D
+    bg_row_stripe: Color::from_rgba(0.082, 0.125, 0.220, 0.32),
+
+    hero_grad_start: Color::from_rgb(0.086, 0.145, 0.267), // #162544
+    hero_grad_end: Color::from_rgb(0.051, 0.086, 0.161),   // #0D1629
+    hero_border: Color::from_rgba(0.220, 0.741, 0.973, 0.30),
+    hero_shadow: Color::from_rgba(0.020, 0.055, 0.145, 0.40),
+
+    border_subtle: Color::from_rgb(0.114, 0.173, 0.290), // #1D2C4A
+    border_strong: Color::from_rgb(0.169, 0.251, 0.408), // #2B4068
+    border_inset: Color::from_rgb(0.102, 0.153, 0.259),  // #1A2742
+
+    shadow_sidebar: Color::from_rgba(0.008, 0.016, 0.043, 0.45),
+    shadow_card: Color::from_rgba(0.008, 0.016, 0.043, 0.38),
+    shadow_popover: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
+    shadow_floating: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+    shadow_tooltip: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+
+    toolbar_bg: Color::from_rgba(0.043, 0.071, 0.133, 0.98),
+    popover_bg: Color::from_rgba(0.047, 0.078, 0.149, 0.98),
+    floating_pill_bg: Color::from_rgba(0.047, 0.078, 0.149, 0.95),
+    floating_pill_border: Color::from_rgba(0.220, 0.741, 0.973, 0.35),
+    tooltip_bg: Color::from_rgb(0.071, 0.110, 0.196),
+    waiting_overlay_bg: Color::from_rgba(0.055, 0.086, 0.153, 0.92),
+
+    text_primary: Color::from_rgb(0.945, 0.961, 0.976), // #F1F5F9
+    text_secondary: Color::from_rgb(0.580, 0.639, 0.722), // #94A3B8
+    text_muted: Color::from_rgb(0.392, 0.455, 0.545),   // #64748B
+    text_error: Color::from_rgb(0.990, 0.720, 0.720),   // #FCB8B8
+    text_danger_ghost: Color::from_rgb(0.970, 0.480, 0.480),
+    text_danger_ghost_hover: Color::from_rgb(0.990, 0.580, 0.580),
+
+    accent_blue: Color::from_rgb(0.231, 0.510, 0.965),       // #3B82F6
+    accent_blue_deep: Color::from_rgb(0.145, 0.388, 0.922),  // #2563EB
+    accent_blue_light: Color::from_rgb(0.376, 0.647, 0.980), // #60A5FA
+    accent_cyan: Color::from_rgb(0.133, 0.827, 0.933),       // #22D3EE
+    accent_sky: Color::from_rgb(0.220, 0.741, 0.973),        // #38BDF8
+    accent_indigo: Color::from_rgb(0.506, 0.549, 0.973),     // #818CF8
+    accent_green: Color::from_rgb(0.063, 0.725, 0.506),      // #10B981
+    accent_amber: Color::from_rgb(0.961, 0.620, 0.043),      // #F59E0B
+    accent_red: Color::from_rgb(0.937, 0.267, 0.267),        // #EF4444
+
+    primary_hover_start: Color::from_rgb(0.20, 0.46, 0.96),
+    primary_hover_end: Color::from_rgb(0.32, 0.62, 1.0),
+    primary_pressed: Color::from_rgb(0.12, 0.33, 0.80),
+    primary_disabled_bg: Color::from_rgb(0.11, 0.16, 0.25),
+    secondary_hover_bg: Color::from_rgb(0.114, 0.173, 0.294),
+    secondary_pressed_bg: Color::from_rgb(0.067, 0.102, 0.180),
+    ghost_hover_bg: Color::from_rgba(0.169, 0.251, 0.408, 0.45),
+    ghost_pressed_bg: Color::from_rgba(0.114, 0.173, 0.290, 0.55),
+    tab_hover_bg: Color::from_rgba(0.114, 0.173, 0.290, 0.50),
+    toolbar_hover_bg: Color::from_rgb(0.118, 0.180, 0.306),
+    toolbar_pressed_bg: Color::from_rgb(0.071, 0.110, 0.192),
+    popover_card_hover_bg: Color::from_rgb(0.106, 0.161, 0.275),
+    popover_card_pressed_bg: Color::from_rgb(0.067, 0.102, 0.180),
+    chip_hover_bg: Color::from_rgb(0.114, 0.173, 0.290),
+    count_chip_inactive_bg: Color::from_rgba(0.114, 0.173, 0.290, 0.55),
+
+    input_bg: Color::from_rgb(0.031, 0.055, 0.106),
+    input_hover_bg: Color::from_rgb(0.031, 0.055, 0.106),
+    input_focus_bg: Color::from_rgb(0.039, 0.067, 0.129),
+    input_disabled_bg: Color::from_rgb(0.027, 0.043, 0.082),
+    toggler_off_bg: Color::from_rgb(0.106, 0.157, 0.263),
+    toggler_off_hover_bg: Color::from_rgb(0.145, 0.212, 0.345),
+    toggler_off_knob: Color::from_rgb(0.75, 0.81, 0.89),
+    checkbox_unchecked_bg: Color::from_rgb(0.031, 0.055, 0.106),
+    slider_rail_bg: Color::from_rgb(0.114, 0.173, 0.290),
+    progress_track_bg: Color::from_rgb(0.075, 0.118, 0.200),
+    progress_border: Color::from_rgba(0.169, 0.251, 0.408, 0.45),
+    scrollbar_idle: Color::from_rgba(0.231, 0.345, 0.545, 0.32),
+    scrollbar_hover: Color::from_rgba(0.376, 0.647, 0.980, 0.55),
+    toolbar_divider: Color::from_rgba(0.169, 0.251, 0.408, 0.70),
+};
+
+/// Crisp Daylight Tech Palette (cool airy slate-white sister palette to Midnight)
+pub const LIGHT_PALETTE: UiPalette = UiPalette {
+    is_dark: false,
+
+    bg_canvas_top: Color::from_rgb(0.945, 0.961, 0.980),    // #F1F5FA
+    bg_canvas_bottom: Color::from_rgb(0.902, 0.933, 0.973), // #E6EEF8
+    bg_root: Color::from_rgb(0.933, 0.953, 0.976),          // #EEF3F9
+    bg_surface: Color::from_rgb(1.0, 1.0, 1.0),             // #FFFFFF
+    bg_elevated: Color::from_rgb(0.945, 0.961, 0.976),      // #F1F5F9
+    bg_inset: Color::from_rgb(0.957, 0.969, 0.984),         // #F4F7FB
+    bg_row_alt: Color::from_rgb(0.973, 0.980, 0.988),       // #F8FAFC
+    bg_row_stripe: Color::from_rgba(0.059, 0.090, 0.165, 0.035),
+
+    hero_grad_start: Color::from_rgb(0.922, 0.957, 1.0), // #EBF4FF
+    hero_grad_end: Color::from_rgb(0.875, 0.933, 1.0),   // #DFEEFF
+    hero_border: Color::from_rgba(0.145, 0.388, 0.922, 0.28),
+    hero_shadow: Color::from_rgba(0.145, 0.388, 0.922, 0.10),
+
+    border_subtle: Color::from_rgb(0.863, 0.898, 0.941), // #DCE5F0
+    border_strong: Color::from_rgb(0.722, 0.784, 0.863), // #B8C8DC
+    border_inset: Color::from_rgb(0.886, 0.918, 0.957),  // #E2EAF4
+
+    shadow_sidebar: Color::from_rgba(0.059, 0.090, 0.165, 0.075),
+    shadow_card: Color::from_rgba(0.059, 0.090, 0.165, 0.065),
+    shadow_popover: Color::from_rgba(0.059, 0.090, 0.165, 0.16),
+    shadow_floating: Color::from_rgba(0.059, 0.090, 0.165, 0.14),
+    shadow_tooltip: Color::from_rgba(0.059, 0.090, 0.165, 0.14),
+
+    toolbar_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.97),
+    popover_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.98),
+    floating_pill_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.96),
+    floating_pill_border: Color::from_rgba(0.145, 0.388, 0.922, 0.28),
+    tooltip_bg: Color::from_rgb(1.0, 1.0, 1.0),
+    waiting_overlay_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.96),
+
+    text_primary: Color::from_rgb(0.059, 0.090, 0.165),   // #0F172A
+    text_secondary: Color::from_rgb(0.278, 0.333, 0.412), // #475569
+    text_muted: Color::from_rgb(0.392, 0.455, 0.545),     // #64748B
+    text_error: Color::from_rgb(0.725, 0.110, 0.110),     // #B91C1C
+    text_danger_ghost: Color::from_rgb(0.863, 0.149, 0.149), // #DC2626
+    text_danger_ghost_hover: Color::from_rgb(0.725, 0.110, 0.110), // #B91C1C
+
+    accent_blue: Color::from_rgb(0.145, 0.388, 0.922),       // #2563EB
+    accent_blue_deep: Color::from_rgb(0.114, 0.306, 0.847),  // #1D4ED8
+    accent_blue_light: Color::from_rgb(0.231, 0.510, 0.965), // #3B82F6
+    accent_cyan: Color::from_rgb(0.031, 0.569, 0.698),       // #0891B2
+    accent_sky: Color::from_rgb(0.008, 0.518, 0.780),        // #0284C7
+    accent_indigo: Color::from_rgb(0.310, 0.275, 0.898),     // #4F46E5
+    accent_green: Color::from_rgb(0.020, 0.588, 0.412),      // #059669
+    accent_amber: Color::from_rgb(0.851, 0.467, 0.024),      // #D97706
+    accent_red: Color::from_rgb(0.863, 0.149, 0.149),        // #DC2626
+
+    primary_hover_start: Color::from_rgb(0.145, 0.388, 0.922),
+    primary_hover_end: Color::from_rgb(0.231, 0.510, 0.965),
+    primary_pressed: Color::from_rgb(0.094, 0.255, 0.725),
+    primary_disabled_bg: Color::from_rgb(0.886, 0.910, 0.941),
+    secondary_hover_bg: Color::from_rgb(0.886, 0.910, 0.941), // #E2E8F0
+    secondary_pressed_bg: Color::from_rgb(0.800, 0.835, 0.882), // #CBD5E1
+    ghost_hover_bg: Color::from_rgba(0.059, 0.090, 0.165, 0.06),
+    ghost_pressed_bg: Color::from_rgba(0.059, 0.090, 0.165, 0.11),
+    tab_hover_bg: Color::from_rgba(0.059, 0.090, 0.165, 0.05),
+    toolbar_hover_bg: Color::from_rgb(0.886, 0.910, 0.941),
+    toolbar_pressed_bg: Color::from_rgb(0.800, 0.835, 0.882),
+    popover_card_hover_bg: Color::from_rgb(0.945, 0.961, 0.976),
+    popover_card_pressed_bg: Color::from_rgb(0.886, 0.910, 0.941),
+    chip_hover_bg: Color::from_rgb(0.886, 0.910, 0.941),
+    count_chip_inactive_bg: Color::from_rgba(0.059, 0.090, 0.165, 0.07),
+
+    input_bg: Color::from_rgb(1.0, 1.0, 1.0),
+    input_hover_bg: Color::from_rgb(1.0, 1.0, 1.0),
+    input_focus_bg: Color::from_rgb(1.0, 1.0, 1.0),
+    input_disabled_bg: Color::from_rgb(0.945, 0.961, 0.976),
+    toggler_off_bg: Color::from_rgb(0.800, 0.835, 0.882), // #CBD5E1
+    toggler_off_hover_bg: Color::from_rgb(0.580, 0.639, 0.722), // #94A3B8
+    toggler_off_knob: Color::WHITE,
+    checkbox_unchecked_bg: Color::from_rgb(1.0, 1.0, 1.0),
+    slider_rail_bg: Color::from_rgb(0.800, 0.835, 0.882),
+    progress_track_bg: Color::from_rgb(0.886, 0.910, 0.941),
+    progress_border: Color::from_rgba(0.059, 0.090, 0.165, 0.08),
+    scrollbar_idle: Color::from_rgba(0.278, 0.333, 0.412, 0.24),
+    scrollbar_hover: Color::from_rgba(0.145, 0.388, 0.922, 0.48),
+    toolbar_divider: Color::from_rgba(0.059, 0.090, 0.165, 0.14),
+};
 
 // ============================================================================
 // Typography Helpers
@@ -68,17 +299,34 @@ pub const FONT_MONO_BOLD: Font = Font {
     ..Font::MONOSPACE
 };
 
-/// Custom Iced Theme so every native widget inherits our Midnight palette by default.
-pub fn entangle_theme() -> Theme {
+pub const fn palette(is_dark: bool) -> &'static UiPalette {
+    if is_dark {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    }
+}
+
+pub fn palette_for(theme: &Theme) -> &'static UiPalette {
+    palette(theme.extended_palette().is_dark)
+}
+
+/// Custom Iced Theme so every native widget inherits either Midnight (dark) or Daylight (light).
+pub fn entangle_theme(is_dark: bool) -> Theme {
+    let p = palette(is_dark);
     Theme::custom(
-        "Entangle Midnight",
+        if is_dark {
+            "Entangle Midnight"
+        } else {
+            "Entangle Daylight"
+        },
         Palette {
-            background: BG_ROOT,
-            text: TEXT_PRIMARY,
-            primary: ACCENT_BLUE,
-            success: ACCENT_GREEN,
-            warning: ACCENT_AMBER,
-            danger: ACCENT_RED,
+            background: p.bg_root,
+            text: p.text_primary,
+            primary: p.accent_blue,
+            success: p.accent_green,
+            warning: p.accent_amber,
+            danger: p.accent_red,
         },
     )
 }
@@ -94,29 +342,42 @@ fn linear_grad(angle: f32, start: Color, end: Color) -> Background {
 // Container Styles
 // ============================================================================
 
-pub fn root_container(_theme: &Theme) -> container::Style {
+pub fn root_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
         background: Some(linear_grad(
             std::f32::consts::PI,
-            BG_CANVAS_TOP,
-            BG_CANVAS_BOTTOM,
+            p.bg_canvas_top,
+            p.bg_canvas_bottom,
         )),
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(p.text_primary),
         ..Default::default()
     }
 }
 
-pub fn sidebar_container(_theme: &Theme) -> container::Style {
+/// Dedicated neutral-dark stage backdrop behind the remote desktop video canvas so letterbox
+/// edges never glare white in light mode while keeping toolbars and overlays theme-adaptive.
+pub fn session_canvas_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(BG_SURFACE.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(Color::from_rgb(0.039, 0.063, 0.118).into()),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn sidebar_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
+    container::Style {
+        background: Some(p.bg_surface.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
             width: 1.0,
             radius: 16.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.008, 0.016, 0.043, 0.45),
+            color: p.shadow_sidebar,
             offset: Vector::new(0.0, 8.0),
             blur_radius: 20.0,
         },
@@ -124,17 +385,18 @@ pub fn sidebar_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn card_container(_theme: &Theme) -> container::Style {
+pub fn card_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(BG_SURFACE.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.bg_surface.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
             width: 1.0,
             radius: 14.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.008, 0.016, 0.043, 0.38),
+            color: p.shadow_card,
             offset: Vector::new(0.0, 6.0),
             blur_radius: 16.0,
         },
@@ -142,17 +404,18 @@ pub fn card_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn hero_card_container(_theme: &Theme) -> container::Style {
+pub fn hero_card_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(linear_grad(FRAC_PI_4, HERO_GRAD_START, HERO_GRAD_END)),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(linear_grad(FRAC_PI_4, p.hero_grad_start, p.hero_grad_end)),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: Color::from_rgba(0.220, 0.741, 0.973, 0.30),
+            color: p.hero_border,
             width: 1.0,
             radius: 14.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.020, 0.055, 0.145, 0.40),
+            color: p.hero_shadow,
             offset: Vector::new(0.0, 4.0),
             blur_radius: 14.0,
         },
@@ -160,12 +423,13 @@ pub fn hero_card_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn inset_well_container(_theme: &Theme) -> container::Style {
+pub fn inset_well_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(BG_INSET.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.bg_inset.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_INSET,
+            color: p.border_inset,
             width: 1.0,
             radius: 10.0.into(),
         },
@@ -174,12 +438,13 @@ pub fn inset_well_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn item_container(_theme: &Theme) -> container::Style {
+pub fn item_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(BG_ROW_ALT.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.bg_row_alt.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
             width: 1.0,
             radius: 10.0.into(),
         },
@@ -189,58 +454,78 @@ pub fn item_container(_theme: &Theme) -> container::Style {
 }
 
 pub fn list_row_container(striped: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: if striped {
-            Some(Color::from_rgba(0.082, 0.125, 0.220, 0.32).into())
-        } else {
-            None
-        },
-        text_color: Some(TEXT_PRIMARY),
-        border: Border {
-            radius: 8.0.into(),
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        container::Style {
+            background: if striped {
+                Some(p.bg_row_stripe.into())
+            } else {
+                None
+            },
+            text_color: Some(p.text_primary),
+            border: Border {
+                radius: 8.0.into(),
+                ..Default::default()
+            },
+            snap: true,
             ..Default::default()
-        },
-        snap: true,
-        ..Default::default()
+        }
     }
 }
 
 /// Multi-line alert / banner card with standard 12px rounded corners (never pill-distorted).
 pub fn alert_card_container(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Color { a: 0.12, ..color }.into()),
-        text_color: Some(TEXT_PRIMARY),
-        border: Border {
-            color: Color { a: 0.38, ..color },
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        snap: true,
-        ..Default::default()
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        let bg_alpha = if p.is_dark { 0.12 } else { 0.08 };
+        let border_alpha = if p.is_dark { 0.38 } else { 0.30 };
+        container::Style {
+            background: Some(Color { a: bg_alpha, ..color }.into()),
+            text_color: Some(p.text_primary),
+            border: Border {
+                color: Color {
+                    a: border_alpha,
+                    ..color
+                },
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        }
     }
 }
 
 /// Compact single-line pill badge (radius 999).
 pub fn badge_container(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Color { a: 0.14, ..color }.into()),
-        text_color: Some(color),
-        border: Border {
-            color: Color { a: 0.36, ..color },
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        snap: true,
-        ..Default::default()
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        let bg_alpha = if p.is_dark { 0.14 } else { 0.10 };
+        let border_alpha = if p.is_dark { 0.36 } else { 0.28 };
+        container::Style {
+            background: Some(Color { a: bg_alpha, ..color }.into()),
+            text_color: Some(color),
+            border: Border {
+                color: Color {
+                    a: border_alpha,
+                    ..color
+                },
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        }
     }
 }
 
-pub fn neutral_pill_container(_theme: &Theme) -> container::Style {
+pub fn neutral_pill_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(BG_ELEVATED.into()),
-        text_color: Some(TEXT_SECONDARY),
+        background: Some(p.bg_elevated.into()),
+        text_color: Some(p.text_secondary),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
             width: 1.0,
             radius: 999.0.into(),
         },
@@ -250,69 +535,91 @@ pub fn neutral_pill_container(_theme: &Theme) -> container::Style {
 }
 
 pub fn count_chip_container(active: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(
-            if active {
-                Color {
-                    a: 0.32,
-                    ..ACCENT_BLUE
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        container::Style {
+            background: Some(
+                if active {
+                    Color {
+                        a: if p.is_dark { 0.32 } else { 0.14 },
+                        ..p.accent_blue
+                    }
+                } else {
+                    p.count_chip_inactive_bg
+                }
+                .into(),
+            ),
+            text_color: Some(if active {
+                if p.is_dark {
+                    p.text_primary
+                } else {
+                    p.accent_blue_deep
                 }
             } else {
-                Color::from_rgba(0.114, 0.173, 0.290, 0.55)
-            }
-            .into(),
-        ),
-        text_color: Some(if active {
-            TEXT_PRIMARY
-        } else {
-            TEXT_SECONDARY
-        }),
-        border: Border {
-            radius: 999.0.into(),
+                p.text_secondary
+            }),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            snap: true,
             ..Default::default()
-        },
-        snap: true,
-        ..Default::default()
+        }
     }
 }
 
 pub fn os_avatar_container(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Color { a: 0.14, ..color }.into()),
-        text_color: Some(color),
-        border: Border {
-            color: Color { a: 0.28, ..color },
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        snap: true,
-        ..Default::default()
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        let bg_alpha = if p.is_dark { 0.14 } else { 0.10 };
+        let border_alpha = if p.is_dark { 0.28 } else { 0.24 };
+        container::Style {
+            background: Some(Color { a: bg_alpha, ..color }.into()),
+            text_color: Some(color),
+            border: Border {
+                color: Color {
+                    a: border_alpha,
+                    ..color
+                },
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        }
     }
 }
 
 pub fn status_dot_container(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(color.into()),
-        border: Border {
-            radius: 999.0.into(),
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        container::Style {
+            background: Some(color.into()),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow {
+                color: Color {
+                    a: if p.is_dark { 0.55 } else { 0.32 },
+                    ..color
+                },
+                offset: Vector::new(0.0, 0.0),
+                blur_radius: 6.0,
+            },
+            snap: true,
             ..Default::default()
-        },
-        shadow: Shadow {
-            color: Color { a: 0.55, ..color },
-            offset: Vector::new(0.0, 0.0),
-            blur_radius: 6.0,
-        },
-        snap: true,
-        ..Default::default()
+        }
     }
 }
 
-pub fn toolbar_container(_theme: &Theme) -> container::Style {
+pub fn toolbar_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(Color::from_rgba(0.043, 0.071, 0.133, 0.98).into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.toolbar_bg.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -321,17 +628,18 @@ pub fn toolbar_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn toolbar_popover_container(_theme: &Theme) -> container::Style {
+pub fn toolbar_popover_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(Color::from_rgba(0.047, 0.078, 0.149, 0.98).into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.popover_bg.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_STRONG,
+            color: p.border_strong,
             width: 1.0,
             radius: 12.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
+            color: p.shadow_popover,
             offset: Vector::new(0.0, 10.0),
             blur_radius: 28.0,
         },
@@ -339,17 +647,18 @@ pub fn toolbar_popover_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn floating_pill_container(_theme: &Theme) -> container::Style {
+pub fn floating_pill_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(Color::from_rgba(0.047, 0.078, 0.149, 0.95).into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.floating_pill_bg.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: Color::from_rgba(0.220, 0.741, 0.973, 0.35),
+            color: p.floating_pill_border,
             width: 1.0,
             radius: 12.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+            color: p.shadow_floating,
             offset: Vector::new(0.0, 8.0),
             blur_radius: 22.0,
         },
@@ -357,17 +666,18 @@ pub fn floating_pill_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn tooltip_container(_theme: &Theme) -> container::Style {
+pub fn tooltip_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(Color::from_rgb(0.071, 0.110, 0.196).into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.tooltip_bg.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_STRONG,
+            color: p.border_strong,
             width: 1.0,
             radius: 8.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            color: p.shadow_tooltip,
             offset: Vector::new(0.0, 4.0),
             blur_radius: 12.0,
         },
@@ -375,11 +685,12 @@ pub fn tooltip_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn empty_icon_container(_theme: &Theme) -> container::Style {
+pub fn empty_icon_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(BG_ELEVATED.into()),
+        background: Some(p.bg_elevated.into()),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
             width: 1.0,
             radius: 14.0.into(),
         },
@@ -388,17 +699,18 @@ pub fn empty_icon_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn waiting_overlay_container(_theme: &Theme) -> container::Style {
+pub fn waiting_overlay_container(theme: &Theme) -> container::Style {
+    let p = palette_for(theme);
     container::Style {
-        background: Some(Color::from_rgba(0.055, 0.086, 0.153, 0.92).into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(p.waiting_overlay_bg.into()),
+        text_color: Some(p.text_primary),
         border: Border {
-            color: BORDER_STRONG,
+            color: p.border_strong,
             width: 1.0,
             radius: 16.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            color: p.shadow_popover,
             offset: Vector::new(0.0, 10.0),
             blur_radius: 28.0,
         },
@@ -410,30 +722,36 @@ pub fn waiting_overlay_container(_theme: &Theme) -> container::Style {
 // Button Styles
 // ============================================================================
 
-pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
+pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_for(theme);
     let (bg, border_color, text_color) = match status {
         button::Status::Hovered => (
-            linear_grad(
-                FRAC_PI_4,
-                Color::from_rgb(0.20, 0.46, 0.96),
-                Color::from_rgb(0.32, 0.62, 1.0),
-            ),
-            Color::from_rgba(0.58, 0.78, 1.0, 0.55),
+            linear_grad(FRAC_PI_4, p.primary_hover_start, p.primary_hover_end),
+            Color {
+                a: 0.55,
+                ..p.accent_blue_light
+            },
             Color::WHITE,
         ),
         button::Status::Pressed => (
-            Background::Color(Color::from_rgb(0.12, 0.33, 0.80)),
-            Color::from_rgba(0.38, 0.65, 0.98, 0.35),
+            Background::Color(p.primary_pressed),
+            Color {
+                a: 0.35,
+                ..p.accent_blue_light
+            },
             Color::WHITE,
         ),
         button::Status::Disabled => (
-            Background::Color(Color::from_rgb(0.11, 0.16, 0.25)),
-            BORDER_SUBTLE,
-            TEXT_MUTED,
+            Background::Color(p.primary_disabled_bg),
+            p.border_subtle,
+            p.text_muted,
         ),
         button::Status::Active => (
-            linear_grad(FRAC_PI_4, ACCENT_BLUE_DEEP, ACCENT_BLUE),
-            Color::from_rgba(0.38, 0.65, 0.98, 0.42),
+            linear_grad(FRAC_PI_4, p.accent_blue_deep, p.accent_blue),
+            Color {
+                a: 0.42,
+                ..p.accent_blue_light
+            },
             Color::WHITE,
         ),
     };
@@ -449,7 +767,10 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
             Shadow::default()
         } else {
             Shadow {
-                color: Color::from_rgba(0.145, 0.388, 0.922, 0.28),
+                color: Color {
+                    a: if p.is_dark { 0.28 } else { 0.22 },
+                    ..p.accent_blue_deep
+                },
                 offset: Vector::new(0.0, 3.0),
                 blur_radius: 10.0,
             }
@@ -458,19 +779,20 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
+pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_for(theme);
     let (bg, border_color) = match status {
-        button::Status::Hovered => (Color::from_rgb(0.114, 0.173, 0.294), BORDER_STRONG),
-        button::Status::Pressed => (Color::from_rgb(0.067, 0.102, 0.180), BORDER_SUBTLE),
-        button::Status::Disabled => (BG_INSET, BORDER_INSET),
-        button::Status::Active => (BG_ELEVATED, BORDER_SUBTLE),
+        button::Status::Hovered => (p.secondary_hover_bg, p.border_strong),
+        button::Status::Pressed => (p.secondary_pressed_bg, p.border_subtle),
+        button::Status::Disabled => (p.bg_inset, p.border_inset),
+        button::Status::Active => (p.bg_elevated, p.border_subtle),
     };
     button::Style {
         background: Some(bg.into()),
         text_color: if matches!(status, button::Status::Disabled) {
-            TEXT_MUTED
+            p.text_muted
         } else {
-            TEXT_PRIMARY
+            p.text_primary
         },
         border: Border {
             color: border_color,
@@ -482,19 +804,20 @@ pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style
     }
 }
 
-pub fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
+pub fn ghost_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_for(theme);
     let (bg, border_color, text_color) = match status {
         button::Status::Hovered => (
-            Some(Color::from_rgba(0.169, 0.251, 0.408, 0.45).into()),
-            BORDER_SUBTLE,
-            TEXT_PRIMARY,
+            Some(p.ghost_hover_bg.into()),
+            p.border_subtle,
+            p.text_primary,
         ),
         button::Status::Pressed => (
-            Some(Color::from_rgba(0.114, 0.173, 0.290, 0.55).into()),
-            BORDER_SUBTLE,
-            TEXT_PRIMARY,
+            Some(p.ghost_pressed_bg.into()),
+            p.border_subtle,
+            p.text_primary,
         ),
-        _ => (None, Color::TRANSPARENT, TEXT_SECONDARY),
+        _ => (None, Color::TRANSPARENT, p.text_secondary),
     };
     button::Style {
         background: bg,
@@ -509,16 +832,38 @@ pub fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn success_soft_button(_theme: &Theme, status: button::Status) -> button::Style {
+pub fn success_soft_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_for(theme);
     let alpha = match status {
-        button::Status::Hovered => 0.24,
-        _ => 0.16,
+        button::Status::Hovered => {
+            if p.is_dark {
+                0.24
+            } else {
+                0.18
+            }
+        }
+        _ => {
+            if p.is_dark {
+                0.16
+            } else {
+                0.11
+            }
+        }
     };
     button::Style {
-        background: Some(Color { a: alpha, ..ACCENT_GREEN }.into()),
-        text_color: ACCENT_GREEN,
+        background: Some(
+            Color {
+                a: alpha,
+                ..p.accent_green
+            }
+            .into(),
+        ),
+        text_color: p.accent_green,
         border: Border {
-            color: Color { a: 0.45, ..ACCENT_GREEN },
+            color: Color {
+                a: if p.is_dark { 0.45 } else { 0.35 },
+                ..p.accent_green
+            },
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -529,9 +874,9 @@ pub fn success_soft_button(_theme: &Theme, status: button::Status) -> button::St
 
 pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered => Color::from_rgb(0.97, 0.35, 0.35),
-        button::Status::Pressed => Color::from_rgb(0.76, 0.18, 0.18),
-        _ => Color::from_rgb(0.86, 0.22, 0.24),
+        button::Status::Hovered => Color::from_rgb(0.95, 0.28, 0.28),
+        button::Status::Pressed => Color::from_rgb(0.74, 0.16, 0.16),
+        _ => Color::from_rgb(0.86, 0.20, 0.22),
     };
     button::Style {
         background: Some(bg.into()),
@@ -546,22 +891,45 @@ pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn danger_ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
+pub fn danger_ghost_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_for(theme);
     let (bg, border_color, text_color) = match status {
         button::Status::Hovered => (
-            Color { a: 0.20, ..ACCENT_RED },
-            Color { a: 0.55, ..ACCENT_RED },
-            Color::from_rgb(0.99, 0.58, 0.58),
+            Color {
+                a: if p.is_dark { 0.20 } else { 0.13 },
+                ..p.accent_red
+            },
+            Color {
+                a: if p.is_dark { 0.55 } else { 0.45 },
+                ..p.accent_red
+            },
+            p.text_danger_ghost_hover,
         ),
         button::Status::Pressed => (
-            Color { a: 0.28, ..ACCENT_RED },
-            Color { a: 0.65, ..ACCENT_RED },
-            Color::WHITE,
+            Color {
+                a: if p.is_dark { 0.28 } else { 0.20 },
+                ..p.accent_red
+            },
+            Color {
+                a: if p.is_dark { 0.65 } else { 0.55 },
+                ..p.accent_red
+            },
+            if p.is_dark {
+                Color::WHITE
+            } else {
+                p.text_error
+            },
         ),
         _ => (
-            Color { a: 0.08, ..ACCENT_RED },
-            Color { a: 0.28, ..ACCENT_RED },
-            Color::from_rgb(0.97, 0.48, 0.48),
+            Color {
+                a: if p.is_dark { 0.08 } else { 0.06 },
+                ..p.accent_red
+            },
+            Color {
+                a: 0.28,
+                ..p.accent_red
+            },
+            p.text_danger_ghost,
         ),
     };
     button::Style {
@@ -578,35 +946,54 @@ pub fn danger_ghost_button(_theme: &Theme, status: button::Status) -> button::St
 }
 
 pub fn segmented_tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
+    move |theme: &Theme, status: button::Status| {
+        let p = palette_for(theme);
         if active {
-            button::Style {
-                background: Some(
-                    Color {
-                        a: 0.20,
-                        ..ACCENT_BLUE
-                    }
-                    .into(),
-                ),
-                text_color: TEXT_PRIMARY,
-                border: Border {
-                    color: Color {
-                        a: 0.55,
-                        ..ACCENT_BLUE_LIGHT
+            if p.is_dark {
+                button::Style {
+                    background: Some(
+                        Color {
+                            a: 0.20,
+                            ..p.accent_blue
+                        }
+                        .into(),
+                    ),
+                    text_color: p.text_primary,
+                    border: Border {
+                        color: Color {
+                            a: 0.55,
+                            ..p.accent_blue_light
+                        },
+                        width: 1.0,
+                        radius: 8.0.into(),
                     },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                snap: true,
-                ..Default::default()
+                    snap: true,
+                    ..Default::default()
+                }
+            } else {
+                button::Style {
+                    background: Some(p.bg_surface.into()),
+                    text_color: p.accent_blue_deep,
+                    border: Border {
+                        color: Color {
+                            a: 0.36,
+                            ..p.accent_blue
+                        },
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.059, 0.090, 0.165, 0.08),
+                        offset: Vector::new(0.0, 1.0),
+                        blur_radius: 4.0,
+                    },
+                    snap: true,
+                }
             }
         } else {
             let (bg, text_color) = match status {
-                button::Status::Hovered => (
-                    Some(Color::from_rgba(0.114, 0.173, 0.290, 0.50).into()),
-                    TEXT_PRIMARY,
-                ),
-                _ => (None, TEXT_SECONDARY),
+                button::Status::Hovered => (Some(p.tab_hover_bg.into()), p.text_primary),
+                _ => (None, p.text_secondary),
             };
             button::Style {
                 background: bg,
@@ -624,26 +1011,32 @@ pub fn segmented_tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> 
 }
 
 pub fn toolbar_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
+    move |theme: &Theme, status: button::Status| {
+        let p = palette_for(theme);
         if active {
-            let alpha = if matches!(status, button::Status::Hovered) {
-                0.28
-            } else {
-                0.20
+            let alpha = match (p.is_dark, status) {
+                (true, button::Status::Hovered) => 0.28,
+                (true, _) => 0.20,
+                (false, button::Status::Hovered) => 0.18,
+                (false, _) => 0.12,
             };
             button::Style {
                 background: Some(
                     Color {
                         a: alpha,
-                        ..ACCENT_BLUE
+                        ..p.accent_blue
                     }
                     .into(),
                 ),
-                text_color: ACCENT_SKY,
+                text_color: if p.is_dark {
+                    p.accent_sky
+                } else {
+                    p.accent_blue_deep
+                },
                 border: Border {
                     color: Color {
-                        a: 0.52,
-                        ..ACCENT_BLUE_LIGHT
+                        a: if p.is_dark { 0.52 } else { 0.40 },
+                        ..p.accent_blue_light
                     },
                     width: 1.0,
                     radius: 7.0.into(),
@@ -653,17 +1046,9 @@ pub fn toolbar_button(active: bool) -> impl Fn(&Theme, button::Status) -> button
             }
         } else {
             let (bg, border_color, text_color) = match status {
-                button::Status::Hovered => (
-                    Color::from_rgb(0.118, 0.180, 0.306),
-                    BORDER_STRONG,
-                    TEXT_PRIMARY,
-                ),
-                button::Status::Pressed => (
-                    Color::from_rgb(0.071, 0.110, 0.192),
-                    BORDER_SUBTLE,
-                    TEXT_PRIMARY,
-                ),
-                _ => (BG_ELEVATED, BORDER_SUBTLE, TEXT_PRIMARY),
+                button::Status::Hovered => (p.toolbar_hover_bg, p.border_strong, p.text_primary),
+                button::Status::Pressed => (p.toolbar_pressed_bg, p.border_subtle, p.text_primary),
+                _ => (p.bg_elevated, p.border_subtle, p.text_primary),
             };
             button::Style {
                 background: Some(bg.into()),
@@ -681,17 +1066,24 @@ pub fn toolbar_button(active: bool) -> impl Fn(&Theme, button::Status) -> button
 }
 
 pub fn toolbar_alert_button(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
-        let alpha = match status {
-            button::Status::Hovered => 0.28,
-            button::Status::Pressed => 0.34,
-            _ => 0.18,
+    move |theme: &Theme, status: button::Status| {
+        let p = palette_for(theme);
+        let alpha = match (p.is_dark, status) {
+            (true, button::Status::Hovered) => 0.28,
+            (true, button::Status::Pressed) => 0.34,
+            (true, _) => 0.18,
+            (false, button::Status::Hovered) => 0.18,
+            (false, button::Status::Pressed) => 0.24,
+            (false, _) => 0.11,
         };
         button::Style {
             background: Some(Color { a: alpha, ..accent }.into()),
             text_color: accent,
             border: Border {
-                color: Color { a: 0.55, ..accent },
+                color: Color {
+                    a: if p.is_dark { 0.55 } else { 0.42 },
+                    ..accent
+                },
                 width: 1.0,
                 radius: 7.0.into(),
             },
@@ -705,20 +1097,26 @@ pub fn telemetry_pill_button(
     color: Color,
     open: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
+    move |theme: &Theme, status: button::Status| {
+        let p = palette_for(theme);
         let alpha = if open {
-            0.24
+            if p.is_dark { 0.24 } else { 0.16 }
         } else {
-            match status {
-                button::Status::Hovered => 0.22,
-                button::Status::Pressed => 0.28,
-                _ => 0.14,
+            match (p.is_dark, status) {
+                (true, button::Status::Hovered) => 0.22,
+                (true, button::Status::Pressed) => 0.28,
+                (true, _) => 0.14,
+                (false, button::Status::Hovered) => 0.15,
+                (false, button::Status::Pressed) => 0.20,
+                (false, _) => 0.09,
             }
         };
         let border_alpha = if open || matches!(status, button::Status::Hovered) {
-            0.60
-        } else {
+            if p.is_dark { 0.60 } else { 0.46 }
+        } else if p.is_dark {
             0.36
+        } else {
+            0.28
         };
         button::Style {
             background: Some(Color { a: alpha, ..color }.into()),
@@ -741,17 +1139,23 @@ pub fn popover_toggle_card(
     active: bool,
     accent: Color,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
+    move |theme: &Theme, status: button::Status| {
+        let p = palette_for(theme);
         if active {
-            let alpha = match status {
-                button::Status::Hovered => 0.22,
-                _ => 0.14,
+            let alpha = match (p.is_dark, status) {
+                (true, button::Status::Hovered) => 0.22,
+                (true, _) => 0.14,
+                (false, button::Status::Hovered) => 0.14,
+                (false, _) => 0.09,
             };
             button::Style {
                 background: Some(Color { a: alpha, ..accent }.into()),
-                text_color: TEXT_PRIMARY,
+                text_color: p.text_primary,
                 border: Border {
-                    color: Color { a: 0.52, ..accent },
+                    color: Color {
+                        a: if p.is_dark { 0.52 } else { 0.38 },
+                        ..accent
+                    },
                     width: 1.0,
                     radius: 9.0.into(),
                 },
@@ -760,13 +1164,13 @@ pub fn popover_toggle_card(
             }
         } else {
             let (bg, border) = match status {
-                button::Status::Hovered => (Color::from_rgb(0.106, 0.161, 0.275), BORDER_STRONG),
-                button::Status::Pressed => (Color::from_rgb(0.067, 0.102, 0.180), BORDER_SUBTLE),
-                _ => (BG_ROW_ALT, BORDER_SUBTLE),
+                button::Status::Hovered => (p.popover_card_hover_bg, p.border_strong),
+                button::Status::Pressed => (p.popover_card_pressed_bg, p.border_subtle),
+                _ => (p.bg_row_alt, p.border_subtle),
             };
             button::Style {
                 background: Some(bg.into()),
-                text_color: TEXT_PRIMARY,
+                text_color: p.text_primary,
                 border: Border {
                     color: border,
                     width: 1.0,
@@ -780,13 +1184,17 @@ pub fn popover_toggle_card(
 }
 
 pub fn chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
+    move |theme: &Theme, status: button::Status| {
+        let p = palette_for(theme);
         if active {
             button::Style {
-                background: Some(linear_grad(FRAC_PI_4, ACCENT_BLUE_DEEP, ACCENT_BLUE)),
+                background: Some(linear_grad(FRAC_PI_4, p.accent_blue_deep, p.accent_blue)),
                 text_color: Color::WHITE,
                 border: Border {
-                    color: Color::from_rgba(0.376, 0.647, 0.980, 0.50),
+                    color: Color {
+                        a: 0.50,
+                        ..p.accent_blue_light
+                    },
                     width: 1.0,
                     radius: 7.0.into(),
                 },
@@ -795,14 +1203,14 @@ pub fn chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
             }
         } else {
             let (bg, text_color) = match status {
-                button::Status::Hovered => (Color::from_rgb(0.114, 0.173, 0.290), TEXT_PRIMARY),
-                _ => (BG_ELEVATED, TEXT_SECONDARY),
+                button::Status::Hovered => (p.chip_hover_bg, p.text_primary),
+                _ => (p.bg_elevated, p.text_secondary),
             };
             button::Style {
                 background: Some(bg.into()),
                 text_color,
                 border: Border {
-                    color: BORDER_SUBTLE,
+                    color: p.border_subtle,
                     width: 1.0,
                     radius: 7.0.into(),
                 },
@@ -814,15 +1222,16 @@ pub fn chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
 }
 
 // ============================================================================
-// Native Iced 0.14 Widget Styles (eliminating all raw Theme::Dark defaults)
+// Native Iced 0.14 Widget Styles
 // ============================================================================
 
-pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+pub fn text_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let p = palette_for(theme);
     let (bg, border_color) = match status {
-        text_input::Status::Focused { .. } => (Color::from_rgb(0.039, 0.067, 0.129), ACCENT_SKY),
-        text_input::Status::Hovered => (BG_INSET, BORDER_STRONG),
-        text_input::Status::Disabled => (Color::from_rgb(0.027, 0.043, 0.082), BORDER_INSET),
-        text_input::Status::Active => (BG_INSET, BORDER_SUBTLE),
+        text_input::Status::Focused { .. } => (p.input_focus_bg, p.accent_sky),
+        text_input::Status::Hovered => (p.input_hover_bg, p.border_strong),
+        text_input::Status::Disabled => (p.input_disabled_bg, p.border_inset),
+        text_input::Status::Active => (p.input_bg, p.border_subtle),
     };
     text_input::Style {
         background: bg.into(),
@@ -831,17 +1240,18 @@ pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_inpu
             width: 1.0,
             radius: 9.0.into(),
         },
-        icon: TEXT_MUTED,
-        placeholder: TEXT_MUTED,
-        value: TEXT_PRIMARY,
+        icon: p.text_muted,
+        placeholder: p.text_muted,
+        value: p.text_primary,
         selection: Color {
-            a: 0.35,
-            ..ACCENT_BLUE
+            a: if p.is_dark { 0.35 } else { 0.24 },
+            ..p.accent_blue
         },
     }
 }
 
-pub fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let p = palette_for(theme);
     let (is_toggled, is_hovered) = match status {
         toggler::Status::Active { is_toggled } => (is_toggled, false),
         toggler::Status::Hovered { is_toggled } => (is_toggled, true),
@@ -849,19 +1259,22 @@ pub fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style 
     };
     let background = if is_toggled {
         if is_hovered {
-            ACCENT_BLUE_LIGHT.into()
+            p.accent_blue_light.into()
         } else {
-            linear_grad(FRAC_PI_4, ACCENT_BLUE_DEEP, ACCENT_BLUE)
+            linear_grad(FRAC_PI_4, p.accent_blue_deep, p.accent_blue)
         }
     } else if is_hovered {
-        Color::from_rgb(0.145, 0.212, 0.345).into()
+        p.toggler_off_hover_bg.into()
     } else {
-        Color::from_rgb(0.106, 0.157, 0.263).into()
+        p.toggler_off_bg.into()
     };
     let bg_border = if is_toggled {
-        Color::from_rgba(0.376, 0.647, 0.980, 0.55)
+        Color {
+            a: 0.55,
+            ..p.accent_blue_light
+        }
     } else {
-        BORDER_STRONG
+        p.border_strong
     };
     toggler::Style {
         background,
@@ -870,17 +1283,18 @@ pub fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style 
         foreground: if is_toggled {
             Color::WHITE.into()
         } else {
-            Color::from_rgb(0.75, 0.81, 0.89).into()
+            p.toggler_off_knob.into()
         },
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(p.text_primary),
         border_radius: Some(999.0.into()),
         padding_ratio: 0.14,
     }
 }
 
-pub fn checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let p = palette_for(theme);
     let (is_checked, is_hovered) = match status {
         checkbox::Status::Active { is_checked } => (is_checked, false),
         checkbox::Status::Hovered { is_checked } => (is_checked, true),
@@ -889,41 +1303,48 @@ pub fn checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Sty
     checkbox::Style {
         background: if is_checked {
             if is_hovered {
-                ACCENT_BLUE_LIGHT.into()
+                p.accent_blue_light.into()
             } else {
-                ACCENT_BLUE.into()
+                p.accent_blue.into()
             }
         } else if is_hovered {
-            BG_ELEVATED.into()
+            p.bg_elevated.into()
         } else {
-            BG_INSET.into()
+            p.checkbox_unchecked_bg.into()
         },
         icon_color: Color::WHITE,
         border: Border {
             color: if is_checked {
-                ACCENT_BLUE_LIGHT
+                p.accent_blue_light
             } else if is_hovered {
-                BORDER_STRONG
+                p.border_strong
             } else {
-                BORDER_SUBTLE
+                p.border_subtle
             },
             width: 1.0,
             radius: 5.0.into(),
         },
-        text_color: Some(TEXT_SECONDARY),
+        text_color: Some(p.text_secondary),
     }
 }
 
-pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+pub fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
+    let p = palette_for(theme);
     let handle_color = match status {
-        slider::Status::Hovered | slider::Status::Dragged => ACCENT_CYAN,
+        slider::Status::Hovered | slider::Status::Dragged => {
+            if p.is_dark {
+                p.accent_cyan
+            } else {
+                p.accent_sky
+            }
+        }
         slider::Status::Active => Color::WHITE,
     };
     slider::Style {
         rail: slider::Rail {
             backgrounds: (
-                linear_grad(0.0, ACCENT_BLUE, ACCENT_CYAN),
-                Color::from_rgb(0.114, 0.173, 0.290).into(),
+                linear_grad(0.0, p.accent_blue, p.accent_cyan),
+                p.slider_rail_bg.into(),
             ),
             width: 4.0,
             border: Border {
@@ -935,24 +1356,28 @@ pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
             shape: slider::HandleShape::Circle { radius: 6.5 },
             background: handle_color.into(),
             border_width: 2.0,
-            border_color: ACCENT_BLUE_DEEP,
+            border_color: p.accent_blue_deep,
         },
     }
 }
 
 pub fn progress_bar_style(accent: Color) -> impl Fn(&Theme) -> progress_bar::Style {
-    move |_theme: &Theme| progress_bar::Style {
-        background: Color::from_rgb(0.075, 0.118, 0.200).into(),
-        bar: accent.into(),
-        border: Border {
-            color: Color::from_rgba(0.169, 0.251, 0.408, 0.45),
-            width: 0.5,
-            radius: 999.0.into(),
-        },
+    move |theme: &Theme| {
+        let p = palette_for(theme);
+        progress_bar::Style {
+            background: p.progress_track_bg.into(),
+            bar: accent.into(),
+            border: Border {
+                color: p.progress_border,
+                width: 0.5,
+                radius: 999.0.into(),
+            },
+        }
     }
 }
 
-pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let p = palette_for(theme);
     let (v_hovered, h_hovered) = match status {
         scrollable::Status::Hovered {
             is_vertical_scrollbar_hovered,
@@ -978,9 +1403,9 @@ pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollabl
         border: Border::default(),
         scroller: scrollable::Scroller {
             background: if hovered {
-                Color::from_rgba(0.376, 0.647, 0.980, 0.55).into()
+                p.scrollbar_hover.into()
             } else {
-                Color::from_rgba(0.231, 0.345, 0.545, 0.32).into()
+                p.scrollbar_idle.into()
             },
             border: Border {
                 radius: 999.0.into(),
@@ -995,14 +1420,14 @@ pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollabl
         horizontal_rail: make_rail(h_hovered),
         gap: None,
         auto_scroll: scrollable::AutoScroll {
-            background: BG_ELEVATED.into(),
+            background: p.bg_elevated.into(),
             border: Border {
-                color: BORDER_STRONG,
+                color: p.border_strong,
                 width: 1.0,
                 radius: 999.0.into(),
             },
             shadow: Shadow::default(),
-            icon: TEXT_PRIMARY,
+            icon: p.text_primary,
         },
     }
 }
@@ -1017,20 +1442,38 @@ pub fn slim_scrollbar() -> scrollable::Direction {
     )
 }
 
-pub fn rule_style(_theme: &Theme) -> rule::Style {
+pub fn rule_style(theme: &Theme) -> rule::Style {
+    let p = palette_for(theme);
     rule::Style {
-        color: BORDER_SUBTLE,
+        color: p.border_subtle,
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Full,
         snap: true,
     }
 }
 
-pub fn toolbar_divider_style(_theme: &Theme) -> rule::Style {
+pub fn toolbar_divider_style(theme: &Theme) -> rule::Style {
+    let p = palette_for(theme);
     rule::Style {
-        color: Color::from_rgba(0.169, 0.251, 0.408, 0.70),
+        color: p.toolbar_divider,
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Padded(4),
         snap: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entangle_themes_preserve_dark_and_light_polarity() {
+        let dark = entangle_theme(true);
+        let light = entangle_theme(false);
+
+        assert!(dark.extended_palette().is_dark);
+        assert!(!light.extended_palette().is_dark);
+        assert!(palette_for(&dark).is_dark);
+        assert!(!palette_for(&light).is_dark);
     }
 }
