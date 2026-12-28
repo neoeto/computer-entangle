@@ -1,8 +1,11 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("install", "enable", "disable", "uninstall", "allow", "revoke", "list", "info")]
+    [ValidateSet("install", "enable", "disable", "uninstall", "allow", "revoke", "list", "info", "wan", "policy")]
     [string]$Action,
     [string]$Value,
+    [string]$Arg2,
+    [string]$Arg3,
+    [string]$Arg4,
     [string]$Binary = (Join-Path $PSScriptRoot "entangle-service.exe")
 )
 
@@ -38,7 +41,6 @@ function Invoke-EntangleService {
 function Set-InstallPermissions {
     $Admins = [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
     $System = [Security.Principal.SecurityIdentifier]::new("S-1-5-18")
-    $ServiceAccount = [Security.Principal.NTAccount]::new("NT SERVICE", $ServiceName)
     $Access = [Security.AccessControl.DirectorySecurity]::new()
     $Access.SetOwner($Admins)
     $Access.SetAccessRuleProtection($true, $false)
@@ -47,9 +49,6 @@ function Set-InstallPermissions {
             $Principal, "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow"
         ))
     }
-    $Access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $ServiceAccount, "ReadAndExecute", "ContainerInherit, ObjectInherit", "None", "Allow"
-    ))
     Set-Acl -LiteralPath $Directory -AclObject $Access
 }
 
@@ -71,6 +70,8 @@ switch ($Action) {
         New-Item -ItemType Directory -Force -Path $Directory | Out-Null
         Copy-Item -LiteralPath $Binary -Destination $ServiceBinary -Force
         if (-not $Existing) {
+            # LocalSystem is required for WTS session monitoring and spawning isolated desktop
+            # workers into the active physical console session (winsta0\Winlogon & winsta0\Default).
             $Install = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
                 Name = $ServiceName
                 DisplayName = "Computer Entangle System Service"
@@ -79,16 +80,17 @@ switch ($Action) {
                 ErrorControl = [byte]1
                 StartMode = "Manual"
                 DesktopInteract = $false
-                StartName = "NT AUTHORITY\LocalService"
+                StartName = "LocalSystem"
                 StartPassword = ""
             }
             if ($Install.ReturnValue -ne 0) {
                 throw "Windows service registration failed (code $($Install.ReturnValue))."
             }
-        }
-        & sc.exe sidtype $ServiceName unrestricted | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Unable to configure the service identity."
+        } else {
+            & sc.exe config $ServiceName obj= LocalSystem | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Unable to migrate service account to LocalSystem."
+            }
         }
         Set-InstallPermissions
         New-Item -ItemType Directory -Force -Path $StateDirectory | Out-Null
@@ -130,6 +132,13 @@ switch ($Action) {
     { $_ -in "allow", "revoke" } {
         if (-not $Value) { throw "Specify the paired device public key." }
         Invoke-EntangleService $Action $Value
+    }
+    { $_ -in "wan", "policy" } {
+        $Forward = @($Action)
+        foreach ($Arg in @($Value, $Arg2, $Arg3, $Arg4)) {
+            if ($Arg) { $Forward += $Arg }
+        }
+        Invoke-EntangleService @Forward
     }
     default { Invoke-EntangleService $Action }
 }

@@ -1115,7 +1115,17 @@ impl EntangleApp {
                 let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
-                if sess.handle.is_system_service_only() {
+                if sess.handle.is_system_service_only() && !sess.handle.is_system_service_streaming()
+                {
+                    match event {
+                        Event::Window(window::Event::Resized(new_size)) => {
+                            sess.logical_size = new_size;
+                        }
+                        Event::Window(window::Event::Rescaled(new_sf)) => {
+                            sess.scale_factor = new_sf.max(0.5);
+                        }
+                        _ => {}
+                    }
                     return Task::none();
                 }
                 // Route keyboard events away from remote desktop when chat panel has focus
@@ -1413,6 +1423,19 @@ impl EntangleApp {
                         s.session_notice_at = None;
                     }
                     if s.handle.is_connected() {
+                        if s.handle.is_system_service_only() {
+                            let displays = s.handle.displays();
+                            if !displays.is_empty()
+                                && !displays.iter().any(|d| d.id == s.active_display_id)
+                                && let Some(primary) = displays
+                                    .iter()
+                                    .find(|d| d.is_primary)
+                                    .or_else(|| displays.first())
+                            {
+                                s.active_display_id = primary.id;
+                                s.sync_viewport_to_host();
+                            }
+                        }
                         if !s.is_secondary_display_window
                             && s.handle.supports_high_refresh()
                             && s.last_refresh_probe
@@ -1741,7 +1764,9 @@ impl EntangleApp {
                             ConnectIntent::Desktop => {
                                 let session_key = self.next_session_key;
                                 self.next_session_key += 1;
-                                let size = if handle.is_system_service_only() {
+                                let size = if handle.is_system_service_only()
+                                    && handle.capabilities.supported_video_codecs.is_empty()
+                                {
                                     Size::new(640.0, 420.0)
                                 } else {
                                     Size::new(1280.0, 780.0)

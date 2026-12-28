@@ -18,9 +18,9 @@ use entangle_media::{
     codec::lossless::LosslessRgbaDecoder, create_video_decoder, supported_video_codecs,
 };
 use entangle_proto::{
-    AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape,
-    DisplayInfo, FileControlRequest, FileControlResponse, HostCapabilities, InputEvent,
-    LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_V3,
+    AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ConsoleSessionStatus, ControlMessage,
+    CursorShape, DisplayInfo, FileControlRequest, FileControlResponse, HostCapabilities,
+    InputEvent, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_V3,
     PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage, SessionMode,
     VideoCodecKind, read_framed, write_framed,
 };
@@ -99,6 +99,15 @@ impl FrameBufferSlot {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.seq_rx.clone()
+    }
+
+    /// Immediately clear all cached frames (used on lock / logoff / user switch so zero
+    /// stale pixels remain visible on the controller).
+    pub fn clear(&self) {
+        *self.latest.lock() = None;
+        self.per_display.lock().clear();
+        let next = self.seq_tx.borrow().wrapping_add(1);
+        let _ = self.seq_tx.send(next);
     }
 }
 
@@ -312,9 +321,7 @@ impl ClientSessionHandle {
         })?;
 
         if system_service_only {
-            if !displays.is_empty()
-                || !capabilities.supported_video_codecs.is_empty()
-                || capabilities.supports_audio
+            if capabilities.supports_audio
                 || capabilities.supports_clipboard
                 || capabilities.supports_file_transfer
             {
@@ -332,22 +339,178 @@ impl ClientSessionHandle {
             {
                 *expected_device_id = Some(host_device_id.clone());
             }
+            let supports_desktop_bridge = !capabilities.supported_video_codecs.is_empty();
             let running = Arc::new(AtomicBool::new(true));
             let disconnect_kind = Arc::new(RwLock::new(DisconnectKind::StillConnected));
-            let system_sas = SystemSasClient::start(
-                session.clone(),
-                ctrl_send,
-                ctrl_recv,
-                running.clone(),
-                disconnect_kind.clone(),
-            );
+            let displays_arc = Arc::new(RwLock::new(displays));
+            let frames = Arc::new(FrameBufferSlot::new());
+            let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+            let (cursor_tx, _) = watch::channel((true, CursorShape::Arrow));
+            let (chat_tx, _) = watch::channel(0u64);
             let telemetry = Arc::new(RwLock::new(SessionTelemetry {
                 route: Some(session.route_kind()),
                 ..Default::default()
             }));
-            let (ctrl_tx, _) = mpsc::channel(1);
-            let (cursor_tx, _) = watch::channel((false, CursorShape::Arrow));
-            let (chat_tx, _) = watch::channel(0u64);
+            let system_sas = SystemSasClient::start(
+                session.clone(),
+                ctrl_send,
+                ctrl_recv,
+                ctrl_rx,
+                displays_arc.clone(),
+                frames.clone(),
+                cursor_tx.clone(),
+                telemetry.clone(),
+                running.clone(),
+                disconnect_kind.clone(),
+                supports_desktop_bridge,
+            );
+
+            if supports_desktop_bridge {
+                let (dec_tx, dec_rx) =
+                    flume::bounded::<(entangle_proto::VideoFrameHeader, Vec<u8>)>(4);
+                let v_session = session.clone();
+                let v_running = running.clone();
+                let v_disc = disconnect_kind.clone();
+                tokio::spawn(async move {
+                    while v_running.load(Ordering::Relaxed) {
+                        let Ok((hdr, payload)) = v_session.accept_video_frame().await else {
+                            mark_network_lost(&v_disc);
+                            break;
+                        };
+                        if dec_tx.send_async((hdr, payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    v_running.store(false, Ordering::Relaxed);
+                });
+
+                let d_session = session.clone();
+                let d_running = running.clone();
+                let d_frames = frames.clone();
+                let d_telemetry = telemetry.clone();
+                let d_ctrl_tx = ctrl_tx.clone();
+                let d_console = system_sas.console_status_slot();
+                tokio::task::spawn_blocking(move || {
+                    let mut decoders: HashMap<
+                        u32,
+                        (VideoCodecKind, Box<dyn entangle_media::VideoDecoder>),
+                    > = HashMap::new();
+                    let mut frames_in_window: u32 = 0;
+                    let mut bytes_in_window: u64 = 0;
+                    let mut window_start = Instant::now();
+
+                    while d_running.load(Ordering::Relaxed) {
+                        let elapsed = window_start.elapsed().as_secs_f32();
+                        if elapsed >= 1.0 {
+                            let metrics = d_session.metrics();
+                            {
+                                let mut tel = d_telemetry.write();
+                                tel.rtt_ms = metrics.rtt_ms;
+                                tel.fps = frames_in_window as f32 / elapsed;
+                                tel.rx_mbps =
+                                    (bytes_in_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+                                tel.route = metrics.route;
+                            }
+                            frames_in_window = 0;
+                            bytes_in_window = 0;
+                            window_start = Instant::now();
+                        }
+
+                        let Ok((hdr, payload)) = dec_rx.recv_timeout(Duration::from_millis(200))
+                        else {
+                            continue;
+                        };
+                        // SECURITY: drop any racing in-flight frame when console is not streaming
+                        let streaming_now = d_console
+                            .read()
+                            .as_ref()
+                            .is_none_or(|s| s.desktop_streaming);
+                        if !streaming_now {
+                            decoders.clear();
+                            continue;
+                        }
+
+                        bytes_in_window += payload.len() as u64;
+                        if hdr.codec == VideoCodecKind::LosslessRgba {
+                            if let Ok(decoded) = LosslessRgbaDecoder::decode_frame(
+                                hdr.display_id,
+                                hdr.frame_id,
+                                hdr.width,
+                                hdr.height,
+                                &payload,
+                            ) {
+                                frames_in_window += 1;
+                                {
+                                    let mut tel = d_telemetry.write();
+                                    tel.codec_label = "Lossless 4:4:4".into();
+                                    tel.is_hardware = false;
+                                    tel.frame_width = decoded.width;
+                                    tel.frame_height = decoded.height;
+                                    tel.chroma_444 = true;
+                                }
+                                if d_console
+                                    .read()
+                                    .as_ref()
+                                    .is_none_or(|s| s.desktop_streaming)
+                                {
+                                    d_frames.publish(decoded);
+                                }
+                            }
+                            continue;
+                        }
+
+                        let need_new = decoders
+                            .get(&hdr.display_id)
+                            .is_none_or(|(c, _)| *c != hdr.codec);
+                        if need_new {
+                            if let Ok(dec) = create_video_decoder(hdr.codec) {
+                                decoders.insert(hdr.display_id, (hdr.codec, dec));
+                            } else {
+                                continue;
+                            }
+                        }
+
+                        let Some((_, dec)) = decoders.get_mut(&hdr.display_id) else {
+                            continue;
+                        };
+                        match dec.decode(
+                            hdr.display_id,
+                            hdr.frame_id,
+                            hdr.width,
+                            hdr.height,
+                            &payload,
+                        ) {
+                            Ok(Some(decoded)) => {
+                                frames_in_window += 1;
+                                {
+                                    let mut tel = d_telemetry.write();
+                                    tel.codec_label = dec.backend_name().to_string();
+                                    tel.is_hardware = dec.is_hardware();
+                                    tel.frame_width = decoded.width;
+                                    tel.frame_height = decoded.height;
+                                    tel.chroma_444 = !matches!(decoded.pixels, FramePixels::Nv12 { .. });
+                                }
+                                // Re-check console streaming status right before publishing
+                                if d_console
+                                    .read()
+                                    .as_ref()
+                                    .is_none_or(|s| s.desktop_streaming)
+                                {
+                                    d_frames.publish(decoded);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                decoders.remove(&hdr.display_id);
+                                let _ = d_ctrl_tx.try_send(ControlMessage::RequestKeyFrame {
+                                    display_id: hdr.display_id,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+
             return Ok(Self {
                 session,
                 session_uid,
@@ -357,7 +520,7 @@ impl ClientSessionHandle {
                 host_os,
                 capabilities,
                 connect_request,
-                displays: Arc::default(),
+                displays: displays_arc,
                 ctrl_tx,
                 system_sas: Some(system_sas),
                 supports_high_refresh: false,
@@ -366,8 +529,8 @@ impl ClientSessionHandle {
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
-                active_display: Arc::new(AtomicU32::new(0)),
-                frames: Arc::default(),
+                active_display: Arc::new(AtomicU32::new(1)),
+                frames,
                 cursor_tx,
                 chat_inbox: Arc::default(),
                 chat_tx,
@@ -1350,6 +1513,17 @@ impl ClientSessionHandle {
         self.system_sas.as_ref().map(SystemSasClient::status)
     }
 
+    pub fn console_status(&self) -> Option<ConsoleSessionStatus> {
+        self.system_sas
+            .as_ref()
+            .and_then(SystemSasClient::console_status)
+    }
+
+    pub fn is_system_service_streaming(&self) -> bool {
+        self.console_status()
+            .is_some_and(|s| s.desktop_streaming)
+    }
+
     pub fn request_system_sas(&self) {
         if self.is_connected()
             && let Some(sas) = &self.system_sas
@@ -1459,6 +1633,13 @@ impl ClientSessionHandle {
     }
 
     pub fn send_input(&self, event: InputEvent) {
+        if self.is_system_service_only()
+            && !self
+                .console_status()
+                .is_some_and(|s| s.desktop_streaming && s.input_allowed)
+        {
+            return;
+        }
         let _ = self.ctrl_tx.try_send(ControlMessage::Input(event));
     }
 

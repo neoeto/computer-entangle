@@ -205,13 +205,13 @@
 - **优先级**：`P1` ｜ **涉及模块**：`entangle-core`、`entangle-proto`、`entangle-app`、`entangle-media`、`entangle-input`、`scripts/`
 - **目标**是让获授权的主控端在 Entangle 内连接重启后尚未登录或已锁屏的被控机，经操作系统认证后继续操作同一个物理控制台。
 - **开发任务**：
-  - [x] 提供试验性的 Windows Service 和 macOS `LaunchDaemon`，支持管理员安装、停用和卸载。系统服务使用独立设备码和局域网端口。
+  - [x] 提供试验性的 Windows Service 和 macOS `LaunchDaemon` + `LaunchAgent`（`Aqua` / `LoginWindow`），支持管理员安装、停用和卸载。系统服务使用独立设备码和局域网端口。
   - [x] 支持从已配对主控中逐台授权，撤权后断开该设备的系统服务会话。主控端显示服务连接状态。
   - [x] Windows 系统服务支持请求 `Ctrl+Alt+Del`，发送前检查设备授权、系统策略和物理控制台状态，并限制连续请求。收到「已向 Windows 请求」回执表示服务已调用 `SendSAS`。
-  - [ ] 监听 Windows `WTS` 和 macOS 控制台会话变化，在本机完成登录或解锁后恢复同一桌面的串流。锁屏、注销和切换用户时停止上一桌面数据及输入。
-  - [ ] 确认两端受保护登录画面采集和原生远程认证的受支持路径。Windows UAC 安全桌面单独评估，macOS FileVault 启动解锁由系统处理。
-  - [ ] 将系统服务从局域网扩展到公网 P2P 和中继，验证逐台授权与撤权在各路由下生效。
-- **验证进度**：自动化回环测试覆盖授权连接、拒绝未授权设备、撤权断连、SAS 请求时的策略复查与限流。两端重启后首次登录前及锁屏时的连接仍待实机验收。Windows 还需在物理屏幕上观察 `SendSAS` 请求后的系统响应。
+  - [x] 监听 Windows `WTS` 和 macOS 控制台会话变化，在本机完成登录或解锁后恢复同一桌面的串流。锁屏、注销和切换用户时立即停止上一桌面数据、清空帧缓冲并拦截输入。
+  - [x] 确认并实现两端受保护登录画面采集与原生远程认证路径：Windows 通过 `LocalSystem` + `SYSTEM` 隔离命名管道在 `winsta0\Winlogon` / `winsta0\Default` 拉起桌面代理（UAC 安全桌面支持独立策略开关，默认受保护）；macOS 通过 `LOCAL_PEERCRED` UDS Broker 协同 `Aqua` / `LoginWindow` 代理并优雅处理 SIP/TCC 限制，FileVault 启动解锁由系统处理。
+  - [x] 将系统服务从局域网扩展到公网 P2P 和中继（支持 `wan set/disable/status` 与热重载），自动化测试验证逐台授权、流式桌面与实时撤权断连在公网路由下生效。
+- **验证进度**：自动化回环测试覆盖逐台授权与撤权、SAS 策略复查与限流、`PreLogin → Unlocked → Locked → UAC → UserSwitch` 全状态机零泄漏隔离、本地 IPC Broker 串流以及公网信令/中继端到端授权与撤权。Windows 与 macOS 重启未登录、锁屏切换及 UAC 安全桌面仍需按 [登录前系统服务](README.md#登录前系统服务试验功能) 完成实机物理屏幕验收。
 - **验收标准**：获授权的主控在重启未登录和锁屏状态下均可连接。完整远程登录需在 Entangle 内完成系统认证，并恢复同一个物理控制台的桌面串流。实机步骤见 [登录前系统服务](README.md#登录前系统服务试验功能)。
 
 ### 5.2 虚拟显示器增强（独享虚拟屏 + Windows IDD）

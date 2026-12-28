@@ -51,6 +51,35 @@ pub enum SystemSasOutcome {
     RateLimited,
 }
 
+/// Physical console session phase reported by the machine-wide System Service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConsoleSessionPhase {
+    /// No active physical console session is attached.
+    NoActiveConsole,
+    /// Booted or logged out; waiting at the OS login screen (Windows LogonUI / macOS LoginWindow).
+    PreLogin,
+    /// A user is logged in, but the physical screen is locked.
+    Locked,
+    /// Logged-in user desktop is active and unlocked on the physical console.
+    Unlocked,
+    /// Windows UAC elevated secure desktop (`winsta0\Winlogon`) is active.
+    SecureDesktopUac,
+    /// Console is transitioning between sessions or desktops; previous stream stopped.
+    Transitioning,
+}
+
+/// Snapshot of the host physical console state pushed by `SystemService`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleSessionStatus {
+    pub phase: ConsoleSessionPhase,
+    /// `true` only while live screen capture is actively attached for this phase.
+    pub desktop_streaming: bool,
+    /// `true` only while remote mouse/keyboard input is permitted for this phase.
+    pub input_allowed: bool,
+    /// Optional human-readable OS/policy detail (e.g., macOS TCC/FileVault or Windows UAC notice).
+    pub detail: Option<String>,
+}
+
 /// Session operating mode negotiated between controller and host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SessionMode {
@@ -278,4 +307,40 @@ pub enum ControlMessage {
     // Appended for protocol v4 (in-session quick chat / link bubbles & auto-fading screen annotations).
     ChatMessage(SessionChatMessage),
     ScreenAnnotation(AnnotationCommand),
+
+    // Appended for System Service console session lifecycle & desktop streaming handoff.
+    ConsoleSessionUpdate(ConsoleSessionStatus),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MAX_CONTROL_FRAME_BYTES, encode_framed, read_framed};
+
+    #[tokio::test]
+    async fn roundtrip_console_session_update_variants() {
+        for phase in [
+            ConsoleSessionPhase::NoActiveConsole,
+            ConsoleSessionPhase::PreLogin,
+            ConsoleSessionPhase::Locked,
+            ConsoleSessionPhase::Unlocked,
+            ConsoleSessionPhase::SecureDesktopUac,
+            ConsoleSessionPhase::Transitioning,
+        ] {
+            let msg = ControlMessage::ConsoleSessionUpdate(ConsoleSessionStatus {
+                phase,
+                desktop_streaming: matches!(
+                    phase,
+                    ConsoleSessionPhase::Unlocked | ConsoleSessionPhase::SecureDesktopUac
+                ),
+                input_allowed: phase == ConsoleSessionPhase::Unlocked,
+                detail: Some(format!("phase={phase:?}")),
+            });
+            let encoded = encode_framed(&msg, MAX_CONTROL_FRAME_BYTES).unwrap();
+            let mut cur = std::io::Cursor::new(encoded);
+            let decoded: ControlMessage =
+                read_framed(&mut cur, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+            assert_eq!(msg, decoded);
+        }
+    }
 }

@@ -38,11 +38,11 @@ cargo run -p entangle-app --release
 
 ### 登录前系统服务（试验功能）
 
-被控机启动操作系统并联网后，获授权的桌面主控可以在局域网连接系统服务（UDP `29482`）。服务使用独立设备码，由管理员安装。主控会显示「系统服务已连接」。显示登录画面和完整远程认证属于后续阶段，FileVault 启动解锁由 macOS 处理。
+被控机启动操作系统并联网后，获授权的桌面主控可以在**局域网（UDP `29482`）或公网（P2P / Cloudflare WSS 加密中继）**连接系统服务。服务使用独立设备码，由管理员安装，并在本机登录/解锁后自动衔接至同一物理控制台的实时桌面串流；锁屏、注销或切换用户时立即停止上一桌面数据及输入，避免跨会话泄漏。FileVault 开机启动解锁仍由 macOS 原生处理。
 
 1. 先用普通桌面连接完成配对。在被控端的「可信设备」列表找到要授权的主控，点「复制公钥」。
-2. 在被控机安装系统服务，并用复制的公钥运行 `allow`。每台主控单独授权。
-3. 在主控的局域网发现列表选择系统服务条目，或直接输入被控机的 `IP:29482`。连接凭据来自已配对主控的设备身份。
+2. 在被控机安装系统服务，并用复制的公钥运行 `allow`。每台主控单独授权；如需公网访问，使用 `wan set` 绑定信令服务器。
+3. 在主控的局域网发现列表选择系统服务条目，或直接输入被控机的 `IP:29482`（局域网）/ 系统服务设备码（公网）。连接凭据来自已配对主控的设备身份。
 
 在 Windows 解压发行包，然后用管理员 PowerShell 从解压目录运行：
 
@@ -50,13 +50,17 @@ cargo run -p entangle-app --release
 .\system-service-windows.ps1 install
 .\system-service-windows.ps1 allow <设备公钥>
 .\system-service-windows.ps1 list
+# 可选：启用公网 P2P / 加密中继访问
+.\system-service-windows.ps1 wan set https://your-worker.workers.dev <SIGNALING_TOKEN>
+# 可选：允许远程交互 Windows UAC 安全桌面（默认关闭，保持最小权限）
+.\system-service-windows.ps1 policy uac enable
 ```
 
-Windows 安装脚本为域网络和专用网络的本地子网启用服务端口。
+Windows 安装脚本以 `LocalSystem` 注册无界面 Session 0 服务，并通过仅限 `SYSTEM` 访问的随机命名管道按需在活跃物理控制台（`winsta0\Winlogon` / `winsta0\Default`）拉起无网络权限的桌面代理；防火墙规则为域网络和专用网络的本地子网放行 UDP `29482`。
 
 Windows 系统服务窗口支持请求 `Ctrl+Alt+Del`。这要求被控机的「计算机配置 → 管理模板 → Windows 组件 → Windows 登录选项 → 禁用或启用软件安全注意序列」策略允许「服务」。服务读取当前策略，并在每次请求时重新检查。显示「已向 Windows 请求」表示系统服务调用了 `SendSAS`，后续界面和凭据验证由 Windows 处理。[Microsoft SendSAS 文档](https://learn.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas)
 
-实机验收时，在同一台 Windows 被控机上分别验证重启后首次登录前和已登录后锁屏两种状态。用获授权的主控发送请求，在物理屏幕观察 Windows 是否切换到安全界面。还要核对策略禁用和设备撤权时的反馈。
+实机验收时，在同一台 Windows 被控机上分别验证重启后首次登录前、已登录后锁屏、注销/切换用户以及弹出 UAC 时的状态变化。用获授权的主控经局域网与公网分别连接，核对登录/解锁后自动恢复同一桌面、锁屏/注销瞬间清屏停流、UAC 默认策略拦截以及撤权秒断。
 
 在 macOS 把应用拖到「应用程序」后运行：
 
@@ -65,9 +69,13 @@ service="/Applications/Computer Entangle.app/Contents/Resources/system-service-m
 sudo bash "$service" install
 sudo bash "$service" allow <设备公钥>
 sudo bash "$service" list
+# 可选：启用公网 P2P / 加密中继访问
+sudo bash "$service" wan set https://your-worker.workers.dev <SIGNALING_TOKEN>
 ```
 
-将命令中的 `<设备公钥>` 替换为复制的公钥，共 64 个十六进制字符。两端脚本均支持 `revoke <设备公钥>` 断开并撤销该设备的访问，`disable` 停止服务和开机启动，`enable` 恢复。用 `uninstall` 移除系统服务注册。服务身份与名单保存在安装目录的 `state` 中，重装会继续使用这份配置。
+macOS 安装脚本会同时注册 root `LaunchDaemon` 与 `Aqua` / `LoginWindow` 两个 `LaunchAgent`，通过经 `LOCAL_PEERCRED` 与可执行路径校验的本地 Unix Socket 协同：已登录 Aqua 桌面与解锁后自动恢复完整支持（需授予 `/Library/ComputerEntangleService/entangle-service` 屏幕录制与辅助功能权限）；受 SIP/TCC 保护的 `LoginWindow` 若系统拒绝抓屏，会明确展示受保护状态并在本机登录后自动接管桌面串流。
+
+将命令中的 `<设备公钥>` 替换为复制的公钥，共 64 个十六进制字符。两端脚本均支持 `revoke <设备公钥>` 断开并撤销该设备的访问，`wan disable` 关闭公网接入，`disable` 停止服务和开机启动，`enable` 恢复，`uninstall` 移除系统服务注册。服务身份、名单与公网配置保存在安装目录的 `state` 中，重装会继续使用这份配置。
 
 ### 部署公网信令与中继服务器（Cloudflare Workers）
 

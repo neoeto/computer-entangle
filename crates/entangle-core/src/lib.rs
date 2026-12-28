@@ -10,6 +10,11 @@ pub mod client;
 pub mod host;
 pub mod lan_web;
 pub mod permissions;
+pub mod system_broker;
+#[cfg(target_os = "macos")]
+pub mod system_console_macos;
+#[cfg(windows)]
+pub mod system_console_windows;
 mod system_sas_client;
 pub mod system_service;
 pub mod terminal;

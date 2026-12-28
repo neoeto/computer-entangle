@@ -1,7 +1,7 @@
 use entangle_core::SystemSasFeedback;
 use entangle_proto::{
-    ChromaMode, DisplayInfo, KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, SpecialCombo,
-    SystemSasAvailability, SystemSasOutcome,
+    ChromaMode, ConsoleSessionPhase, DisplayInfo, KeyMapMode, OsKind, QualityPreset,
+    ResolutionAdaptMode, SpecialCombo, SystemSasAvailability, SystemSasOutcome,
 };
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
@@ -28,17 +28,74 @@ pub fn view_session<'a>(
     chat: Option<&'a SessionChatState>,
     p: &'static UiPalette,
 ) -> Element<'a, Message> {
-    if state.handle.is_system_service_only() {
-        let status = if state.handle.is_connected() {
-            "系统服务已连接"
+    let console_status = state.handle.console_status();
+    let sys_service = state.handle.is_system_service_only();
+    let sys_streaming = console_status
+        .as_ref()
+        .is_some_and(|s| s.desktop_streaming);
+
+    if sys_service && !sys_streaming {
+        let telemetry = state.handle.telemetry();
+        let route_label = telemetry.route.map(|r| r.label()).unwrap_or("连接中");
+        let (title_text, subtitle_text) = if !state.handle.is_connected() {
+            (
+                "系统服务连接已断开",
+                "连接已终止，可重试或断开窗口。".to_string(),
+            )
+        } else if let Some(cs) = &console_status {
+            let title = match cs.phase {
+                ConsoleSessionPhase::PreLogin => "等待操作系统登录",
+                ConsoleSessionPhase::Locked => "被控机屏幕已锁定",
+                ConsoleSessionPhase::SecureDesktopUac => "Windows UAC 安全桌面受保护",
+                ConsoleSessionPhase::Transitioning => "正在切换物理控制台会话",
+                ConsoleSessionPhase::NoActiveConsole => "正在等待活跃物理控制台",
+                ConsoleSessionPhase::Unlocked => "正在恢复控制台桌面串流…",
+            };
+            let sub = cs.detail.clone().unwrap_or_else(|| {
+                "在本机完成登录或解锁后，此窗口将自动衔接至同一物理控制台的桌面串流。".into()
+            });
+            (title, sub)
         } else {
-            "系统服务连接已断开"
+            (
+                "系统服务已连接",
+                "正在同步被控机控制台状态；登录或解锁后将自动恢复桌面串流。".to_string(),
+            )
         };
+
         let mut content = column![
-            text(status).size(22).color(p.text_primary),
-            text("通过普通桌面连接访问已登录的会话。").color(p.text_secondary),
+            container(
+                row![
+                    status_dot(
+                        if state.handle.is_connected() {
+                            p.accent_green
+                        } else {
+                            p.accent_amber
+                        },
+                        7.0,
+                    ),
+                    text(format!(
+                        "{} · {} · {:.0}ms",
+                        state.handle.host_name, route_label, telemetry.rtt_ms
+                    ))
+                    .size(11.5)
+                    .font(theme::FONT_MONO)
+                    .color(p.text_secondary),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 11])
+            .style(theme::neutral_pill_container),
+            text(title_text)
+                .size(21)
+                .font(theme::FONT_SEMIBOLD)
+                .color(p.text_primary),
+            text(subtitle_text)
+                .size(13)
+                .color(p.text_secondary),
         ]
-        .spacing(14)
+        .spacing(12)
+        .max_width(520.0)
         .align_x(Alignment::Center);
         if state.handle.is_connected()
             && state.handle.host_os == OsKind::Windows
@@ -70,7 +127,7 @@ pub fn view_session<'a>(
                 Some(SystemSasAvailability::Available) => None,
             };
             if let Some(detail) = detail {
-                content = content.push(text(detail).color(p.text_secondary));
+                content = content.push(text(detail).size(12).color(p.text_secondary));
             }
             let feedback = match sas.feedback {
                 SystemSasFeedback::Pending => Some("正在发送请求……"),
@@ -84,7 +141,7 @@ pub fn view_session<'a>(
                 _ => None,
             };
             if let Some(feedback) = feedback {
-                content = content.push(text(feedback).color(p.text_secondary));
+                content = content.push(text(feedback).size(12).color(p.text_secondary));
             }
         }
         if let Some(reconnect) = &state.reconnect {
@@ -92,11 +149,12 @@ pub fn view_session<'a>(
                 .last_error
                 .as_deref()
                 .unwrap_or("正在等待自动重连");
-            content = content.push(text(status).color(p.text_secondary));
+            content = content.push(text(status).size(12).color(p.text_secondary));
         }
         return container(
             content.push(
                 button(text("断开").size(13))
+                    .padding([7, 18])
                     .style(theme::secondary_button)
                     .on_press(Message::SessionDisconnect(window_id)),
             ),
@@ -691,25 +749,75 @@ pub fn view_session<'a>(
             ));
         }
 
-        // Direct high-frequency action: File Manager & Remote Terminal
-        bar = bar.push(with_tooltip(
-            button(
-                row![
-                    icons::icon(icons::FOLDER, 13.5, Color::WHITE),
-                    text("文件")
-                        .size(12)
-                        .font(theme::FONT_MEDIUM)
-                        .wrapping(Wrapping::None),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 9])
-            .style(theme::primary_button)
-            .on_press(Message::SessionOpenFileManager(window_id)),
-            "打开双栏文件传输管理器",
-            p,
-        ));
+        // Direct high-frequency action: File Manager & Remote Terminal (normal desktop sessions)
+        // or System Service badge & quick Ctrl+Alt+Del SAS trigger (system service sessions).
+        if sys_service {
+            let is_uac = console_status
+                .as_ref()
+                .is_some_and(|s| s.phase == ConsoleSessionPhase::SecureDesktopUac);
+            let badge_color = if is_uac { p.accent_amber } else { p.accent_sky };
+            let badge_text = if is_uac {
+                "UAC 安全桌面"
+            } else {
+                "系统服务"
+            };
+            bar = bar.push(
+                container(
+                    row![
+                        icons::icon(icons::SHIELD_CHECK, 12.5, badge_color),
+                        text(badge_text)
+                            .size(11.5)
+                            .font(theme::FONT_SEMIBOLD)
+                            .color(badge_color)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(theme::badge_container(badge_color)),
+            );
+            if state.handle.host_os == OsKind::Windows
+                && let Some(sas) = state.handle.system_sas_status()
+                && sas.availability == Some(SystemSasAvailability::Available)
+            {
+                bar = bar.push(with_tooltip(
+                    button(
+                        text("Ctrl+Alt+Del")
+                            .size(11.5)
+                            .font(theme::FONT_MONO)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([5, 8])
+                    .style(theme::secondary_button)
+                    .on_press(Message::SessionSendSpecial(
+                        window_id,
+                        SpecialCombo::CtrlAltDelete,
+                    )),
+                    "通过 Windows 系统服务发送安全注意序列 (SendSAS)",
+                    p,
+                ));
+            }
+        } else {
+            bar = bar.push(with_tooltip(
+                button(
+                    row![
+                        icons::icon(icons::FOLDER, 13.5, Color::WHITE),
+                        text("文件")
+                            .size(12)
+                            .font(theme::FONT_MEDIUM)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::primary_button)
+                .on_press(Message::SessionOpenFileManager(window_id)),
+                "打开双栏文件传输管理器",
+                p,
+            ));
+        }
 
         if !state.is_secondary_display_window && state.handle.supports_terminal() {
             let term_open = state.terminal_drawer.is_some();

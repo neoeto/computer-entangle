@@ -3,15 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use entangle_proto::{
-    ControlMessage, SystemSasAvailability, SystemSasOutcome, read_framed, write_framed,
+    ConsoleSessionStatus, ControlMessage, CursorShape, DisplayInfo, SystemSasAvailability,
+    SystemSasOutcome, read_framed, write_framed,
 };
 use entangle_transport::TransportSession;
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-use crate::client::{DisconnectKind, mark_network_lost};
+use crate::client::{DisconnectKind, FrameBufferSlot, SessionTelemetry, mark_network_lost};
 use crate::system_service::CONTROL_LIMIT;
 
 const QUERY_INTERVAL: Duration = Duration::from_secs(3);
@@ -63,26 +64,41 @@ impl State {
     }
 }
 
-/// Separate from desktop control so normal input messages cannot enter the service stream.
+/// System-service control channel managing SAS queries/requests, console session lifecycle
+/// updates, and gated desktop control/input forwarding.
 #[derive(Clone)]
 pub(crate) struct SystemSasClient {
     started: Instant,
     state: Arc<Mutex<State>>,
+    console_status: Arc<RwLock<Option<ConsoleSessionStatus>>>,
     requests: mpsc::Sender<u64>,
 }
 
 impl SystemSasClient {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         session: TransportSession,
         mut send: impl AsyncWrite + Unpin + Send + 'static,
         mut receive: impl AsyncRead + Unpin + Send + 'static,
+        mut ctrl_rx: mpsc::Receiver<ControlMessage>,
+        displays: Arc<RwLock<Vec<DisplayInfo>>>,
+        frames: Arc<FrameBufferSlot>,
+        cursor_tx: watch::Sender<(bool, CursorShape)>,
+        telemetry: Arc<RwLock<SessionTelemetry>>,
         running: Arc<AtomicBool>,
         disconnected: Arc<RwLock<DisconnectKind>>,
+        supports_desktop_bridge: bool,
     ) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
+        let console_status: Arc<RwLock<Option<ConsoleSessionStatus>>> = Arc::new(RwLock::new(None));
         let started = Instant::now();
         let updates = state.clone();
+        let r_console = console_status.clone();
+        let w_console = console_status.clone();
+        let r_session = session.clone();
+        let r_telemetry = telemetry.clone();
         let (requests, mut rx) = mpsc::channel(1);
+
         tokio::spawn(async move {
             let read = async {
                 loop {
@@ -96,6 +112,27 @@ impl SystemSasClient {
                         }) => {
                             updates.lock().receive_reply(request_id, outcome);
                         }
+                        Ok(ControlMessage::ConsoleSessionUpdate(status)) => {
+                            let streaming = status.desktop_streaming;
+                            *r_console.write() = Some(status);
+                            if !streaming {
+                                // SECURITY: clear any stale decoded frame immediately when
+                                // transitioning to locked / pre-login / logged-off / UAC-blocked!
+                                frames.clear();
+                            }
+                        }
+                        Ok(ControlMessage::DisplayList(list)) => {
+                            *displays.write() = list;
+                        }
+                        Ok(ControlMessage::CursorUpdate { visible, shape }) => {
+                            let _ = cursor_tx.send((visible, shape));
+                        }
+                        Ok(ControlMessage::Pong { .. }) => {
+                            let metrics = r_session.metrics();
+                            let mut tel = r_telemetry.write();
+                            tel.rtt_ms = metrics.rtt_ms;
+                            tel.route = metrics.route;
+                        }
                         Ok(ControlMessage::Disconnect { reason }) => return Some(reason),
                         _ => return None,
                     }
@@ -104,6 +141,10 @@ impl SystemSasClient {
             let write = async {
                 let mut poll = interval(QUERY_INTERVAL);
                 poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut ping_tick = interval(Duration::from_secs(2));
+                ping_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut ping_seq: u64 = 1;
+
                 loop {
                     let message = tokio::select! {
                         _ = poll.tick() => {
@@ -111,6 +152,14 @@ impl SystemSasClient {
                                 continue;
                             }
                             ControlMessage::SystemSasQuery
+                        }
+                        _ = ping_tick.tick(), if supports_desktop_bridge => {
+                            let seq = ping_seq;
+                            ping_seq = ping_seq.wrapping_add(1);
+                            ControlMessage::Ping {
+                                seq,
+                                sent_at_us: started.elapsed().as_micros() as u64,
+                            }
                         }
                         request = rx.recv() => match request {
                             Some(request_id) => {
@@ -122,6 +171,36 @@ impl SystemSasClient {
                                 ControlMessage::SystemSasRequest { request_id }
                             }
                             None => return false,
+                        },
+                        Some(msg) = ctrl_rx.recv() => {
+                            match &msg {
+                                ControlMessage::Disconnect { .. } => {
+                                    let _ = timeout(
+                                        Duration::from_secs(1),
+                                        write_framed(&mut send, &msg, CONTROL_LIMIT),
+                                    ).await;
+                                    return false;
+                                }
+                                ControlMessage::Input(_) => {
+                                    let allowed = w_console
+                                        .read()
+                                        .as_ref()
+                                        .is_some_and(|s| s.desktop_streaming && s.input_allowed);
+                                    if !allowed {
+                                        continue;
+                                    }
+                                }
+                                ControlMessage::SelectDisplay { .. }
+                                | ControlMessage::ViewportUpdate { .. }
+                                | ControlMessage::VideoConfigUpdate { .. }
+                                | ControlMessage::RequestKeyFrame { .. } => {
+                                    if !supports_desktop_bridge {
+                                        continue;
+                                    }
+                                }
+                                _ => continue,
+                            }
+                            msg
                         }
                     };
                     if !matches!(
@@ -156,12 +235,14 @@ impl SystemSasClient {
             } else {
                 mark_network_lost(&disconnected);
             }
+            frames.clear();
             running.store(false, Ordering::Relaxed);
             session.close("system service control stream ended");
         });
         Self {
             started,
             state,
+            console_status,
             requests,
         }
     }
@@ -176,6 +257,14 @@ impl SystemSasClient {
             availability,
             feedback: state.feedback,
         }
+    }
+
+    pub(crate) fn console_status(&self) -> Option<ConsoleSessionStatus> {
+        self.console_status.read().clone()
+    }
+
+    pub(crate) fn console_status_slot(&self) -> Arc<RwLock<Option<ConsoleSessionStatus>>> {
+        self.console_status.clone()
     }
 
     pub(crate) fn request(&self) {
