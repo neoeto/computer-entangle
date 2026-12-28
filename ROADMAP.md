@@ -177,9 +177,9 @@
 
 ### 4.4 120Hz 高刷档位 & HDR 自动色调映射
 - **优先级**：`P1` ｜ **涉及模块**：`entangle-media`、`entangle-core`、`entangle-app`
-- **当前基线**：底层采集已支持 120fps，但 `host.rs` / `abr.rs` 上限锁定在 60fps；Windows 开启 HDR 时远程画面存在发灰/过曝问题。
+- **当前基线**：底层已实现 `HighRefresh`（60→90→120fps）与局域网协商，但 `on_local_subnet()` 仅放行 RFC 1918 私网（未覆盖 Tailscale `100.64.0.0/10` 与低延迟公网 P2P）；Windows 开启 HDR 时远程画面存在发灰/过曝问题。
 - **开发任务**：
-  - [ ] 放开局域网与超清档 90/120fps 帧率上限，动态匹配主控高刷屏（ProMotion / 120Hz+）。
+  - [ ] 放宽 90/120fps 准入策略，支持 Tailscale（`100.64.0.0/10`）与低延迟 `WanP2pDirect`（详见下方 Phase 6.1 P0.2）。
   - [ ] 在采集或 `nv12.wgsl` 渲染管线中补齐 HDR10/scRGB → SDR 色调映射（Tone Mapping），防止 HDR 被控端画面偏色。
 
 ### 4.5 安全权限细粒度控制、断开自动锁屏与审计日志
@@ -251,6 +251,42 @@
 
 ---
 
+## Phase 6（`v0.7+`）：传输效率、帧率与零拷贝深度优化
+
+> 基于代码审计梳理的真实热路径瓶颈，按投入产出比（P0 → P3）分批落地。音视频码流本身已由 H.265/H.264/Opus 压缩，**不对编码后码流或 QUIC 加密包再套通用压缩**。
+
+### 6.1 P0：低成本高收益修复（编码复用 / 高刷解锁 / 发送策略 / QUIC 调优）
+- **优先级**：`P0` ｜ **涉及模块**：`entangle-media`、`entangle-transport`、`entangle-core`
+- **开发任务**：
+  - [ ] **`VideoToolboxEncoder` 缓冲复用与动态码率上限**：引入 `CVPixelBufferPool` 消除每帧 `CVPixelBufferCreate` 开销；`set_bitrate_kbps()` 同步更新 `DataRateLimits`（保持 1.5× 峰值比例）；配置 `PrioritizeEncodingSpeedOverQuality` / `MaxFrameDelayCount = 0` 并评估异步回调替代 `VTCompressionSessionCompleteFrames` 强行同步排空。
+  - [ ] **放宽 `HighRefresh`（90/120fps）准入策略**：在 `on_local_subnet()` / `is_fast_direct_peer()` 中识别 Tailscale 等 CGNAT 网段（`100.64.0.0/10`），并允许低 RTT 无丢包的 `WanP2pDirect` 动态进入 90/120fps 阶梯；遥测 UI 区分展示 `Tailscale/VPN` / `直连高刷`。
+  - [ ] **发送队列掉帧追赶策略**：优化 `host.rs` 中 `vid_tx` 满时 `blocking_send()` 导致阻塞堆积旧帧的问题，网络抖动时主动丢弃陈旧非关键帧并置位 `force_keyframe`；补充 `queue_drop_count` 与 `capture_to_send_ms` trace 指标。
+  - [ ] **QUIC 窗口与拥塞控制评估**：显式调大 `stream_receive_window` / `receive_window` / `send_window`；对 `quinn::congestion::BbrConfig` 与默认 CUBIC 进行弱网（1%–3% 丢包、40ms RTT）A/B 对比；评估为 `MagicUdpSocket` 引入 UDP 批量收发（GSO/GRO）。
+
+### 6.2 P1：公网直连率、WSS 中继聚合与无损帧提速
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-transport`、`server/cloudflare-signaling`、`entangle-media`
+- **开发任务**：
+  - [ ] **NAT 打洞增强（IPv6 + 持续保活重探）**：`gather_candidates()` 补充全球单播 IPv6 Host 候选；多 STUN 服务器并发择优；会话处于 `WanRelayed` 时保留每 15–30s 的低频重打洞探测以自动升级回 P2P 直连。
+  - [ ] **WSS 中继帧聚合与零拷贝收包**：在 `relay_rx` 循环内将同时间片积压的多个 QUIC UDP 包按 `[len:u16][pkt]...` 聚合进单条 WS Binary 帧（保留单包兼容标志）；接收侧消除 `data.to_vec()` 冗余拷贝，并在拥塞时优先保活控制流与关键帧。
+  - [ ] **无损 4:4:4 静止帧升级 LZ4 / Zstd + 脏矩形**：在 `lossless.rs` 引入 `lz4_flex` 或 `zstd` 替代 `flate2` zlib（保留 `EL44` 向后兼容魔数），配合 `rayon` 分带并行滤波；进阶支持小幅变化区域脏矩形增量更新。
+
+### 6.3 P2：采集到编码与渲染的全链路零拷贝
+- **优先级**：`P1` ｜ **涉及模块**：`entangle-media`、`entangle-app`
+- **开发任务**：
+  - [ ] **macOS 零拷贝管线**：直接从 `ScreenCaptureKit` 接收 `IOSurface`-backed `CVPixelBuffer`（NV12 / BGRA），用 `VTPixelTransferSession` 在硬件内完成缩放/色彩转换后直投 `VTCompressionSessionEncodeFrame`，绕过 CPU RGBA 与 `rgba_to_nv12()`。
+  - [ ] **Windows 零拷贝管线**：通过 D3D11 Video Processor 在显存内完成 HDR→SDR / 缩放 / RGBA→NV12，使用 `MFCreateDXGISurfaceBuffer` 零拷贝送入硬件 MFT 编码器。
+  - [ ] **接收端解码→渲染零拷贝**：探索 macOS `IOSurface` / Metal 外部纹理与 Windows D3D11 Shared Texture 与 `wgpu` 互操作，消除解码后逐行拷回 CPU 再上传纹理。
+
+### 6.4 P3：架构级传输演进（中长期）
+- **优先级**：`P2` ｜ **涉及模块**：新增 `entangle-relay`、`entangle-core`、`web-client/`、`entangle-files`
+- **开发任务**：
+  - [ ] **自建就近 UDP 中继（替代 TCP/WSS Relay）**：提供可自部署的轻量化单二进制 `entangle-relay`，纯 UDP 转发加密 QUIC 数据包，彻底消除 TCP 队头阻塞与 Cloudflare DO 单条 960 KiB 消息限制，支持多地域测速选路。
+  - [ ] **浏览器端引入 WebRTC / WebTransport（UDP）**：替代 `web_bridge.rs` 的 WSS 传输，降低浏览器端丢包卡顿与分片重组延迟。
+  - [ ] **硬件 AV1 编码协商**：适配 M3 / RTX 40+ / Arc / RX 7000+，同等主观清晰度下较 H.265 节省约 20%–35% 码率。
+  - [ ] **文件传输可选 Zstd 流式压缩**：仅针对 `BiStreamKind::FileTransfer` 中的未压缩文本/源码类文件与大文本剪贴板按需压缩，跳过 `.zip`/`.png`/`.mp4` 等已压缩格式。
+
+---
+
 ## 推荐推进顺序
 
 ```mermaid
@@ -263,6 +299,7 @@ flowchart LR
     P4D --> P5B["5.2 独享虚拟屏/Windows IDD + 5.3 全景多屏"]
     P5A --> P5C["5.4 相对鼠标 + 5.5 双向语音/批注 + 5.6 Linux"]
     P5B --> P5C
+    P5C --> P6["Phase 6: 传输效率/帧率/零拷贝 (6.1 P0 → 6.4 P3)"]
 ```
 
 > **建议排期原则**：每个子特性拆分为独立提交/分支，优先保证 `cargo test --workspace` 与前端测试全部通过，且 macOS（`arm64` + `x86_64`）/ Windows 双平台编译零警告。
