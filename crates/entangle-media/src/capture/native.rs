@@ -7,6 +7,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use entangle_proto::DisplayInfo;
+#[cfg(target_os = "windows")]
+use xcap::DynamicRange;
 use xcap::Monitor;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use xcap::{FrameBufferPool, FrameReceiver, VideoRecorder, VideoRecorderOptions};
