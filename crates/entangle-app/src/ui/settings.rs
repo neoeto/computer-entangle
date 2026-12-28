@@ -150,6 +150,13 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 p,
             ),
             toggle_row(
+                "允许主控端创建独享虚拟屏 (macOS)",
+                "允许主控端在已有物理显示器时按视口分辨率/HiDPI 创建独立虚拟屏（不打乱物理屏窗口，断开自动销毁）",
+                app.config.allow_virtual_display,
+                Message::SettingToggleAllowVirtualDisplay,
+                p,
+            ),
+            toggle_row(
                 "开启局域网 Web 直连（浏览器免安装访问）",
                 "在本机启动内置 HTTPS/WSS 服务（默认端口 29481），同局域网浏览器打开即可端到端加密直连，无需公网中继",
                 app.config.lan_web_enabled,
@@ -262,6 +269,13 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 "自动同步两端文本、PNG 图片与复制的文件/文件夹（支持 Cmd+C / Ctrl+V 直接粘贴，BLAKE3 校验）",
                 app.config.clipboard_sync_enabled,
                 Message::SettingToggleDefaultClipboard,
+                p,
+            ),
+            toggle_row(
+                "连接 macOS 主机时默认开启独享虚拟屏",
+                "作为主控连接支持独享虚拟屏的 macOS 主机时，自动创建匹配本机视口与 HiDPI 的独立虚拟屏",
+                app.config.prefer_exclusive_virtual_display,
+                Message::SettingTogglePreferExclusiveVirtualDisplay,
                 p,
             ),
         ]

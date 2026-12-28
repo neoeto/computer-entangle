@@ -19,7 +19,7 @@ use entangle_input::{
 use entangle_media::{
     AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError,
     NativeScreenCapturer, NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
-    VirtualDisplayGuard, abr::HighRefresh, codec::lossless::LosslessRgbaEncoder,
+    VirtualDisplayGuard, VirtualDisplaySpec, abr::HighRefresh, codec::lossless::LosslessRgbaEncoder,
     codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims, create_video_encoder,
     frame_fingerprint, scale_rgba_cow, supported_video_codecs,
 };
@@ -833,7 +833,32 @@ async fn handle_incoming_session(
         }];
         displays_changed_post_auth = true;
     }
-    let virtual_display_slot = Arc::new(parking_lot::Mutex::new(initial_virtual_display));
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum VirtualDisplayOrigin {
+        HeadlessAuto,
+        ExclusiveRequested,
+    }
+
+    struct ManagedVirtualDisplay {
+        guard: VirtualDisplayGuard,
+        origin: VirtualDisplayOrigin,
+        previous_display_id: Option<u32>,
+    }
+
+    enum VirtualDisplayCommand {
+        Enable(VirtualDisplaySpec),
+        Disable,
+    }
+
+    let initial_vdisp_id = initial_virtual_display.as_ref().map(|g| g.display_id());
+    let virtual_display_slot = Arc::new(parking_lot::Mutex::new(initial_virtual_display.map(
+        |guard| ManagedVirtualDisplay {
+            guard,
+            origin: VirtualDisplayOrigin::HeadlessAuto,
+            previous_display_id: None,
+        },
+    )));
+    let (vdisp_cmd_tx, mut vdisp_cmd_rx) = mpsc::unbounded_channel::<VirtualDisplayCommand>();
 
     // Shared streaming parameters updated dynamically by control commands & ABR
     #[derive(Debug, Clone, Copy)]
@@ -875,10 +900,20 @@ async fn handle_incoming_session(
     let display_mode_mgr = Arc::new(parking_lot::Mutex::new(DisplayModeManager::new()));
     let running = Arc::new(AtomicBool::new(true));
 
-    // Control outbound channel (for Pong, ClipboardSync, DisplayList)
+    // Control outbound channel (for Pong, ClipboardSync, DisplayList, VirtualDisplayState)
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
     if displays_changed_post_auth {
         let _ = ctrl_out_tx.try_send(ControlMessage::DisplayList(displays.clone()));
+    }
+    if supports_v3 {
+        let vdisp_supported =
+            capturer.supports_virtual_display() && state.config.read().allow_virtual_display;
+        let _ = ctrl_out_tx.try_send(ControlMessage::VirtualDisplayState {
+            supported: vdisp_supported,
+            active: initial_vdisp_id.is_some(),
+            display_id: initial_vdisp_id,
+            reason: None,
+        });
     }
     let ctrl_writer = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
@@ -983,6 +1018,7 @@ async fn handle_incoming_session(
     let vid_chroma_slot = chroma_mode_slot.clone();
     let vid_mode_mgr = display_mode_mgr.clone();
     let vid_virtual_display = virtual_display_slot.clone();
+    let vid_state = state.clone();
 
     let video_task = tokio::task::spawn_blocking(move || {
         let mut frame_id: u64 = 1;
@@ -1008,6 +1044,7 @@ async fn handle_incoming_session(
         let mut streaming_supported = true;
 
         let mut last_applied_display_match: Option<(u32, u32, u32)> = None;
+        let mut last_applied_vdisp_spec: Option<(u32, u32, u32)> = None;
         let mut last_raw_frame: Option<(u32, u32, Vec<u8>)> = None;
         let mut last_activity_at = Instant::now();
         let mut last_fp: u64 = 0;
@@ -1025,6 +1062,228 @@ async fn handle_incoming_session(
 
         while vid_running.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
+
+            // Drain any pending exclusive virtual display enable/disable requests on this thread
+            // so `active_stream` is always torn down cleanly before creating/dropping the display.
+            let mut latest_vdisp_cmd = None;
+            while let Ok(cmd) = vdisp_cmd_rx.try_recv() {
+                latest_vdisp_cmd = Some(cmd);
+            }
+            if let Some(cmd) = latest_vdisp_cmd {
+                let allow_vdisp = vid_state.config.read().allow_virtual_display;
+                let supported_now = vid_capturer.supports_virtual_display() && allow_vdisp;
+                match cmd {
+                    VirtualDisplayCommand::Enable(spec) => {
+                        if !supported_now {
+                            let _ = vid_ctrl_tx.try_send(ControlMessage::VirtualDisplayState {
+                                supported: false,
+                                active: false,
+                                display_id: None,
+                                reason: Some("被控端未开启或暂不支持主动独享虚拟屏".into()),
+                            });
+                        } else {
+                            // Never disturb physical display modes when activating exclusive virtual display.
+                            if last_applied_display_match.take().is_some() {
+                                vid_mode_mgr.lock().restore_all();
+                            }
+                            recycle_saved(&active_stream, &mut last_raw_frame);
+                            active_stream = None;
+
+                            let existing_vdisp_id = {
+                                let mut slot = vid_virtual_display.lock();
+                                if let Some(managed) = slot.as_mut() {
+                                    managed.origin = VirtualDisplayOrigin::ExclusiveRequested;
+                                    let _ = managed.guard.reconfigure(spec);
+                                    Some(managed.guard.display_id())
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some(v_id) = existing_vdisp_id {
+                                let mut updated = vid_capturer.list_displays().unwrap_or_default();
+                                if !updated.iter().any(|d| d.id == v_id) {
+                                    let p = vid_virtual_display
+                                        .lock()
+                                        .as_ref()
+                                        .map(|m| m.guard.params());
+                                    if let Some(p) = p {
+                                        updated.push(DisplayInfo {
+                                            id: v_id,
+                                            name: "Entangle Virtual Display".into(),
+                                            is_primary: updated.is_empty(),
+                                            origin_x: 0,
+                                            origin_y: 0,
+                                            width: p.pixel_width,
+                                            height: p.pixel_height,
+                                            scale_factor: if p.hidpi { 2.0 } else { 1.0 },
+                                        });
+                                    }
+                                }
+                                vid_display.store(v_id, Ordering::Relaxed);
+                                *vid_displays.write() = updated.clone();
+                                last_applied_vdisp_spec = Some((
+                                    spec.physical_width,
+                                    spec.physical_height,
+                                    spec.scale_factor.to_bits(),
+                                ));
+                                streaming_supported = true;
+                                vid_force_kf.store(true, Ordering::Relaxed);
+                                let _ = vid_ctrl_tx.try_send(ControlMessage::DisplayList(updated));
+                                let _ = vid_ctrl_tx.try_send(ControlMessage::VirtualDisplayState {
+                                    supported: true,
+                                    active: true,
+                                    display_id: Some(v_id),
+                                    reason: None,
+                                });
+                            } else {
+                                let prev_disp = Some(vid_display.load(Ordering::Relaxed));
+                                match vid_capturer.create_virtual_display_with_spec(spec) {
+                                    Ok(Some(guard)) => {
+                                        let v_id = guard.display_id();
+                                        let params = guard.params();
+                                        *vid_virtual_display.lock() = Some(ManagedVirtualDisplay {
+                                            guard,
+                                            origin: VirtualDisplayOrigin::ExclusiveRequested,
+                                            previous_display_id: prev_disp,
+                                        });
+                                        let mut updated =
+                                            vid_capturer.list_displays().unwrap_or_default();
+                                        if !updated.iter().any(|d| d.id == v_id) {
+                                            updated.push(DisplayInfo {
+                                                id: v_id,
+                                                name: "Entangle Virtual Display".into(),
+                                                is_primary: updated.is_empty(),
+                                                origin_x: 0,
+                                                origin_y: 0,
+                                                width: params.pixel_width,
+                                                height: params.pixel_height,
+                                                scale_factor: if params.hidpi { 2.0 } else { 1.0 },
+                                            });
+                                        }
+                                        vid_display.store(v_id, Ordering::Relaxed);
+                                        *vid_displays.write() = updated.clone();
+                                        last_applied_vdisp_spec = Some((
+                                            spec.physical_width,
+                                            spec.physical_height,
+                                            spec.scale_factor.to_bits(),
+                                        ));
+                                        streaming_supported = true;
+                                        vid_force_kf.store(true, Ordering::Relaxed);
+                                        let _ = vid_ctrl_tx
+                                            .try_send(ControlMessage::DisplayList(updated));
+                                        let _ = vid_ctrl_tx.try_send(
+                                            ControlMessage::VirtualDisplayState {
+                                                supported: true,
+                                                active: true,
+                                                display_id: Some(v_id),
+                                                reason: None,
+                                            },
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        let _ = vid_ctrl_tx.try_send(
+                                            ControlMessage::VirtualDisplayState {
+                                                supported: false,
+                                                active: false,
+                                                display_id: None,
+                                                reason: Some("当前系统暂不支持主动独享虚拟屏".into()),
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("exclusive virtual display creation failed: {e}");
+                                        let _ = vid_ctrl_tx.try_send(
+                                            ControlMessage::VirtualDisplayState {
+                                                supported: true,
+                                                active: false,
+                                                display_id: None,
+                                                reason: Some(format!("创建独享虚拟屏失败: {e}")),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    VirtualDisplayCommand::Disable => {
+                        let current_vdisp = vid_virtual_display
+                            .lock()
+                            .as_ref()
+                            .map(|m| (m.guard.display_id(), m.previous_display_id));
+                        if let Some((v_id, prev_disp)) = current_vdisp {
+                            let all_now = vid_capturer.list_displays().unwrap_or_default();
+                            let physical_others: Vec<DisplayInfo> =
+                                all_now.into_iter().filter(|d| d.id != v_id).collect();
+                            if physical_others.is_empty() {
+                                let _ = vid_ctrl_tx.try_send(ControlMessage::VirtualDisplayState {
+                                    supported: supported_now,
+                                    active: true,
+                                    display_id: Some(v_id),
+                                    reason: Some(
+                                        "当前被控机无物理显示器，无法关闭唯一虚拟屏".into(),
+                                    ),
+                                });
+                            } else {
+                                // Stop capture stream first so ScreenCaptureKit releases the virtual display cleanly.
+                                recycle_saved(&active_stream, &mut last_raw_frame);
+                                active_stream = None;
+
+                                let fallback_id = prev_disp
+                                    .filter(|id| physical_others.iter().any(|d| d.id == *id))
+                                    .or_else(|| {
+                                        physical_others
+                                            .iter()
+                                            .find(|d| d.is_primary)
+                                            .map(|d| d.id)
+                                    })
+                                    .or_else(|| physical_others.first().map(|d| d.id))
+                                    .unwrap_or(1);
+
+                                vid_display.store(fallback_id, Ordering::Relaxed);
+                                last_applied_vdisp_spec = None;
+                                // Drop guard to tear down the virtual display on WindowServer.
+                                vid_virtual_display.lock().take();
+
+                                // Poll briefly until WindowServer removes the virtual display from active list.
+                                let wait_until = Instant::now() + Duration::from_millis(400);
+                                let mut refreshed =
+                                    vid_capturer.list_displays().unwrap_or_else(|_| physical_others.clone());
+                                while refreshed.iter().any(|d| d.id == v_id)
+                                    && Instant::now() < wait_until
+                                {
+                                    std::thread::sleep(Duration::from_millis(35));
+                                    if let Ok(list) = vid_capturer.list_displays() {
+                                        refreshed = list;
+                                    }
+                                }
+                                refreshed.retain(|d| d.id != v_id);
+                                if refreshed.is_empty() {
+                                    refreshed = physical_others;
+                                }
+                                *vid_displays.write() = refreshed.clone();
+                                streaming_supported = true;
+                                vid_force_kf.store(true, Ordering::Relaxed);
+                                let _ = vid_ctrl_tx.try_send(ControlMessage::DisplayList(refreshed));
+                                let _ = vid_ctrl_tx.try_send(ControlMessage::VirtualDisplayState {
+                                    supported: supported_now,
+                                    active: false,
+                                    display_id: None,
+                                    reason: None,
+                                });
+                            }
+                        } else {
+                            let _ = vid_ctrl_tx.try_send(ControlMessage::VirtualDisplayState {
+                                supported: supported_now,
+                                active: false,
+                                display_id: None,
+                                reason: None,
+                            });
+                        }
+                    }
+                }
+            }
+
             let display_id = vid_display.load(Ordering::Relaxed);
             let quality = *vid_quality_slot.read();
             let want_codec = *vid_codec_slot.read();
@@ -1151,8 +1410,59 @@ async fn handle_incoming_session(
                 reported_fps = fps;
             }
 
-            // Optional host OS display resolution matching (debounced 400ms to avoid resize flicker)
-            if vp.adapt_mode == ResolutionAdaptMode::MatchDisplay {
+            let active_virtual_info = vid_virtual_display
+                .lock()
+                .as_ref()
+                .map(|m| (m.guard.display_id(), m.origin));
+            let viewing_virtual_display =
+                active_virtual_info.is_some_and(|(v_id, _)| v_id == display_id);
+            let should_auto_reconfigure_virtual = active_virtual_info.is_some_and(|(v_id, orig)| {
+                v_id == display_id
+                    && (orig == VirtualDisplayOrigin::ExclusiveRequested
+                        || vp.adapt_mode == ResolutionAdaptMode::MatchDisplay)
+            });
+
+            // Live in-place resolution & HiDPI adaptation for the active virtual display (debounced 400ms).
+            // Preserves the same display_id so windows on the virtual screen are never displaced.
+            if should_auto_reconfigure_virtual {
+                let settled = vp
+                    .updated_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(400));
+                if settled && vp.physical_width >= 640 && vp.physical_height >= 400 {
+                    let spec_key = (
+                        vp.physical_width,
+                        vp.physical_height,
+                        vp.scale_factor.to_bits(),
+                    );
+                    if last_applied_vdisp_spec != Some(spec_key) {
+                        let spec = VirtualDisplaySpec::new(
+                            vp.physical_width,
+                            vp.physical_height,
+                            vp.scale_factor,
+                        );
+                        recycle_saved(&active_stream, &mut last_raw_frame);
+                        active_stream = None;
+                        let reconfigured = vid_virtual_display
+                            .lock()
+                            .as_mut()
+                            .and_then(|m| m.guard.reconfigure(spec).ok())
+                            .unwrap_or(false);
+                        last_applied_vdisp_spec = Some(spec_key);
+                        if reconfigured {
+                            if let Ok(updated_displays) = vid_capturer.list_displays() {
+                                *vid_displays.write() = updated_displays.clone();
+                                let _ = vid_ctrl_tx
+                                    .try_send(ControlMessage::DisplayList(updated_displays));
+                            }
+                            vid_force_kf.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+
+            // Optional host OS physical display resolution matching (debounced 400ms).
+            // Skipped when viewing a virtual display so physical monitors are never disturbed.
+            if !viewing_virtual_display && vp.adapt_mode == ResolutionAdaptMode::MatchDisplay {
                 let settled = vp
                     .updated_at
                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(400));
@@ -1224,7 +1534,11 @@ async fn handle_incoming_session(
                                 tracing::info!(
                                     "last monitor unplugged mid-session: auto-created virtual display (id={v_id})"
                                 );
-                                *vid_virtual_display.lock() = Some(guard);
+                                *vid_virtual_display.lock() = Some(ManagedVirtualDisplay {
+                                    guard,
+                                    origin: VirtualDisplayOrigin::HeadlessAuto,
+                                    previous_display_id: None,
+                                });
                                 current_displays = vid_capturer.list_displays().unwrap_or_default();
                                 if current_displays.is_empty() {
                                     current_displays = vec![DisplayInfo {
@@ -1776,6 +2090,20 @@ async fn handle_incoming_session(
                     updated_at: Some(Instant::now()),
                 };
                 force_keyframe.store(true, Ordering::Relaxed);
+            }
+            ControlMessage::SetExclusiveVirtualDisplay {
+                enabled,
+                physical_width,
+                physical_height,
+                scale_factor,
+            } if supports_v3 => {
+                if enabled {
+                    let spec =
+                        VirtualDisplaySpec::new(physical_width, physical_height, scale_factor);
+                    let _ = vdisp_cmd_tx.send(VirtualDisplayCommand::Enable(spec));
+                } else {
+                    let _ = vdisp_cmd_tx.send(VirtualDisplayCommand::Disable);
+                }
             }
             ControlMessage::ChromaModeUpdate { mode } => {
                 *chroma_mode_slot.write() = mode;

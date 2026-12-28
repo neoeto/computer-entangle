@@ -341,7 +341,12 @@ pub fn view_session<'a>(
 
         // Group 1: Display & Video quality popover trigger
         let display_open = active_menu == Some(SessionToolbarMenu::Display);
-        let display_label = if displays.len() > 1 && win_w >= 820.0 {
+        let vdisp_status = state.handle.virtual_display_status();
+        let viewing_vdisp =
+            vdisp_status.active && vdisp_status.display_id == Some(state.active_display_id);
+        let display_label = if viewing_vdisp && win_w >= 820.0 {
+            "画面·虚拟屏".to_string()
+        } else if displays.len() > 1 && win_w >= 820.0 {
             format!("画面·屏{}", active_display_idx + 1)
         } else {
             "画面".to_string()
@@ -351,11 +356,11 @@ pub fn view_session<'a>(
                 icons::MONITOR,
                 display_label,
                 display_open,
-                display_open,
+                display_open || viewing_vdisp,
                 Message::SessionToggleToolbarMenu(window_id, SessionToolbarMenu::Display),
                 p,
             ),
-            "显示器切换、画质档位、视图缩放、分辨率适配、锐化与色度",
+            "显示器切换、独享虚拟屏、画质档位、视图缩放、分辨率适配、锐化与色度",
             p,
         ));
 
@@ -939,6 +944,7 @@ fn view_display_popover<'a>(
             );
         }
 
+        let vdisp_status = state.handle.virtual_display_status();
         let mut disp_rows = Column::new().spacing(6);
         for chunk in displays.chunks(2) {
             let mut r = Row::new().spacing(6);
@@ -948,8 +954,20 @@ fn view_display_popover<'a>(
                     .position(|d| d.id == disp.id)
                     .unwrap_or(0);
                 let is_selected = disp.id == state.active_display_id;
+                let is_virtual = vdisp_status.active && vdisp_status.display_id == Some(disp.id);
                 let primary_tag = if disp.is_primary { " 主" } else { "" };
-                let label = if disp.width > 0 && disp.height > 0 {
+                let label = if is_virtual {
+                    let scale_tag = if disp.scale_factor >= 1.5 {
+                        " HiDPI"
+                    } else {
+                        ""
+                    };
+                    if disp.width > 0 && disp.height > 0 {
+                        format!("虚拟屏 · {}×{}{scale_tag}", disp.width, disp.height)
+                    } else {
+                        "虚拟屏".to_string()
+                    }
+                } else if disp.width > 0 && disp.height > 0 {
                     format!("屏{}{primary_tag} · {}×{}", idx + 1, disp.width, disp.height)
                 } else {
                     format!("屏{}{primary_tag}", idx + 1)
@@ -972,6 +990,46 @@ fn view_display_popover<'a>(
                 );
             }
             disp_rows = disp_rows.push(r);
+        }
+
+        if !state.is_secondary_display_window && vdisp_status.supported {
+            let vdisp_active = vdisp_status.active;
+            let subtitle = if vdisp_active {
+                "已按主控视口动态匹配分辨率与 HiDPI（断开自动销毁）"
+            } else {
+                "按主控视口分辨率/HiDPI 创建独立虚拟屏，不打乱物理屏窗口"
+            };
+            disp_rows = disp_rows.push(
+                button(
+                    row![
+                        icons::icon(
+                            icons::SPARKLES,
+                            14.0,
+                            if vdisp_active {
+                                p.accent_cyan
+                            } else {
+                                p.text_secondary
+                            },
+                        ),
+                        column![
+                            text("主动独享虚拟屏 (macOS)")
+                                .size(12)
+                                .font(theme::FONT_SEMIBOLD)
+                                .color(p.text_primary),
+                            text(subtitle).size(10.5).color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        state_badge(vdisp_active, p.accent_cyan),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(theme::popover_toggle_card(vdisp_active, p.accent_cyan))
+                .on_press(Message::SessionToggleExclusiveVirtualDisplay(window_id)),
+            );
         }
 
         if displays.len() > 1

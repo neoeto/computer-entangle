@@ -178,6 +178,10 @@ pub struct SessionWindowState {
     pub suppressed_keys: HashSet<CanonicalKey>,
     pub view_only: bool,
     pub privacy_mode: bool,
+    pub exclusive_virtual_display: bool,
+    pub auto_virtual_display_sent: bool,
+    pub known_virtual_display_id: Option<u32>,
+    pub has_window_geometry: bool,
     pub is_secondary_display_window: bool,
     pub recording_started_at: Option<Instant>,
     pub session_notice: Option<String>,
@@ -191,10 +195,7 @@ pub struct SessionWindowState {
 }
 
 impl SessionWindowState {
-    fn sync_viewport_to_host(&self) {
-        if self.is_secondary_display_window {
-            return;
-        }
+    fn canvas_physical_viewport(&self) -> (u32, u32, f32) {
         let sf = self.scale_factor.max(0.5);
         let canvas_h = if self.toolbar_visible {
             (self.logical_size.height - TOOLBAR_LOGICAL_HEIGHT).max(200.0)
@@ -206,8 +207,16 @@ impl SessionWindowState {
         } else {
             canvas_h
         };
-        let phys_w = ((self.logical_size.width * sf).round() as u32 & !1).max(320);
-        let phys_h = ((canvas_h * sf).round() as u32 & !1).max(200);
+        let phys_w = ((self.logical_size.width * sf).round() as u32 & !1).max(640);
+        let phys_h = ((canvas_h * sf).round() as u32 & !1).max(400);
+        (phys_w, phys_h, sf)
+    }
+
+    fn sync_viewport_to_host(&self) {
+        if self.is_secondary_display_window {
+            return;
+        }
+        let (phys_w, phys_h, sf) = self.canvas_physical_viewport();
         self.handle
             .update_viewport(phys_w, phys_h, sf, self.adapt_mode);
     }
@@ -222,6 +231,11 @@ impl SessionWindowState {
         self.handle.set_clipboard_enabled(self.clipboard_enabled);
         if self.privacy_mode {
             self.handle.set_privacy_mode(true, true);
+        }
+        if self.exclusive_virtual_display && !self.is_secondary_display_window {
+            let (phys_w, phys_h, sf) = self.canvas_physical_viewport();
+            self.handle
+                .set_exclusive_virtual_display(true, phys_w, phys_h, sf);
         }
     }
 
@@ -689,6 +703,10 @@ impl EntangleApp {
                         suppressed_keys: HashSet::new(),
                         view_only: false,
                         privacy_mode: false,
+                        exclusive_virtual_display: false,
+                        auto_virtual_display_sent: false,
+                        known_virtual_display_id: None,
+                        has_window_geometry: false,
                         is_secondary_display_window: is_secondary,
                         recording_started_at: None,
                         session_notice: None,
@@ -733,6 +751,7 @@ impl EntangleApp {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) {
                     if let Some(sz) = size {
                         s.logical_size = sz;
+                        s.has_window_geometry = true;
                     }
                     if let Some(sf) = scale_factor {
                         s.scale_factor = sf.max(0.5);
@@ -1249,6 +1268,46 @@ impl EntangleApp {
                         if let Some(cb_msg) = s.handle.take_clipboard_notice() {
                             s.set_notice(cb_msg);
                         }
+                        if let Some(vdisp_msg) = s.handle.take_virtual_display_notice() {
+                            s.set_notice(vdisp_msg);
+                        }
+                        if !s.is_secondary_display_window {
+                            let vdisp = s.handle.virtual_display_status();
+                            if vdisp.active {
+                                s.exclusive_virtual_display = true;
+                                if let Some(v_id) = vdisp.display_id
+                                    && s.known_virtual_display_id != Some(v_id)
+                                {
+                                    s.known_virtual_display_id = Some(v_id);
+                                    s.active_display_id = v_id;
+                                }
+                            } else {
+                                if let Some(old_v_id) = s.known_virtual_display_id.take() {
+                                    s.exclusive_virtual_display = false;
+                                    if s.active_display_id == old_v_id {
+                                        let displays = s.handle.displays();
+                                        if let Some(fallback) = displays
+                                            .iter()
+                                            .find(|d| d.is_primary)
+                                            .or_else(|| displays.first())
+                                        {
+                                            s.active_display_id = fallback.id;
+                                        }
+                                    }
+                                }
+                                // Auto-enable exclusive virtual display if user opted in via settings
+                                if self.config.prefer_exclusive_virtual_display
+                                    && vdisp.supported
+                                    && s.has_window_geometry
+                                    && !s.auto_virtual_display_sent
+                                {
+                                    s.auto_virtual_display_sent = true;
+                                    let (phys_w, phys_h, sf) = s.canvas_physical_viewport();
+                                    s.handle
+                                        .set_exclusive_virtual_display(true, phys_w, phys_h, sf);
+                                }
+                            }
+                        }
                         if let Some(frame) = s.handle.latest_frame_for_display(s.active_display_id)
                         {
                             s.last_frame_id = frame.frame_id;
@@ -1595,6 +1654,30 @@ impl EntangleApp {
                     window_id,
                     session_key,
                 })
+            }
+            Message::SessionToggleExclusiveVirtualDisplay(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
+                    let vdisp = s.handle.virtual_display_status();
+                    if !vdisp.supported {
+                        s.set_notice("当前被控端未开启或不支持主动独享虚拟屏");
+                        return Task::none();
+                    }
+                    let want_enable = !vdisp.active;
+                    let (phys_w, phys_h, sf) = s.canvas_physical_viewport();
+                    s.exclusive_virtual_display = want_enable;
+                    s.handle
+                        .set_exclusive_virtual_display(want_enable, phys_w, phys_h, sf);
+                    if want_enable {
+                        s.set_notice(format!(
+                            "正在创建 macOS 独享虚拟屏 ({phys_w}×{phys_h} @ {:.0}x)...",
+                            if sf >= 1.5 { 2.0 } else { 1.0 }
+                        ));
+                    } else {
+                        s.set_notice("正在关闭独享虚拟屏并切回物理显示器...");
+                    }
+                }
+                Task::none()
             }
             Message::SessionSetQuality(win_id, quality) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
@@ -3017,6 +3100,16 @@ impl EntangleApp {
             }
             Message::SettingToggleAllowRemoteTerminal(v) => {
                 self.config.allow_remote_terminal = v;
+                self.persist_config();
+                Task::none()
+            }
+            Message::SettingToggleAllowVirtualDisplay(v) => {
+                self.config.allow_virtual_display = v;
+                self.persist_config();
+                Task::none()
+            }
+            Message::SettingTogglePreferExclusiveVirtualDisplay(v) => {
+                self.config.prefer_exclusive_virtual_display = v;
                 self.persist_config();
                 Task::none()
             }

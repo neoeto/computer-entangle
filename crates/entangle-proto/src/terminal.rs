@@ -95,6 +95,18 @@ mod tests {
                 supports_headless: true,
                 supports_terminal: false,
             },
+            ControlMessage::VirtualDisplayState {
+                supported: true,
+                active: true,
+                display_id: Some(77),
+                reason: None,
+            },
+            ControlMessage::SetExclusiveVirtualDisplay {
+                enabled: true,
+                physical_width: 2560,
+                physical_height: 1600,
+                scale_factor: 2.0,
+            },
         ] {
             let encoded = encode_framed(&msg, MAX_CONTROL_FRAME_BYTES).unwrap();
             let mut cur = std::io::Cursor::new(encoded);

@@ -132,6 +132,15 @@ pub enum DisconnectKind {
     NetworkLost,
 }
 
+/// Live status of the host's on-demand exclusive virtual display capability.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualDisplayStatus {
+    pub supported: bool,
+    pub active: bool,
+    pub display_id: Option<u32>,
+    pub last_reason: Option<String>,
+}
+
 /// Active Controller session handle owned by the Iced UI (or headless test client).
 #[derive(Clone)]
 pub struct ClientSessionHandle {
@@ -148,6 +157,8 @@ pub struct ClientSessionHandle {
     system_sas: Option<SystemSasClient>,
     supports_high_refresh: bool,
     supports_terminal: Arc<AtomicBool>,
+    virtual_display: Arc<RwLock<VirtualDisplayStatus>>,
+    virtual_display_notice: Arc<RwLock<Option<String>>>,
     viewer_refresh: Arc<AtomicU8>,
     active_display: Arc<AtomicU32>,
     frames: Arc<FrameBufferSlot>,
@@ -344,6 +355,8 @@ impl ClientSessionHandle {
                 system_sas: Some(system_sas),
                 supports_high_refresh: false,
                 supports_terminal: Arc::new(AtomicBool::new(false)),
+                virtual_display: Arc::default(),
+                virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
                 active_display: Arc::new(AtomicU32::new(0)),
                 frames: Arc::default(),
@@ -500,6 +513,8 @@ impl ClientSessionHandle {
                 system_sas: None,
                 supports_high_refresh: false,
                 supports_terminal,
+                virtual_display: Arc::default(),
+                virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
                 active_display: Arc::new(AtomicU32::new(0)),
                 frames,
@@ -517,6 +532,8 @@ impl ClientSessionHandle {
         }
 
         let supports_terminal = Arc::new(AtomicBool::new(supports_v3));
+        let virtual_display = Arc::new(RwLock::new(VirtualDisplayStatus::default()));
+        let virtual_display_notice: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let frames = Arc::new(FrameBufferSlot::new());
@@ -695,6 +712,9 @@ impl ClientSessionHandle {
         let r_displays = displays_arc.clone();
         let r_telemetry = telemetry.clone();
         let r_supports_term = supports_terminal.clone();
+        let r_vdisp = virtual_display.clone();
+        let r_vdisp_notice = virtual_display_notice.clone();
+        let r_active_display = active_display.clone();
         let r_cb = clipboard.clone();
         let r_cb_enabled = clipboard_enabled.clone();
         let r_cb_notice = clipboard_notice.clone();
@@ -827,6 +847,37 @@ impl ClientSessionHandle {
                         ..
                     } => {
                         r_supports_term.store(st, Ordering::Relaxed);
+                    }
+                    ControlMessage::VirtualDisplayState {
+                        supported,
+                        active,
+                        display_id,
+                        reason,
+                    } => {
+                        let prev = r_vdisp.read().clone();
+                        *r_vdisp.write() = VirtualDisplayStatus {
+                            supported,
+                            active,
+                            display_id,
+                            last_reason: reason.clone(),
+                        };
+                        if let Some(v_id) = display_id
+                            && active
+                            && prev.display_id != Some(v_id)
+                        {
+                            r_active_display.store(v_id, Ordering::Relaxed);
+                        }
+                        if let Some(msg) = reason {
+                            *r_vdisp_notice.write() = Some(msg);
+                        } else if active && !prev.active {
+                            *r_vdisp_notice.write() = Some(
+                                "已开启 macOS 独享虚拟屏（按视口分辨率/HiDPI 匹配，不打乱物理屏窗口）"
+                                    .into(),
+                            );
+                        } else if !active && prev.active {
+                            *r_vdisp_notice.write() =
+                                Some("已关闭独享虚拟屏并切回物理显示器".into());
+                        }
                     }
                     _ => {}
                 }
@@ -1105,6 +1156,8 @@ impl ClientSessionHandle {
             system_sas: None,
             supports_high_refresh,
             supports_terminal,
+            virtual_display,
+            virtual_display_notice,
             viewer_refresh,
             active_display,
             frames,
@@ -1135,6 +1188,33 @@ impl ClientSessionHandle {
 
     pub fn supports_terminal(&self) -> bool {
         !self.is_system_service_only() && self.supports_terminal.load(Ordering::Relaxed)
+    }
+
+    pub fn virtual_display_status(&self) -> VirtualDisplayStatus {
+        self.virtual_display.read().clone()
+    }
+
+    pub fn take_virtual_display_notice(&self) -> Option<String> {
+        self.virtual_display_notice.write().take()
+    }
+
+    pub fn set_exclusive_virtual_display(
+        &self,
+        enabled: bool,
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+    ) {
+        if !self.is_system_service_only() && !self.is_headless() {
+            let _ = self
+                .ctrl_tx
+                .try_send(ControlMessage::SetExclusiveVirtualDisplay {
+                    enabled,
+                    physical_width,
+                    physical_height,
+                    scale_factor,
+                });
+        }
     }
 
     pub async fn open_terminal(
@@ -1831,6 +1911,277 @@ mod tests {
             .expect("error timeout")
             .expect("error event");
         assert!(matches!(err_ev, TerminalEvent::Error(msg) if msg.contains("禁用")));
+
+        client.disconnect();
+    }
+
+    struct MockVirtualState {
+        display_id: u32,
+        active: bool,
+        params: entangle_media::VirtualDisplayParams,
+        create_calls: usize,
+        reconfigure_calls: usize,
+        drop_calls: usize,
+    }
+
+    struct MockVirtualBackend {
+        state: Arc<parking_lot::Mutex<MockVirtualState>>,
+    }
+
+    impl entangle_media::VirtualDisplayBackend for MockVirtualBackend {
+        fn display_id(&self) -> u32 {
+            self.state.lock().display_id
+        }
+
+        fn params(&self) -> entangle_media::VirtualDisplayParams {
+            self.state.lock().params
+        }
+
+        fn reconfigure(
+            &mut self,
+            spec: entangle_media::VirtualDisplaySpec,
+        ) -> Result<bool, entangle_media::MediaError> {
+            let next = entangle_media::compute_virtual_display_params(spec);
+            let mut st = self.state.lock();
+            if next.mode_width.abs_diff(st.params.mode_width) <= 4
+                && next.mode_height.abs_diff(st.params.mode_height) <= 4
+                && next.hidpi == st.params.hidpi
+            {
+                return Ok(false);
+            }
+            st.params = next;
+            st.reconfigure_calls += 1;
+            Ok(true)
+        }
+    }
+
+    impl Drop for MockVirtualBackend {
+        fn drop(&mut self) {
+            let mut st = self.state.lock();
+            st.active = false;
+            st.drop_calls += 1;
+        }
+    }
+
+    struct PhysicalPlusVirtualCapturer {
+        vstate: Arc<parking_lot::Mutex<MockVirtualState>>,
+    }
+
+    impl entangle_media::ScreenCapturer for PhysicalPlusVirtualCapturer {
+        fn list_displays(&self) -> Result<Vec<DisplayInfo>, entangle_media::MediaError> {
+            let mut list = vec![DisplayInfo {
+                id: 1,
+                name: "Physical Display".into(),
+                is_primary: true,
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            }];
+            let st = self.vstate.lock();
+            if st.active {
+                list.push(DisplayInfo {
+                    id: st.display_id,
+                    name: "Entangle Virtual Display".into(),
+                    is_primary: false,
+                    origin_x: 1920,
+                    origin_y: 0,
+                    width: st.params.pixel_width,
+                    height: st.params.pixel_height,
+                    scale_factor: if st.params.hidpi { 2.0 } else { 1.0 },
+                });
+            }
+            Ok(list)
+        }
+
+        fn capture_frame(
+            &self,
+            display_id: u32,
+            pts_us: u64,
+        ) -> Result<entangle_media::CapturedFrame, entangle_media::MediaError> {
+            let (w, h) = {
+                let st = self.vstate.lock();
+                if st.active && display_id == st.display_id {
+                    (320, 200)
+                } else {
+                    (320, 180)
+                }
+            };
+            Ok(entangle_media::CapturedFrame {
+                display_id,
+                width: w,
+                height: h,
+                pts_us,
+                rgba: vec![96u8; (w * h * 4) as usize],
+            })
+        }
+
+        fn supports_virtual_display(&self) -> bool {
+            true
+        }
+
+        fn create_virtual_display_with_spec(
+            &self,
+            spec: entangle_media::VirtualDisplaySpec,
+        ) -> Result<Option<entangle_media::VirtualDisplayGuard>, entangle_media::MediaError> {
+            let params = entangle_media::compute_virtual_display_params(spec);
+            {
+                let mut st = self.vstate.lock();
+                st.active = true;
+                st.params = params;
+                st.create_calls += 1;
+            }
+            Ok(Some(entangle_media::VirtualDisplayGuard::from_backend(
+                Box::new(MockVirtualBackend {
+                    state: self.vstate.clone(),
+                }),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_virtual_display_creates_reconfigures_inplace_and_cleans_up() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.allow_virtual_display = true;
+        host_cfg.preferred_codec = VideoCodecKind::H264;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_transport = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_transport.local_addr();
+
+        let vstate = Arc::new(parking_lot::Mutex::new(MockVirtualState {
+            display_id: 99,
+            active: false,
+            params: entangle_media::compute_virtual_display_params(
+                entangle_media::VirtualDisplaySpec::default(),
+            ),
+            create_calls: 0,
+            reconfigure_calls: 0,
+            drop_calls: 0,
+        }));
+        let capturer = Arc::new(PhysicalPlusVirtualCapturer {
+            vstate: vstate.clone(),
+        });
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+        let pin = host.current_pin();
+
+        let client_id = DeviceIdentity::generate();
+        let client_transport = QuicTransport::bind_addr(
+            client_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let client = ClientSessionHandle::connect(
+            &client_transport,
+            &client_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: Some(pin),
+                request_trust: false,
+                device_name: "Retina MacBook".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Wait for initial capability announcement
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !client.virtual_display_status().supported {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("host should advertise virtual display support");
+        assert!(!client.virtual_display_status().active);
+
+        // 2. Enable exclusive virtual display at Retina 2560x1600 @ 2.0x
+        client.set_exclusive_virtual_display(true, 2560, 1600, 2.0);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !client.virtual_display_status().active {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("exclusive virtual display should activate");
+        assert_eq!(client.virtual_display_status().display_id, Some(99));
+        assert_eq!(vstate.lock().create_calls, 1);
+        assert!(
+            client
+                .displays()
+                .iter()
+                .any(|d| d.id == 99 && d.width == 2560 && d.height == 1600 && (d.scale_factor - 2.0).abs() < 0.01)
+        );
+
+        // 3. Resize controller viewport -> reconfigures IN-PLACE without recreating virtual display
+        client.update_viewport(3024, 1964, 2.0, ResolutionAdaptMode::ViewportScale);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while vstate.lock().reconfigure_calls == 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("viewport resize should reconfigure virtual display in-place");
+        assert_eq!(vstate.lock().create_calls, 1);
+        assert_eq!(vstate.lock().reconfigure_calls, 1);
+        assert_eq!(vstate.lock().drop_calls, 0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client
+                .displays()
+                .iter()
+                .any(|d| d.id == 99 && d.width == 3024 && d.height == 1964)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("updated DisplayList should reflect reconfigured virtual display");
+
+        // 4. Disable exclusive virtual display -> drops guard cleanly & returns to physical display
+        client.set_exclusive_virtual_display(false, 0, 0, 1.0);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.virtual_display_status().active {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("exclusive virtual display should deactivate");
+        assert_eq!(vstate.lock().drop_calls, 1);
+        assert!(client.displays().iter().all(|d| d.id != 99));
+
+        // 5. Host disables allow_virtual_display -> subsequent enable is rejected
+        host.update_config(|c| c.allow_virtual_display = false);
+        client.set_exclusive_virtual_display(true, 1920, 1080, 1.0);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.virtual_display_status().supported {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("host should report virtual display disabled");
+        assert!(!client.virtual_display_status().active);
+        assert_eq!(vstate.lock().create_calls, 1);
 
         client.disconnect();
     }

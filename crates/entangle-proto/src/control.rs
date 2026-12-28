@@ -257,4 +257,18 @@ pub enum ControlMessage {
         supports_headless: bool,
         supports_terminal: bool,
     },
+
+    // Appended for on-demand exclusive virtual display (macOS CGVirtualDisplay).
+    VirtualDisplayState {
+        supported: bool,
+        active: bool,
+        display_id: Option<u32>,
+        reason: Option<String>,
+    },
+    SetExclusiveVirtualDisplay {
+        enabled: bool,
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+    },
 }

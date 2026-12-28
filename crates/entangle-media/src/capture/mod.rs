@@ -12,7 +12,10 @@ pub mod virtual_display;
 pub use display_mode::{DisplayModeCandidate, DisplayModeManager, select_best_display_mode};
 pub use mock::MockScreenCapturer;
 pub use native::NativeScreenCapturer;
-pub use virtual_display::{DEFAULT_VIRTUAL_DISPLAY_MODES, VirtualDisplayGuard};
+pub use virtual_display::{
+    DEFAULT_VIRTUAL_DISPLAY_MODES, VirtualDisplayBackend, VirtualDisplayGuard,
+    VirtualDisplayParams, VirtualDisplaySpec, compute_virtual_display_params,
+};
 
 use std::time::Duration;
 
@@ -90,9 +93,22 @@ pub trait ScreenCapturer: Send + Sync {
         None
     }
 
+    /// Returns `true` when this host capturer supports on-demand exclusive virtual displays.
+    fn supports_virtual_display(&self) -> bool {
+        false
+    }
+
     /// Create a temporary OS virtual display when running headless (no active displays found).
     /// Returns `Ok(None)` on platforms or mock capturers that do not support built-in virtual displays.
     fn create_virtual_display(&self) -> Result<Option<VirtualDisplayGuard>, MediaError> {
         Ok(None)
+    }
+
+    /// Create a temporary OS virtual display configured to match a controller viewport & HiDPI scale.
+    fn create_virtual_display_with_spec(
+        &self,
+        _spec: VirtualDisplaySpec,
+    ) -> Result<Option<VirtualDisplayGuard>, MediaError> {
+        self.create_virtual_display()
     }
 }

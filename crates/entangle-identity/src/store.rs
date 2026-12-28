@@ -129,6 +129,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub allow_remote_terminal: bool,
     #[serde(default = "default_true")]
+    pub allow_virtual_display: bool,
+    #[serde(default)]
+    pub prefer_exclusive_virtual_display: bool,
+    #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
     #[serde(default = "default_true")]
     pub lan_web_enabled: bool,
@@ -332,6 +336,8 @@ impl ConfigStore {
             auto_start: false,
             allow_privacy_mode: true,
             allow_remote_terminal: true,
+            allow_virtual_display: true,
+            prefer_exclusive_virtual_display: false,
             check_updates_on_startup: true,
             lan_web_enabled: true,
             lan_web_port: default_lan_web_port(),

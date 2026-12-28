@@ -12,7 +12,10 @@ use xcap::Monitor;
 use xcap::{FrameBufferPool, FrameReceiver, VideoRecorder, VideoRecorderOptions};
 
 use crate::MediaError;
-use crate::capture::{CaptureStream, CapturedFrame, NextFrame, ScreenCapturer, VirtualDisplayGuard};
+use crate::capture::{
+    CaptureStream, CapturedFrame, NextFrame, ScreenCapturer, VirtualDisplayGuard,
+    VirtualDisplaySpec,
+};
 
 pub struct NativeScreenCapturer;
 
@@ -210,11 +213,25 @@ impl ScreenCapturer for NativeScreenCapturer {
             .ok()
     }
 
+    fn supports_virtual_display(&self) -> bool {
+        VirtualDisplayGuard::is_supported()
+    }
+
     fn create_virtual_display(&self) -> Result<Option<VirtualDisplayGuard>, MediaError> {
         if !VirtualDisplayGuard::is_supported() {
             return Ok(None);
         }
         VirtualDisplayGuard::create_default().map(Some)
+    }
+
+    fn create_virtual_display_with_spec(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<Option<VirtualDisplayGuard>, MediaError> {
+        if !VirtualDisplayGuard::is_supported() {
+            return Ok(None);
+        }
+        VirtualDisplayGuard::create_with_spec(spec).map(Some)
     }
 }
 
