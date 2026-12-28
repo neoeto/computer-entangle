@@ -127,6 +127,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub allow_privacy_mode: bool,
     #[serde(default = "default_true")]
+    pub allow_remote_terminal: bool,
+    #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
     #[serde(default = "default_true")]
     pub lan_web_enabled: bool,
@@ -329,6 +331,7 @@ impl ConfigStore {
             minimize_to_tray: true,
             auto_start: false,
             allow_privacy_mode: true,
+            allow_remote_terminal: true,
             check_updates_on_startup: true,
             lan_web_enabled: true,
             lan_web_port: default_lan_web_port(),

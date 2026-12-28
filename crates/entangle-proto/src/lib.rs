@@ -5,15 +5,19 @@ pub mod files;
 pub mod framing;
 pub mod input;
 pub mod media;
+pub mod terminal;
 
 pub use control::*;
 pub use files::*;
 pub use framing::*;
 pub use input::*;
 pub use media::*;
+pub use terminal::*;
 
-/// Current wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Current wire protocol version (v3 adds headless file/terminal sessions & remote PTY).
+pub const PROTOCOL_VERSION: u16 = 3;
+/// Protocol v2 introduced LAN high-refresh negotiation.
+pub const PROTOCOL_V2: u16 = 2;
 pub const LEGACY_PROTOCOL_VERSION: u16 = 1;
 
 /// Default UDP port for QUIC listener in LAN mode.
@@ -32,6 +36,9 @@ pub const MAX_VIDEO_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum file stream message size (2 MiB, chunks are 256 KiB).
 pub const MAX_FILE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum terminal stream message size (256 KiB per PTY I/O frame).
+pub const MAX_TERMINAL_FRAME_BYTES: usize = 256 * 1024;
 
 /// Operating system family reported during handshake and discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -90,6 +97,7 @@ pub enum BiStreamKind {
     FileControl = 0x02,
     FileTransfer = 0x03,
     ClipboardFile = 0x04,
+    Terminal = 0x05,
 }
 
 impl TryFrom<u8> for BiStreamKind {
@@ -101,6 +109,7 @@ impl TryFrom<u8> for BiStreamKind {
             0x02 => Ok(Self::FileControl),
             0x03 => Ok(Self::FileTransfer),
             0x04 => Ok(Self::ClipboardFile),
+            0x05 => Ok(Self::Terminal),
             other => Err(ProtoError::UnknownStreamKind(other)),
         }
     }

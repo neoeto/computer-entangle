@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
-use entangle_core::ClientSessionHandle;
+use entangle_core::{ClientSessionHandle, TerminalEvent, TerminalStreamHandle};
 use entangle_identity::{DeviceId, RecentPeer, ThemeMode, TrustedDevice};
 use entangle_proto::{
     ChromaMode, FileEntry, InputEvent, KeyMapMode, QualityPreset, ResolutionAdaptMode,
@@ -9,10 +10,23 @@ use entangle_proto::{
 };
 use entangle_transport::DiscoveredPeer;
 use iced::{Event, window};
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
 
 use crate::renderer::pipeline::ViewScaleMode;
 use crate::tray::TrayAction;
+use crate::ui::terminal::{TerminalCellPos, TerminalTarget};
 use crate::updater::ReleaseUpdateInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectIntent {
+    /// Full remote desktop control session.
+    Desktop,
+    /// Headless file-transfer-only direct connection (skips screen capture & video encoding).
+    FilesOnly,
+    /// Headless lightweight remote terminal direct connection (skips screen capture & video encoding).
+    TerminalOnly,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeTab {
@@ -55,6 +69,10 @@ pub enum Message {
         window_id: window::Id,
         session_key: u64,
     },
+    TerminalWindowOpened {
+        window_id: window::Id,
+        session_key: u64,
+    },
     WindowClosed(window::Id),
     SystemEvent(window::Id, Event),
     SystemThemeChanged(iced::theme::Mode),
@@ -64,6 +82,7 @@ pub enum Message {
     RadarAnimFrame(Instant),
     AppQuitRequested,
     VideoFrameReady(u64),
+    TerminalOutputReady(u64),
     CursorShapeChanged,
     TrayActionReceived(TrayAction),
 
@@ -91,10 +110,16 @@ pub enum Message {
     ConnectPinChanged(String),
     ToggleRememberTrust(bool),
     SelectDiscoveredPeer(DiscoveredPeer),
+    LanQuickConnect {
+        peer: DiscoveredPeer,
+        intent: ConnectIntent,
+    },
     SelectRecentAddr(String),
     ConnectSubmitted,
+    ConnectWithIntent(ConnectIntent),
     ConnectFinished {
         target_addr: String,
+        intent: ConnectIntent,
         result: Result<ConnectedSessionPayload, String>,
     },
 
@@ -126,6 +151,8 @@ pub enum Message {
     SessionSendSpecial(window::Id, SpecialCombo),
     SessionToggleToolbar(window::Id),
     SessionOpenFileManager(window::Id),
+    SessionToggleTerminalDrawer(window::Id),
+    SessionPopOutTerminal(window::Id),
     SessionReconnectNow(window::Id),
     SessionReconnectFinished {
         window_id: window::Id,
@@ -135,6 +162,10 @@ pub enum Message {
 
     // File Transfer Window controls
     FilesClose(window::Id),
+    FilesOpenTerminal {
+        window_id: window::Id,
+        cwd: Option<String>,
+    },
     FilesLocalNavigate(window::Id, PathBuf),
     FilesLocalPathInputChanged(window::Id, String),
     FilesLocalPathSubmit(window::Id),
@@ -195,6 +226,85 @@ pub enum Message {
     },
     FilesCancelTransfer(window::Id, u64),
 
+    // Lightweight Remote Terminal controls (both standalone window & in-session drawer)
+    TerminalCloseWindow(window::Id),
+    TerminalOpenFileManager(window::Id),
+    TerminalSelectTab {
+        target: TerminalTarget,
+        index: usize,
+    },
+    TerminalNewTab {
+        target: TerminalTarget,
+        cwd: Option<String>,
+    },
+    TerminalCloseTab {
+        target: TerminalTarget,
+        tab_id: u64,
+    },
+    TerminalRestartTab {
+        target: TerminalTarget,
+        tab_id: u64,
+    },
+    TerminalStreamReady {
+        target: TerminalTarget,
+        tab_id: u64,
+        result: Result<OpenedTerminalPayload, String>,
+    },
+    TerminalResized {
+        target: TerminalTarget,
+        tab_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalFocus(TerminalTarget, bool),
+    TerminalSelectionStart {
+        target: TerminalTarget,
+        tab_id: u64,
+        pos: TerminalCellPos,
+    },
+    TerminalSelectionUpdate {
+        target: TerminalTarget,
+        tab_id: u64,
+        pos: TerminalCellPos,
+    },
+    TerminalSelectionEnd {
+        target: TerminalTarget,
+        tab_id: u64,
+    },
+    TerminalScroll {
+        target: TerminalTarget,
+        tab_id: u64,
+        delta_lines: isize,
+    },
+    TerminalScrollToBottom {
+        target: TerminalTarget,
+        tab_id: u64,
+    },
+    TerminalCopySelection(TerminalTarget),
+    TerminalPasteClipboard(TerminalTarget),
+    TerminalPasteText {
+        target: TerminalTarget,
+        text: Option<String>,
+    },
+    TerminalZoom {
+        target: TerminalTarget,
+        delta: f32,
+    },
+    TerminalImePreedit {
+        target: TerminalTarget,
+        tab_id: u64,
+        text: String,
+    },
+    TerminalImeCommit {
+        target: TerminalTarget,
+        tab_id: u64,
+        text: String,
+    },
+    TerminalImeClosed {
+        target: TerminalTarget,
+        tab_id: u64,
+    },
+
     // Address Book & Wake-on-LAN
     AddressBookStartAdd,
     AddressBookStartEdit(String),
@@ -213,6 +323,7 @@ pub enum Message {
     AddressBookTogglePin(String),
     AddressBookDelete(String),
     AddressBookConnect(String),
+    AddressBookConnectWithIntent(String, ConnectIntent),
     AddressBookRefreshPresence,
     WakeOnLanSend {
         name: String,
@@ -229,6 +340,7 @@ pub enum Message {
     SettingToggleMinimizeToTray(bool),
     SettingToggleAutoStart(bool),
     SettingToggleAllowPrivacyMode(bool),
+    SettingToggleAllowRemoteTerminal(bool),
     SettingToggleLanWebEnabled(bool),
     SettingToggleCheckUpdatesOnStartup(bool),
     CheckForUpdatesManual,
@@ -260,5 +372,18 @@ impl std::fmt::Debug for ConnectedSessionPayload {
         f.debug_struct("ConnectedSessionPayload")
             .field("host_name", &self.handle.host_name)
             .finish()
+    }
+}
+
+/// Wrapper so a newly opened PTY stream + receiver can travel inside Iced's `Clone` `Message`.
+#[derive(Clone)]
+pub struct OpenedTerminalPayload {
+    pub stream: TerminalStreamHandle,
+    pub events: Arc<Mutex<Option<mpsc::UnboundedReceiver<TerminalEvent>>>>,
+}
+
+impl std::fmt::Debug for OpenedTerminalPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedTerminalPayload").finish()
     }
 }

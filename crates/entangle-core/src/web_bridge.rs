@@ -715,6 +715,7 @@ where
         device_name: format!("{controller_name} (Web)"),
         os: controller_os,
         remote_addr: web_addr,
+        session_mode: entangle_proto::SessionMode::Desktop,
     };
     if let Some((prev, prev_sess)) = state.active_session.write().replace((
         ctrl_info.clone(),

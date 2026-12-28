@@ -324,6 +324,7 @@ impl TransportSession {
         let (mut send, recv) = self.conn.open_bi().await?;
         let priority = match kind {
             BiStreamKind::Control => 100,
+            BiStreamKind::Terminal => 80,
             BiStreamKind::FileControl => 20,
             BiStreamKind::ClipboardFile => 5,
             BiStreamKind::FileTransfer => 0,

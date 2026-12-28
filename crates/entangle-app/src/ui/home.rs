@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use entangle_identity::ThemeMode;
-use entangle_proto::OsKind;
+use entangle_proto::{OsKind, SessionMode};
 use entangle_transport::WanSignalingStatus;
 use iced::widget::tooltip::Position;
 use iced::widget::{
@@ -11,7 +11,7 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length};
 
 use crate::app::{AddressBookEditor, EntangleApp, PeerOnlineState};
-use crate::message::{HomeTab, Message};
+use crate::message::{ConnectIntent, HomeTab, Message};
 use crate::ui::icons;
 use crate::ui::settings::view_settings;
 use crate::ui::theme::{self, UiPalette};
@@ -428,17 +428,33 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
         );
     }
 
-    // Active incoming controller alert (uses 12px alert_card_container, not pill badge)
+    // Active incoming controller alert (distinguishes desktop control vs headless file/terminal)
     if let Some(ctrl) = &app.active_controller {
+        let is_headless = ctrl.session_mode == SessionMode::Headless;
+        let (card_accent, card_icon, card_title, kick_label) = if is_headless {
+            (
+                p.accent_cyan,
+                icons::FOLDER,
+                "免画面文件/终端直连中",
+                "立即断开连接",
+            )
+        } else {
+            (
+                p.accent_amber,
+                icons::SHIELD_ALERT,
+                "正在被远程控制",
+                "立即断开控制",
+            )
+        };
         col = col.push(
             container(
                 column![
                     row![
-                        icons::icon(icons::SHIELD_ALERT, 15.0, p.accent_amber),
-                        text("正在被远程控制")
+                        icons::icon(card_icon, 15.0, card_accent),
+                        text(card_title)
                             .size(13)
                             .font(theme::FONT_SEMIBOLD)
-                            .color(p.accent_amber),
+                            .color(card_accent),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -459,7 +475,7 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
                         container(
                             row![
                                 icons::icon(icons::POWER, 13.0, Color::WHITE),
-                                text("立即断开控制").size(12).font(theme::FONT_MEDIUM),
+                                text(kick_label).size(12).font(theme::FONT_MEDIUM),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
@@ -476,7 +492,7 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
             )
             .padding(13)
             .width(Length::Fill)
-            .style(theme::alert_card_container(p.accent_amber)),
+            .style(theme::alert_card_container(card_accent)),
         );
     }
 
@@ -646,6 +662,33 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
         connect_btn = connect_btn.on_press(Message::ConnectSubmitted);
     }
 
+    let mut files_only_btn = button(
+        row![
+            icons::icon(icons::FOLDER, 13.0, p.accent_sky),
+            text("仅传文件").size(12).font(theme::FONT_MEDIUM),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 11])
+    .style(theme::secondary_button);
+    let mut terminal_only_btn = button(
+        row![
+            icons::icon(icons::TERMINAL, 13.0, p.accent_cyan),
+            text("远程终端").size(12).font(theme::FONT_MEDIUM),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 11])
+    .style(theme::secondary_button);
+    if !app.connecting {
+        files_only_btn =
+            files_only_btn.on_press(Message::ConnectWithIntent(ConnectIntent::FilesOnly));
+        terminal_only_btn =
+            terminal_only_btn.on_press(Message::ConnectWithIntent(ConnectIntent::TerminalOnly));
+    }
+
     let connect_card = container(
         column![
             row![
@@ -688,13 +731,45 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            checkbox(app.remember_trust)
-                .label("认证后加入对方可信设备列表（下次免密直连）")
-                .size(16)
-                .text_size(12.5)
-                .spacing(8)
-                .style(theme::checkbox_style)
-                .on_toggle(Message::ToggleRememberTrust),
+            row![
+                checkbox(app.remember_trust)
+                    .label("认证后加入对方可信设备列表（下次免密直连）")
+                    .size(16)
+                    .text_size(12.5)
+                    .spacing(8)
+                    .style(theme::checkbox_style)
+                    .on_toggle(Message::ToggleRememberTrust),
+                Space::new().width(Length::Fill),
+                text("免画面直连:")
+                    .size(11.5)
+                    .color(p.text_muted),
+                tooltip(
+                    files_only_btn,
+                    container(
+                        text("跳过屏幕采集与视频编码，直接打开双栏文件传输（零 GPU/画面开销）")
+                            .size(11.5)
+                            .color(p.text_primary),
+                    )
+                    .padding([5, 9])
+                    .style(theme::tooltip_container),
+                    Position::Bottom,
+                )
+                .gap(6),
+                tooltip(
+                    terminal_only_btn,
+                    container(
+                        text("免画面直连远端轻量 Shell 终端，便于快速运维排障")
+                            .size(11.5)
+                            .color(p.text_primary),
+                    )
+                    .padding([5, 9])
+                    .style(theme::tooltip_container),
+                    Position::Bottom,
+                )
+                .gap(6),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
         .spacing(12),
     )
@@ -1048,6 +1123,55 @@ fn view_address_book(app: &EntangleApp) -> Element<'_, Message> {
             theme::secondary_button
         };
         actions = actions.push(
+            tooltip(
+                button(
+                    row![
+                        icons::icon(icons::FOLDER, 12.0, p.accent_sky),
+                        text("仅传文件").size(11.5).font(theme::FONT_MEDIUM),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 9])
+                .style(theme::secondary_button)
+                .on_press(Message::AddressBookConnectWithIntent(
+                    entry.id.clone(),
+                    ConnectIntent::FilesOnly,
+                )),
+                container(
+                    text("免画面直连文件管理器（零视频开销）")
+                        .size(11.5)
+                        .color(p.text_primary),
+                )
+                .padding([5, 9])
+                .style(theme::tooltip_container),
+                Position::Top,
+            )
+            .gap(5),
+        );
+
+        actions = actions.push(
+            tooltip(
+                button(icons::icon(icons::TERMINAL, 12.5, p.accent_cyan))
+                    .padding([6, 8])
+                    .style(theme::secondary_button)
+                    .on_press(Message::AddressBookConnectWithIntent(
+                        entry.id.clone(),
+                        ConnectIntent::TerminalOnly,
+                    )),
+                container(
+                    text("免画面直连轻量远程终端")
+                        .size(11.5)
+                        .color(p.text_primary),
+                )
+                .padding([5, 9])
+                .style(theme::tooltip_container),
+                Position::Top,
+            )
+            .gap(5),
+        );
+
+        actions = actions.push(
             button(text("直连").size(12).font(theme::FONT_MEDIUM))
                 .padding([6, 13])
                 .style(connect_style)
@@ -1289,6 +1413,53 @@ fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
                     .padding([7, 11])
                     .style(theme::secondary_button)
                     .on_press(Message::AddressBookSaveFromDiscovered(peer.clone())),
+                )
+                .push(
+                    tooltip(
+                        button(
+                            row![
+                                icons::icon(icons::FOLDER, 12.0, p.accent_sky),
+                                text("仅传文件").size(12),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 10])
+                        .style(theme::secondary_button)
+                        .on_press(Message::LanQuickConnect {
+                            peer: peer.clone(),
+                            intent: ConnectIntent::FilesOnly,
+                        }),
+                        container(
+                            text("免画面直连文件传输")
+                                .size(11.5)
+                                .color(p.text_primary),
+                        )
+                        .padding([5, 9])
+                        .style(theme::tooltip_container),
+                        Position::Top,
+                    )
+                    .gap(5),
+                )
+                .push(
+                    tooltip(
+                        button(icons::icon(icons::TERMINAL, 13.0, p.accent_cyan))
+                            .padding([7, 9])
+                            .style(theme::secondary_button)
+                            .on_press(Message::LanQuickConnect {
+                                peer: peer.clone(),
+                                intent: ConnectIntent::TerminalOnly,
+                            }),
+                        container(
+                            text("免画面直连远程终端")
+                                .size(11.5)
+                                .color(p.text_primary),
+                        )
+                        .padding([5, 9])
+                        .style(theme::tooltip_container),
+                        Position::Top,
+                    )
+                    .gap(5),
                 )
                 .push(
                     button(text("连接").size(12.5).font(theme::FONT_MEDIUM))

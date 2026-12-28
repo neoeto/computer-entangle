@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use entangle_files::{
@@ -25,8 +25,9 @@ use entangle_media::{
 };
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, HostCapabilities,
-    LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset,
-    ResolutionAdaptMode, VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
+    LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_VERSION,
+    QualityPreset, ResolutionAdaptMode, SessionMode, VideoCodecKind, VideoFrameHeader, read_framed,
+    write_framed,
 };
 use entangle_transport::{QuicTransport, TransportSession};
 use parking_lot::RwLock;
@@ -42,6 +43,7 @@ pub struct ActiveControllerInfo {
     pub device_name: String,
     pub os: OsKind,
     pub remote_addr: SocketAddr,
+    pub session_mode: SessionMode,
 }
 
 /// Pending manual consent request shown in the Host UI when `require_manual_approval` is enabled.
@@ -375,7 +377,10 @@ async fn handle_incoming_session(
         return Ok(());
     };
 
-    if protocol_version != PROTOCOL_VERSION && protocol_version != LEGACY_PROTOCOL_VERSION {
+    if !matches!(
+        protocol_version,
+        PROTOCOL_VERSION | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
+    ) {
         let _ = write_framed(
             &mut ctrl_send,
             &ControlMessage::AuthResult {
@@ -391,7 +396,8 @@ async fn handle_incoming_session(
         .await;
         return Ok(());
     }
-    let supports_high_refresh = protocol_version == PROTOCOL_VERSION;
+    let supports_high_refresh = protocol_version >= PROTOCOL_V2;
+    let supports_v3 = protocol_version >= PROTOCOL_VERSION;
 
     // Bind protocol identity strictly to the mTLS certificate public key!
     if public_key != peer_cert_pk || DeviceId::from_public_key(&peer_cert_pk).as_str() != device_id
@@ -561,7 +567,7 @@ async fn handle_incoming_session(
 
     let mut initial_virtual_display: Option<VirtualDisplayGuard> = None;
     let mut displays = capturer.list_displays().unwrap_or_default();
-    if displays.is_empty() {
+    if displays.is_empty() && !supports_v3 {
         match capturer.create_virtual_display() {
             Ok(Some(guard)) => {
                 tracing::info!(
@@ -590,7 +596,7 @@ async fn handle_incoming_session(
             }
         }
     }
-    if displays.is_empty() {
+    if displays.is_empty() && !supports_v3 {
         displays = vec![DisplayInfo {
             id: 1,
             name: "Primary Display".into(),
@@ -602,8 +608,8 @@ async fn handle_incoming_session(
             scale_factor: 1.0,
         }];
     }
-    let virtual_display_slot = Arc::new(parking_lot::Mutex::new(initial_virtual_display));
 
+    let allow_terminal_initial = state.config.read().allow_remote_terminal;
     let caps = HostCapabilities {
         os: OsKind::current(),
         host_name,
@@ -625,6 +631,36 @@ async fn handle_incoming_session(
     )
     .await?;
 
+    let mut pending_first_msg: Option<ControlMessage> = None;
+    let session_mode = if supports_v3 {
+        write_framed(
+            &mut ctrl_send,
+            &ControlMessage::HostFeatureFlags {
+                supports_headless: true,
+                supports_terminal: allow_terminal_initial,
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        match tokio::time::timeout(
+            Duration::from_millis(1_500),
+            read_framed::<_, ControlMessage>(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(ControlMessage::EnterHeadlessMode)) => SessionMode::Headless,
+            Ok(Ok(other)) => {
+                pending_first_msg = Some(other);
+                SessionMode::Desktop
+            }
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => SessionMode::Desktop,
+        }
+    } else {
+        SessionMode::Desktop
+    };
+
     let session_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
     let ctrl_info = ActiveControllerInfo {
         session_id,
@@ -632,6 +668,7 @@ async fn handle_incoming_session(
         device_name,
         os: controller_os,
         remote_addr: session.remote_address(),
+        session_mode,
     };
 
     // Replace any previous active session cleanly
@@ -647,6 +684,156 @@ async fn handle_incoming_session(
         });
     }
     let _ = events_tx.send(HostEvent::ControllerConnected(ctrl_info.clone()));
+
+    let active_terminals = Arc::new(AtomicUsize::new(0));
+
+    // Headless file/terminal direct session: zero screen capture, zero virtual display,
+    // zero video encoding, zero audio loopback, zero cursor/clipboard/input overhead.
+    if session_mode == SessionMode::Headless {
+        let supports_terminal = state.config.read().allow_remote_terminal;
+        write_framed(
+            &mut ctrl_send,
+            &ControlMessage::HeadlessModeAck {
+                supports_file_transfer: true,
+                supports_terminal,
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
+        let ctrl_writer = tokio::spawn(async move {
+            while let Some(msg) = ctrl_out_rx.recv().await {
+                if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let stream_session = session.clone();
+        let stream_running = running.clone();
+        let stream_state = state.clone();
+        let stream_terminals = active_terminals.clone();
+        let stream_task = tokio::spawn(async move {
+            while stream_running.load(Ordering::Relaxed) {
+                let Ok((stream_kind, s_send, s_recv)) = stream_session.accept_bi_stream().await
+                else {
+                    break;
+                };
+                let term_running = stream_running.clone();
+                let allow_term = stream_state.config.read().allow_remote_terminal;
+                let term_counter = stream_terminals.clone();
+                tokio::spawn(async move {
+                    match stream_kind {
+                        BiStreamKind::FileControl => {
+                            let _ = serve_file_control_stream(s_send, s_recv).await;
+                        }
+                        BiStreamKind::FileTransfer => {
+                            let _ = serve_file_transfer_stream(s_send, s_recv).await;
+                        }
+                        BiStreamKind::Terminal => {
+                            crate::terminal::serve_terminal_stream(
+                                s_send,
+                                s_recv,
+                                term_running,
+                                allow_term,
+                                term_counter,
+                            )
+                            .await;
+                        }
+                        BiStreamKind::Control | BiStreamKind::ClipboardFile => {}
+                    }
+                });
+            }
+        });
+
+        let mut disconnect_reason = "对端已断开".to_string();
+        loop {
+            let msg: ControlMessage =
+                match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+            match msg {
+                ControlMessage::Ping { seq, sent_at_us } => {
+                    let _ = ctrl_out_tx.try_send(ControlMessage::Pong { seq, sent_at_us });
+                }
+                ControlMessage::Disconnect { reason } => {
+                    disconnect_reason = reason;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        running.store(false, Ordering::Relaxed);
+        stream_task.abort();
+        ctrl_writer.abort();
+
+        let mut active = state.active_session.write();
+        if active
+            .as_ref()
+            .is_some_and(|(info, _)| info.session_id == session_id)
+        {
+            *active = None;
+        }
+        let _ = events_tx.send(HostEvent::ControllerDisconnected {
+            session_id,
+            reason: disconnect_reason,
+        });
+        return Ok(());
+    }
+
+    // Desktop mode on v3: lazily create a virtual display only if no physical display exists.
+    let mut displays_changed_post_auth = false;
+    if displays.is_empty() {
+        match capturer.create_virtual_display() {
+            Ok(Some(guard)) => {
+                tracing::info!(
+                    "headless host detected: auto-created virtual display (id={})",
+                    guard.display_id()
+                );
+                let v_id = guard.display_id();
+                initial_virtual_display = Some(guard);
+                displays = capturer.list_displays().unwrap_or_default();
+                if displays.is_empty() {
+                    displays = vec![DisplayInfo {
+                        id: v_id,
+                        name: "Entangle Virtual Display".into(),
+                        is_primary: true,
+                        origin_x: 0,
+                        origin_y: 0,
+                        width: 1920,
+                        height: 1080,
+                        scale_factor: 1.0,
+                    }];
+                }
+                displays_changed_post_auth = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("headless virtual display auto-creation failed: {e}");
+            }
+        }
+    }
+    if displays.is_empty() {
+        displays = vec![DisplayInfo {
+            id: 1,
+            name: "Primary Display".into(),
+            is_primary: true,
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        }];
+        displays_changed_post_auth = true;
+    }
+    let virtual_display_slot = Arc::new(parking_lot::Mutex::new(initial_virtual_display));
 
     // Shared streaming parameters updated dynamically by control commands & ABR
     #[derive(Debug, Clone, Copy)]
@@ -690,6 +877,9 @@ async fn handle_incoming_session(
 
     // Control outbound channel (for Pong, ClipboardSync, DisplayList)
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
+    if displays_changed_post_auth {
+        let _ = ctrl_out_tx.try_send(ControlMessage::DisplayList(displays.clone()));
+    }
     let ctrl_writer = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
             if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
@@ -705,16 +895,21 @@ async fn handle_incoming_session(
     let clipboard_vault = ClipboardFileVault::new();
     let clipboard_staging_root = create_session_clipboard_staging_dir();
 
-    // Spawn file control / file transfer / clipboard file stream acceptor
+    // Spawn file control / file transfer / clipboard file / terminal stream acceptor
     let file_session = session.clone();
     let file_running = running.clone();
     let file_cb_vault = clipboard_vault.clone();
+    let file_state = state.clone();
+    let file_terminals = active_terminals.clone();
     let file_task = tokio::spawn(async move {
         while file_running.load(Ordering::Relaxed) {
             let Ok((stream_kind, s_send, s_recv)) = file_session.accept_bi_stream().await else {
                 break;
             };
             let vault = file_cb_vault.clone();
+            let term_running = file_running.clone();
+            let allow_term = file_state.config.read().allow_remote_terminal;
+            let term_counter = file_terminals.clone();
             tokio::spawn(async move {
                 match stream_kind {
                     BiStreamKind::FileControl => {
@@ -725,6 +920,16 @@ async fn handle_incoming_session(
                     }
                     BiStreamKind::ClipboardFile => {
                         let _ = serve_clipboard_file_stream(s_send, s_recv, vault).await;
+                    }
+                    BiStreamKind::Terminal => {
+                        crate::terminal::serve_terminal_stream(
+                            s_send,
+                            s_recv,
+                            term_running,
+                            allow_term,
+                            term_counter,
+                        )
+                        .await;
                     }
                     BiStreamKind::Control => {}
                 }
@@ -1505,9 +1710,13 @@ async fn handle_incoming_session(
     // Main incoming control message loop
     let mut disconnect_reason = "对端已断开".to_string();
     loop {
-        let msg: ControlMessage = match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
-            Ok(m) => m,
-            Err(_) => break,
+        let msg: ControlMessage = if let Some(first) = pending_first_msg.take() {
+            first
+        } else {
+            match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
+                Ok(m) => m,
+                Err(_) => break,
+            }
         };
         match msg {
             ControlMessage::SelectDisplay {

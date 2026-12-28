@@ -20,8 +20,8 @@ use entangle_media::{
 use entangle_proto::{
     AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape, DisplayInfo,
     FileControlRequest, FileControlResponse, HostCapabilities, InputEvent, LEGACY_PROTOCOL_VERSION,
-    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode,
-    VideoCodecKind, read_framed, write_framed,
+    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_VERSION, QualityPreset,
+    ResolutionAdaptMode, SessionMode, VideoCodecKind, read_framed, write_framed,
 };
 use entangle_transport::{
     EndpointLocator, QuicTransport, TransportConnector, TransportRouteKind, TransportSession,
@@ -30,7 +30,10 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, watch};
 
 use crate::system_sas_client::{SystemSasClient, SystemSasStatus};
+use crate::terminal::{TerminalEvent, TerminalStreamHandle, open_terminal_stream};
 use crate::CoreError;
+
+static NEXT_SESSION_UID: AtomicU64 = AtomicU64::new(1);
 
 /// A single file discovered during recursive remote directory traversal:
 /// `(remote_full_path, relative_posix_path, file_size)`.
@@ -104,7 +107,7 @@ impl Default for FrameBufferSlot {
     }
 }
 
-/// Connect options passed when initiating a remote control session.
+/// Connect options passed when initiating a remote control or headless utility session.
 #[derive(Debug, Clone)]
 pub struct ConnectRequest {
     pub locator: EndpointLocator,
@@ -114,6 +117,7 @@ pub struct ConnectRequest {
     pub preferred_codec: Option<VideoCodecKind>,
     pub enable_audio: bool,
     pub enable_clipboard: bool,
+    pub session_mode: SessionMode,
 }
 
 /// Reason why a `ClientSessionHandle` stopped running, used to decide whether to auto-reconnect.
@@ -132,6 +136,8 @@ pub enum DisconnectKind {
 #[derive(Clone)]
 pub struct ClientSessionHandle {
     session: TransportSession,
+    session_uid: u64,
+    session_mode: SessionMode,
     pub host_device_id: DeviceId,
     pub host_name: String,
     pub host_os: OsKind,
@@ -141,6 +147,7 @@ pub struct ClientSessionHandle {
     ctrl_tx: mpsc::Sender<ControlMessage>,
     system_sas: Option<SystemSasClient>,
     supports_high_refresh: bool,
+    supports_terminal: Arc<AtomicBool>,
     viewer_refresh: Arc<AtomicU8>,
     active_display: Arc<AtomicU32>,
     frames: Arc<FrameBufferSlot>,
@@ -164,11 +171,7 @@ impl ClientSessionHandle {
         identity: &DeviceIdentity,
         req: ConnectRequest,
     ) -> Result<Self, CoreError> {
-        let mut version = if matches!(req.locator, EndpointLocator::LanDirect { .. }) {
-            PROTOCOL_VERSION
-        } else {
-            LEGACY_PROTOCOL_VERSION
-        };
+        let mut version = PROTOCOL_VERSION;
         let (session, mut ctrl_send, mut ctrl_recv, challenge) = loop {
             let session = transport.connect(&req.locator).await?;
             let (mut send, mut recv) = session.open_bi_stream(BiStreamKind::Control).await?;
@@ -188,31 +191,34 @@ impl ClientSessionHandle {
                 Ok(challenge) => challenge,
                 Err(
                     entangle_proto::ProtoError::UnexpectedEof | entangle_proto::ProtoError::Io(_),
-                ) if version == PROTOCOL_VERSION => {
+                ) if version > LEGACY_PROTOCOL_VERSION => {
                     // An older host can close its QUIC session before its version
-                    // rejection is delivered. Retry once, before sending credentials.
-                    session.close("retry with legacy video controls");
-                    version = LEGACY_PROTOCOL_VERSION;
+                    // rejection is delivered. Step down once, before sending credentials.
+                    session.close("retry with older protocol version");
+                    version = next_fallback_protocol_version(version, None);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
-            if version == PROTOCOL_VERSION
+            if version > LEGACY_PROTOCOL_VERSION
                 && let ControlMessage::AuthResult {
                     accepted: false,
                     reason: Some(reason),
                     ..
                 } = &challenge
-                && reason
-                    == &format!("协议版本不兼容 (对端 v{version}, 本机 v{LEGACY_PROTOCOL_VERSION})")
+                && reason.starts_with("协议版本不兼容")
             {
-                session.close("retry with legacy video controls");
-                version = LEGACY_PROTOCOL_VERSION;
+                let hinted = parse_peer_protocol_version(reason);
+                session.close("retry with older protocol version");
+                version = next_fallback_protocol_version(version, hinted);
                 continue;
             }
             break (session, send, recv, challenge);
         };
-        let supports_high_refresh = version == PROTOCOL_VERSION;
+        let supports_high_refresh = version >= PROTOCOL_V2
+            && matches!(req.locator, EndpointLocator::LanDirect { .. });
+        let supports_v3 = version >= PROTOCOL_VERSION;
+        let session_uid = NEXT_SESSION_UID.fetch_add(1, Ordering::Relaxed);
         let peer_cert_pk = session.peer_public_key()?;
         let tls_exporter = session.tls_exporter_secret()?;
         let ControlMessage::AuthChallenge {
@@ -326,6 +332,8 @@ impl ClientSessionHandle {
             let (cursor_tx, _) = watch::channel((false, CursorShape::Arrow));
             return Ok(Self {
                 session,
+                session_uid,
+                session_mode: SessionMode::Desktop,
                 host_device_id,
                 host_name,
                 host_os,
@@ -335,6 +343,7 @@ impl ClientSessionHandle {
                 ctrl_tx,
                 system_sas: Some(system_sas),
                 supports_high_refresh: false,
+                supports_terminal: Arc::new(AtomicBool::new(false)),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
                 active_display: Arc::new(AtomicU32::new(0)),
                 frames: Arc::default(),
@@ -350,6 +359,164 @@ impl ClientSessionHandle {
                 next_transfer_id: Arc::new(AtomicU64::new(1)),
             });
         }
+
+        // Headless file/terminal direct session: skip screen capture, video decode, audio & clipboard.
+        if req.session_mode == SessionMode::Headless {
+            if !supports_v3 {
+                session.close("peer does not support headless session mode");
+                return Err(CoreError::AuthRejected(format!(
+                    "对端版本较旧 (v{version})，暂不支持免画面直连与远程终端，请更新被控端或使用「连接远程桌面」"
+                )));
+            }
+
+            write_framed(
+                &mut ctrl_send,
+                &ControlMessage::EnterHeadlessMode,
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await?;
+
+            let supports_terminal_initial = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let msg: ControlMessage =
+                        read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await?;
+                    match msg {
+                        ControlMessage::HeadlessModeAck {
+                            supports_terminal, ..
+                        } => return Ok::<bool, CoreError>(supports_terminal),
+                        ControlMessage::HostFeatureFlags { .. } => continue,
+                        ControlMessage::Disconnect { reason } => {
+                            return Err(CoreError::AuthRejected(reason));
+                        }
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| CoreError::AuthRejected("等待被控端免画面模式确认超时".into()))??;
+
+            let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(64);
+            let frames = Arc::new(FrameBufferSlot::new());
+            let (cursor_tx, _) = watch::channel((false, CursorShape::Arrow));
+            let telemetry = Arc::new(RwLock::new(SessionTelemetry {
+                route: Some(session.route_kind()),
+                ..Default::default()
+            }));
+            let running = Arc::new(AtomicBool::new(true));
+            let disconnect_kind = Arc::new(RwLock::new(DisconnectKind::StillConnected));
+            let supports_terminal = Arc::new(AtomicBool::new(supports_terminal_initial));
+
+            // Control writer task
+            let writer_running = running.clone();
+            let writer_disc = disconnect_kind.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = ctrl_rx.recv().await {
+                    let is_user_disc = matches!(msg, ControlMessage::Disconnect { .. });
+                    if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .is_err()
+                    {
+                        if !is_user_disc {
+                            mark_network_lost(&writer_disc);
+                        }
+                        break;
+                    }
+                    if is_user_disc {
+                        break;
+                    }
+                }
+                writer_running.store(false, Ordering::Relaxed);
+            });
+
+            // Control reader task (keepalive Pong, Disconnect, feature updates)
+            let r_running = running.clone();
+            let r_disc = disconnect_kind.clone();
+            let r_term = supports_terminal.clone();
+            tokio::spawn(async move {
+                let mut remote_closed = false;
+                while r_running.load(Ordering::Relaxed) {
+                    let msg: ControlMessage =
+                        match read_framed(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        };
+                    match msg {
+                        ControlMessage::HostFeatureFlags {
+                            supports_terminal: st,
+                            ..
+                        } => {
+                            r_term.store(st, Ordering::Relaxed);
+                        }
+                        ControlMessage::Disconnect { reason } => {
+                            *r_disc.write() = DisconnectKind::RemoteClosed(reason);
+                            remote_closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !remote_closed {
+                    mark_network_lost(&r_disc);
+                }
+                r_running.store(false, Ordering::Relaxed);
+            });
+
+            // Lightweight telemetry & keepalive ping task (2s interval)
+            let p_session = session.clone();
+            let p_running = running.clone();
+            let p_telemetry = telemetry.clone();
+            let p_ctrl_tx = ctrl_tx.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let mut seq = 1u64;
+                let mut tick = tokio::time::interval(Duration::from_secs(2));
+                while p_running.load(Ordering::Relaxed) {
+                    tick.tick().await;
+                    let metrics = p_session.metrics();
+                    {
+                        let mut tel = p_telemetry.write();
+                        tel.rtt_ms = metrics.rtt_ms;
+                        tel.route = metrics.route;
+                    }
+                    let _ = p_ctrl_tx.try_send(ControlMessage::Ping {
+                        seq,
+                        sent_at_us: started.elapsed().as_micros() as u64,
+                    });
+                    seq = seq.wrapping_add(1);
+                }
+            });
+
+            return Ok(Self {
+                session,
+                session_uid,
+                session_mode: SessionMode::Headless,
+                host_device_id: DeviceId(host_device_id),
+                host_name,
+                host_os,
+                capabilities,
+                connect_request: req,
+                displays: Arc::default(),
+                ctrl_tx,
+                system_sas: None,
+                supports_high_refresh: false,
+                supports_terminal,
+                viewer_refresh: Arc::new(AtomicU8::new(60)),
+                active_display: Arc::new(AtomicU32::new(0)),
+                frames,
+                cursor_tx,
+                telemetry,
+                audio_muted: Arc::new(AtomicBool::new(true)),
+                audio_volume: Arc::new(RwLock::new(0.0)),
+                clipboard_enabled: Arc::new(AtomicBool::new(false)),
+                clipboard_notice: Arc::default(),
+                running,
+                disconnect_kind,
+                recorder: Arc::default(),
+                next_transfer_id: Arc::new(AtomicU64::new(1)),
+            });
+        }
+
+        let supports_terminal = Arc::new(AtomicBool::new(supports_v3));
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let frames = Arc::new(FrameBufferSlot::new());
@@ -527,6 +694,7 @@ impl ClientSessionHandle {
         let r_disc = disconnect_kind.clone();
         let r_displays = displays_arc.clone();
         let r_telemetry = telemetry.clone();
+        let r_supports_term = supports_terminal.clone();
         let r_cb = clipboard.clone();
         let r_cb_enabled = clipboard_enabled.clone();
         let r_cb_notice = clipboard_notice.clone();
@@ -653,6 +821,12 @@ impl ClientSessionHandle {
                     }
                     ControlMessage::VideoFrameRate { target_fps } if supports_high_refresh => {
                         r_telemetry.write().target_fps = Some(target_fps);
+                    }
+                    ControlMessage::HostFeatureFlags {
+                        supports_terminal: st,
+                        ..
+                    } => {
+                        r_supports_term.store(st, Ordering::Relaxed);
                     }
                     _ => {}
                 }
@@ -919,6 +1093,8 @@ impl ClientSessionHandle {
 
         Ok(Self {
             session,
+            session_uid,
+            session_mode: SessionMode::Desktop,
             host_device_id: DeviceId(host_device_id),
             host_name,
             host_os,
@@ -928,6 +1104,7 @@ impl ClientSessionHandle {
             ctrl_tx,
             system_sas: None,
             supports_high_refresh,
+            supports_terminal,
             viewer_refresh,
             active_display,
             frames,
@@ -942,6 +1119,38 @@ impl ClientSessionHandle {
             recorder,
             next_transfer_id: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    pub fn session_uid(&self) -> u64 {
+        self.session_uid
+    }
+
+    pub fn session_mode(&self) -> SessionMode {
+        self.session_mode
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.session_mode == SessionMode::Headless
+    }
+
+    pub fn supports_terminal(&self) -> bool {
+        !self.is_system_service_only() && self.supports_terminal.load(Ordering::Relaxed)
+    }
+
+    pub async fn open_terminal(
+        &self,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+        cwd: Option<String>,
+    ) -> Result<(TerminalStreamHandle, mpsc::UnboundedReceiver<TerminalEvent>), CoreError> {
+        self.require_utility()?;
+        if !self.supports_terminal() {
+            return Err(CoreError::AuthRejected(
+                "对端未开启或不支持轻量远程终端".into(),
+            ));
+        }
+        open_terminal_stream(&self.session, cols, rows, shell, cwd).await
     }
 
     pub fn is_connected(&self) -> bool {
@@ -965,6 +1174,13 @@ impl ClientSessionHandle {
     }
 
     fn require_desktop(&self) -> Result<(), CoreError> {
+        if self.is_system_service_only() || self.is_headless() {
+            return Err(CoreError::DesktopUnavailable);
+        }
+        Ok(())
+    }
+
+    fn require_utility(&self) -> Result<(), CoreError> {
         if self.is_system_service_only() {
             return Err(CoreError::DesktopUnavailable);
         }
@@ -1131,7 +1347,7 @@ impl ClientSessionHandle {
         &self,
         req: FileControlRequest,
     ) -> Result<FileControlResponse, CoreError> {
-        self.require_desktop()?;
+        self.require_utility()?;
         Ok(request_file_control(&self.session, req).await?)
     }
 
@@ -1189,7 +1405,7 @@ impl ClientSessionHandle {
         cancel: Arc<AtomicBool>,
         progress_tx: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<(), CoreError> {
-        self.require_desktop()?;
+        self.require_utility()?;
         client_upload_file(
             &self.session,
             transfer_id,
@@ -1210,7 +1426,7 @@ impl ClientSessionHandle {
         cancel: Arc<AtomicBool>,
         progress_tx: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<(), CoreError> {
-        self.require_desktop()?;
+        self.require_utility()?;
         client_download_file(
             &self.session,
             transfer_id,
@@ -1238,6 +1454,27 @@ pub(crate) fn mark_network_lost(slot: &RwLock<DisconnectKind>) {
     let mut guard = slot.write();
     if *guard == DisconnectKind::StillConnected {
         *guard = DisconnectKind::NetworkLost;
+    }
+}
+
+fn parse_peer_protocol_version(reason: &str) -> Option<u16> {
+    let idx = reason.find("本机 v")?;
+    let rest = &reason[idx + "本机 v".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().ok()
+}
+
+fn next_fallback_protocol_version(current: u16, hinted: Option<u16>) -> u16 {
+    if let Some(h) = hinted
+        && h < current
+        && h >= LEGACY_PROTOCOL_VERSION
+    {
+        return h;
+    }
+    if current > PROTOCOL_V2 {
+        PROTOCOL_V2
+    } else {
+        LEGACY_PROTOCOL_VERSION
     }
 }
 
@@ -1301,6 +1538,7 @@ mod tests {
                 preferred_codec: Some(VideoCodecKind::H264),
                 enable_audio: false,
                 enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
             },
         )
         .await;
@@ -1323,6 +1561,7 @@ mod tests {
                 preferred_codec: Some(VideoCodecKind::H264),
                 enable_audio: false,
                 enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
             },
         )
         .await
@@ -1367,7 +1606,7 @@ mod tests {
         let client = QuicTransport::bind_addr(client_identity.clone(), loopback).unwrap();
         let addr = server.local_addr();
         let server_task = tokio::spawn(async move {
-            for expected in [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION] {
+            for expected in [PROTOCOL_VERSION, PROTOCOL_V2, LEGACY_PROTOCOL_VERSION] {
                 let session = server.accept().await.unwrap();
                 let (kind, mut tx, mut rx) = session.accept_bi_stream().await.unwrap();
                 assert_eq!(kind, BiStreamKind::Control);
@@ -1410,6 +1649,7 @@ mod tests {
                     preferred_codec: None,
                     enable_audio: false,
                     enable_clipboard: false,
+                    session_mode: SessionMode::Desktop,
                 },
             ),
         )
@@ -1419,5 +1659,179 @@ mod tests {
             matches!(result, Err(CoreError::AuthRejected(reason)) if reason == "legacy control stream reached")
         );
         server_task.await.unwrap();
+    }
+
+    struct CountingCapturer {
+        capture_calls: Arc<std::sync::atomic::AtomicUsize>,
+        stream_calls: Arc<std::sync::atomic::AtomicUsize>,
+        virtual_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl entangle_media::ScreenCapturer for CountingCapturer {
+        fn list_displays(&self) -> Result<Vec<DisplayInfo>, entangle_media::MediaError> {
+            Ok(vec![])
+        }
+
+        fn capture_frame(
+            &self,
+            _display_id: u32,
+            _pts_us: u64,
+        ) -> Result<entangle_media::CapturedFrame, entangle_media::MediaError> {
+            self.capture_calls.fetch_add(1, Ordering::SeqCst);
+            Err(entangle_media::MediaError::Capture(
+                "should never capture in headless mode".into(),
+            ))
+        }
+
+        fn open_desktop_stream(
+            &self,
+            _display_id: u32,
+            _max_fps: u8,
+        ) -> Result<Option<Box<dyn entangle_media::CaptureStream>>, entangle_media::MediaError> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn create_virtual_display(
+            &self,
+        ) -> Result<Option<entangle_media::VirtualDisplayGuard>, entangle_media::MediaError> {
+            self.virtual_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_session_skips_capture_and_runs_files_and_terminal() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.allow_remote_terminal = true;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_transport = QuicTransport::bind_addr(
+            host_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_transport.local_addr();
+
+        let capture_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let virtual_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let capturer = Arc::new(CountingCapturer {
+            capture_calls: capture_calls.clone(),
+            stream_calls: stream_calls.clone(),
+            virtual_calls: virtual_calls.clone(),
+        });
+
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+        let pin = host.current_pin();
+
+        let client_id = DeviceIdentity::generate();
+        let client_transport = QuicTransport::bind_addr(
+            client_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        let client = ClientSessionHandle::connect(
+            &client_transport,
+            &client_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: Some(host_id.device_id().clone()),
+                },
+                pin_or_password: Some(pin),
+                request_trust: false,
+                device_name: "Headless Controller".into(),
+                preferred_codec: None,
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Headless,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(client.is_headless());
+        assert!(client.supports_terminal());
+        assert!(client.latest_frame().is_none());
+
+        // 1. File listing + upload works in headless mode
+        let roots = client
+            .file_control(FileControlRequest::ListRoots)
+            .await
+            .unwrap();
+        assert!(matches!(roots, FileControlResponse::Roots(list) if !list.is_empty()));
+
+        // 2. Remote terminal executes command and resizes over BiStreamKind::Terminal
+        let test_shell = if cfg!(unix) {
+            Some("/bin/sh".to_string())
+        } else {
+            None
+        };
+        let (term_handle, mut term_rx) = client
+            .open_terminal(
+                80,
+                24,
+                test_shell,
+                Some(host_dir.path().to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(5), term_rx.recv())
+            .await
+            .expect("terminal ready timeout")
+            .expect("terminal event");
+        assert!(matches!(ready, TerminalEvent::Ready { .. }));
+
+        term_handle.resize(100, 30);
+        term_handle.send_input(b"echo ENTANGLE_PTY_OK\rexit\r".to_vec());
+
+        let mut collected = Vec::new();
+        let saw_exit = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(ev) = term_rx.recv().await {
+                match ev {
+                    TerminalEvent::Output(bytes) => collected.extend_from_slice(&bytes),
+                    TerminalEvent::Exited { .. } | TerminalEvent::Closed => return true,
+                    TerminalEvent::Error(e) => panic!("unexpected terminal error: {e}"),
+                    TerminalEvent::Ready { .. } => {}
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        let text = String::from_utf8_lossy(&collected);
+        assert!(
+            text.contains("ENTANGLE_PTY_OK"),
+            "expected marker in PTY output, got: {text:?}"
+        );
+        assert!(saw_exit, "expected shell exit event");
+
+        // 3. Zero capture/stream/virtual-display calls happened on host!
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(virtual_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Disabling allow_remote_terminal rejects subsequent terminal opens
+        host.update_config(|c| c.allow_remote_terminal = false);
+        let (_h2, mut rx2) = client.open_terminal(80, 24, None, None).await.unwrap();
+        let err_ev = tokio::time::timeout(Duration::from_secs(5), rx2.recv())
+            .await
+            .expect("error timeout")
+            .expect("error event");
+        assert!(matches!(err_ev, TerminalEvent::Error(msg) if msg.contains("禁用")));
+
+        client.disconnect();
     }
 }

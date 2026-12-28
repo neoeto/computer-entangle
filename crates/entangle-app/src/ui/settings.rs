@@ -143,6 +143,13 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 p,
             ),
             toggle_row(
+                "允许主控端打开轻量远程终端",
+                "允许已认证主控通过独立加密流启动本机 Shell 终端（关闭后仅允许桌面控制与文件传输）",
+                app.config.allow_remote_terminal,
+                Message::SettingToggleAllowRemoteTerminal,
+                p,
+            ),
+            toggle_row(
                 "开启局域网 Web 直连（浏览器免安装访问）",
                 "在本机启动内置 HTTPS/WSS 服务（默认端口 29481），同局域网浏览器打开即可端到端加密直连，无需公网中继",
                 app.config.lan_web_enabled,

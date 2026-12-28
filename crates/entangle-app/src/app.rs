@@ -19,22 +19,31 @@ use entangle_identity::{
 };
 use entangle_proto::{
     CanonicalKey, ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent,
-    KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, SpecialCombo, TransferDirection,
-    VideoCodecKind,
+    KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, SessionMode, SpecialCombo,
+    TransferDirection, VideoCodecKind,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
     format_mac_address, local_lan_ipv4_addrs, parse_mac_address, send_wake_on_lan,
 };
 use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::autostart;
 use crate::keymap::physical_to_canonical;
-use crate::message::{ConnectedSessionPayload, HomeTab, Message, SessionToolbarMenu};
+use crate::message::{
+    ConnectIntent, ConnectedSessionPayload, HomeTab, Message, OpenedTerminalPayload,
+    SessionToolbarMenu,
+};
 use crate::renderer::pipeline::ViewScaleMode;
+use crate::terminal_keys::encode_terminal_key;
 use crate::tray::{AppTray, TrayAction};
-use crate::ui::{files, home, session, theme};
+use crate::ui::terminal::{
+    TerminalLifecycleEvent, TerminalPanelState, TerminalSelection, TerminalTabState,
+    TerminalTabStatus, TerminalTarget, TerminalWindowState, default_terminal_dims,
+};
+use crate::ui::{files, home, session, terminal, theme};
 use crate::updater::{
     DEFAULT_GITHUB_REPO, ReleaseUpdateInfo, check_for_github_update, open_url_in_browser,
 };
@@ -45,6 +54,17 @@ const APP_ICON_DOCK_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 fn app_window_icon() -> Option<window::Icon> {
     window::icon::from_file_data(APP_ICON_PNG, None).ok()
+}
+
+fn open_main_window() -> Task<Message> {
+    let (_, open_task) = window::open(window::Settings {
+        size: Size::new(1140.0, 720.0),
+        maximized: true,
+        min_size: Some(Size::new(900.0, 580.0)),
+        icon: app_window_icon(),
+        ..window::Settings::default()
+    });
+    open_task.map(Message::MainWindowOpened)
 }
 
 /// On macOS, `winit` ignores per-window icons; when running a bare binary via `cargo run`
@@ -120,6 +140,18 @@ pub enum WindowKind {
     Main,
     Session(Box<SessionWindowState>),
     Files(Box<FilesWindowState>),
+    Terminal(Box<TerminalWindowState>),
+}
+
+pub enum PendingTerminalInit {
+    New {
+        handle: ClientSessionHandle,
+        cwd: Option<String>,
+    },
+    Migrated {
+        handle: ClientSessionHandle,
+        panel: TerminalPanelState,
+    },
 }
 
 const TOOLBAR_LOGICAL_HEIGHT: f32 = 42.0;
@@ -152,6 +184,7 @@ pub struct SessionWindowState {
     pub session_notice_at: Option<Instant>,
     pub toolbar_visible: bool,
     pub open_toolbar_menu: Option<SessionToolbarMenu>,
+    pub terminal_drawer: Option<TerminalPanelState>,
     pub last_frame_id: u64,
     last_refresh_probe: Option<Instant>,
     pub reconnect: Option<ReconnectState>,
@@ -167,6 +200,11 @@ impl SessionWindowState {
             (self.logical_size.height - TOOLBAR_LOGICAL_HEIGHT).max(200.0)
         } else {
             self.logical_size.height.max(200.0)
+        };
+        let canvas_h = if self.terminal_drawer.is_some() {
+            (canvas_h * 0.6).max(200.0)
+        } else {
+            canvas_h
         };
         let phys_w = ((self.logical_size.width * sf).round() as u32 & !1).max(320);
         let phys_h = ((canvas_h * sf).round() as u32 & !1).max(200);
@@ -256,7 +294,9 @@ pub struct EntangleApp {
     /// `(handle, optional forced display_id for secondary pop-out window)`
     pub pending_sessions: BTreeMap<u64, (ClientSessionHandle, Option<u32>)>,
     pub pending_files: BTreeMap<u64, ClientSessionHandle>,
+    pub pending_terminals: BTreeMap<u64, PendingTerminalInit>,
     pub next_session_key: u64,
+    pub next_terminal_tab_id: u64,
 
     // Home UI state
     pub system_theme_mode: iced::theme::Mode,
@@ -296,10 +336,12 @@ pub struct EntangleApp {
     tray_tx: mpsc::UnboundedSender<TrayAction>,
     tray_rx: mpsc::UnboundedReceiver<TrayAction>,
 
-    // Event receiver from HostService & File Transfers
+    // Event receiver from HostService, File Transfers & Remote Terminals
     host_events_rx: tokio::sync::broadcast::Receiver<HostEvent>,
     transfer_progress_tx: mpsc::Sender<(window::Id, TransferProgress)>,
     transfer_progress_rx: mpsc::Receiver<(window::Id, TransferProgress)>,
+    terminal_lifecycle_tx: mpsc::UnboundedSender<(u64, TerminalLifecycleEvent)>,
+    terminal_lifecycle_rx: mpsc::UnboundedReceiver<(u64, TerminalLifecycleEvent)>,
 }
 
 impl EntangleApp {
@@ -345,6 +387,7 @@ impl EntangleApp {
         let current_pin = host.current_pin();
         let host_enabled = host.is_host_enabled();
         let (transfer_progress_tx, transfer_progress_rx) = mpsc::channel(128);
+        let (terminal_lifecycle_tx, terminal_lifecycle_rx) = mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = mpsc::unbounded_channel();
 
         // Sync auto_start toggle with actual OS login-item state
@@ -360,13 +403,7 @@ impl EntangleApp {
         if args.minimized {
             boot_tasks.push(Task::done(Message::Tick));
         } else {
-            let (_id, open_task) = window::open(window::Settings {
-                size: Size::new(1140.0, 720.0),
-                min_size: Some(Size::new(900.0, 580.0)),
-                icon: app_window_icon(),
-                ..window::Settings::default()
-            });
-            boot_tasks.push(open_task.map(Message::MainWindowOpened));
+            boot_tasks.push(open_main_window());
         }
         let check_updates_now = config.check_updates_on_startup;
         if check_updates_now {
@@ -392,7 +429,9 @@ impl EntangleApp {
             main_window: None,
             pending_sessions: BTreeMap::new(),
             pending_files: BTreeMap::new(),
+            pending_terminals: BTreeMap::new(),
             next_session_key: 1,
+            next_terminal_tab_id: 1,
             system_theme_mode: iced::theme::Mode::None,
             home_tab: initial_tab,
             host_enabled,
@@ -430,6 +469,8 @@ impl EntangleApp {
             host_events_rx,
             transfer_progress_tx,
             transfer_progress_rx,
+            terminal_lifecycle_tx,
+            terminal_lifecycle_rx,
         };
 
         apply_macos_dock_icon();
@@ -450,7 +491,18 @@ impl EntangleApp {
                 format!("{kind} · {} ({})", s.handle.host_name, s.handle.host_device_id)
             }
             Some(WindowKind::Files(f)) => {
-                format!("文件传输 · {}", f.handle.host_name)
+                if f.handle.is_headless() {
+                    format!("文件传输 (免画面) · {}", f.handle.host_name)
+                } else {
+                    format!("文件传输 · {}", f.handle.host_name)
+                }
+            }
+            Some(WindowKind::Terminal(t)) => {
+                if t.handle.is_headless() {
+                    format!("远程终端 (免画面) · {}", t.handle.host_name)
+                } else {
+                    format!("远程终端 · {}", t.handle.host_name)
+                }
             }
             None => "Computer Entangle".into(),
         }
@@ -511,21 +563,47 @@ impl EntangleApp {
             subs.push(window::frames().map(Message::RadarAnimFrame));
         }
 
-        // Event-driven video frame & cursor shape wakeup: renders immediately when each decoded
-        // frame or remote cursor shape change arrives with ~0% idle CPU when static.
+        // Event-driven video frame, cursor shape & terminal PTY output wakeup:
+        // renders immediately on arrival with ~0% idle CPU when static.
         for kind in self.windows.values() {
-            if let WindowKind::Session(s) = kind {
-                let data = FrameWatchSubscription {
-                    session_key: s.session_key,
-                    rx: s.handle.frame_subscription(),
-                };
-                subs.push(Subscription::run_with(data, build_frame_watch_stream));
+            match kind {
+                WindowKind::Session(s) => {
+                    let data = FrameWatchSubscription {
+                        session_key: s.session_key,
+                        rx: s.handle.frame_subscription(),
+                    };
+                    subs.push(Subscription::run_with(data, build_frame_watch_stream));
 
-                let cur_data = CursorWatchSubscription {
-                    session_key: s.session_key,
-                    rx: s.handle.cursor_subscription(),
-                };
-                subs.push(Subscription::run_with(cur_data, build_cursor_watch_stream));
+                    let cur_data = CursorWatchSubscription {
+                        session_key: s.session_key,
+                        rx: s.handle.cursor_subscription(),
+                    };
+                    subs.push(Subscription::run_with(cur_data, build_cursor_watch_stream));
+
+                    if let Some(panel) = &s.terminal_drawer {
+                        for tab in &panel.tabs {
+                            subs.push(Subscription::run_with(
+                                TerminalWatchSubscription {
+                                    tab_id: tab.tab_id,
+                                    rx: tab.version_rx.clone(),
+                                },
+                                build_terminal_watch_stream,
+                            ));
+                        }
+                    }
+                }
+                WindowKind::Terminal(t) => {
+                    for tab in &t.panel.tabs {
+                        subs.push(Subscription::run_with(
+                            TerminalWatchSubscription {
+                                tab_id: tab.tab_id,
+                                rx: tab.version_rx.clone(),
+                            },
+                            build_terminal_watch_stream,
+                        ));
+                    }
+                }
+                WindowKind::Main | WindowKind::Files(_) => {}
             }
         }
 
@@ -538,6 +616,7 @@ impl EntangleApp {
             Some(WindowKind::Main) => home::view_home(self),
             Some(WindowKind::Session(s)) => session::view_session(window_id, s, p),
             Some(WindowKind::Files(f)) => files::view_files(window_id, f, p),
+            Some(WindowKind::Terminal(t)) => terminal::view_terminal_window(window_id, t, p),
             None => home::view_home(self),
         }
     }
@@ -616,6 +695,7 @@ impl EntangleApp {
                         session_notice_at: None,
                         toolbar_visible: true,
                         open_toolbar_menu: None,
+                        terminal_drawer: None,
                         last_frame_id: 0,
                         last_refresh_probe: None,
                         reconnect: None,
@@ -718,6 +798,47 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::TerminalWindowOpened {
+                window_id,
+                session_key,
+            } => {
+                if let Some(init) = self.pending_terminals.remove(&session_key) {
+                    match init {
+                        PendingTerminalInit::New { handle, cwd } => {
+                            let (cols, rows) = default_terminal_dims();
+                            let tab_id = self.next_terminal_tab_id;
+                            self.next_terminal_tab_id += 1;
+                            let tab = TerminalTabState::new(tab_id, cols, rows, cwd.clone());
+                            let state = TerminalWindowState {
+                                handle: handle.clone(),
+                                panel: TerminalPanelState::new(tab),
+                                disconnect_notice: None,
+                            };
+                            self.windows
+                                .insert(window_id, WindowKind::Terminal(Box::new(state)));
+                            return spawn_open_terminal_task(
+                                TerminalTarget::Window(window_id),
+                                handle,
+                                tab_id,
+                                cols,
+                                rows,
+                                cwd,
+                            );
+                        }
+                        PendingTerminalInit::Migrated { handle, mut panel } => {
+                            panel.focused = true;
+                            let state = TerminalWindowState {
+                                handle,
+                                panel,
+                                disconnect_notice: None,
+                            };
+                            self.windows
+                                .insert(window_id, WindowKind::Terminal(Box::new(state)));
+                        }
+                    }
+                }
+                Task::none()
+            }
             Message::WindowClosed(id) => {
                 if let Some(kind) = self.windows.remove(&id) {
                     match kind {
@@ -729,7 +850,10 @@ impl EntangleApp {
                             }
                             return self.shutdown_and_exit();
                         }
-                        WindowKind::Session(s) => {
+                        WindowKind::Session(mut s) => {
+                            if let Some(panel) = &mut s.terminal_drawer {
+                                panel.close_all();
+                            }
                             let host_id = s.handle.host_device_id.clone();
                             let was_secondary = s.is_secondary_display_window;
                             if was_secondary {
@@ -746,6 +870,19 @@ impl EntangleApp {
                         WindowKind::Files(f) => {
                             for flag in f.cancel_flags.values() {
                                 flag.store(true, Ordering::Relaxed);
+                            }
+                            if f.handle.is_headless()
+                                && !self.has_window_using_session(f.handle.session_uid())
+                            {
+                                f.handle.disconnect();
+                            }
+                        }
+                        WindowKind::Terminal(mut t) => {
+                            t.panel.close_all();
+                            if t.handle.is_headless()
+                                && !self.has_window_using_session(t.handle.session_uid())
+                            {
+                                t.handle.disconnect();
                             }
                         }
                     }
@@ -813,11 +950,29 @@ impl EntangleApp {
                     return Task::none();
                 }
 
+                // Terminal window events: direct keyboard input, copy/paste, tab & window shortcuts
+                if matches!(self.windows.get(&window_id), Some(WindowKind::Terminal(_))) {
+                    return self.handle_terminal_window_event(window_id, event);
+                }
+
                 let Some(WindowKind::Session(sess)) = self.windows.get_mut(&window_id) else {
                     return Task::none();
                 };
                 if sess.handle.is_system_service_only() {
                     return Task::none();
+                }
+                // Route keyboard events to the in-session terminal drawer while it has focus
+                if sess.terminal_drawer.as_ref().is_some_and(|p| p.focused) {
+                    match &event {
+                        Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+                            let target = TerminalTarget::SessionDrawer(window_id);
+                            return self.handle_terminal_key_event(target, event);
+                        }
+                        Event::Keyboard(keyboard::Event::KeyReleased { .. }) => {
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
                 }
                 match event {
                     Event::Window(window::Event::Resized(new_size)) => {
@@ -952,6 +1107,10 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::TerminalOutputReady(_tab_id) => {
+                self.drain_terminal_lifecycle_events();
+                Task::none()
+            }
             Message::CursorShapeChanged => {
                 // Redraw session view so Iced immediately applies updated mouse::Interaction
                 Task::none()
@@ -1006,10 +1165,11 @@ impl EntangleApp {
                 while let Ok(ev) = self.host_events_rx.try_recv() {
                     self.handle_host_event(ev);
                 }
-                // Drain file transfer progress updates
+                // Drain file transfer progress updates & remote terminal lifecycle events
                 while let Ok((win_id, prog)) = self.transfer_progress_rx.try_recv() {
                     self.apply_transfer_progress(win_id, prog);
                 }
+                self.drain_terminal_lifecycle_events();
                 // Auto-dismiss transient UI feedback states
                 if let Some((_, at)) = self.copied_feedback
                     && at.elapsed() >= Duration::from_secs(2)
@@ -1031,6 +1191,33 @@ impl EntangleApp {
                 let now = Instant::now();
 
                 for (wid, kind) in &mut self.windows {
+                    match kind {
+                        WindowKind::Files(f) if f.handle.is_headless() && !f.handle.is_connected() => {
+                            if f.remote_error.is_none() {
+                                let msg = match f.handle.disconnect_kind() {
+                                    DisconnectKind::RemoteClosed(r) => {
+                                        format!("{} 已断开免画面直连: {r}", f.handle.host_name)
+                                    }
+                                    _ => format!("与 {} 的免画面直连已断开", f.handle.host_name),
+                                };
+                                f.remote_error = Some(msg);
+                            }
+                            continue;
+                        }
+                        WindowKind::Terminal(t) if !t.handle.is_connected() => {
+                            if t.disconnect_notice.is_none() {
+                                let msg = match t.handle.disconnect_kind() {
+                                    DisconnectKind::RemoteClosed(r) => {
+                                        format!("{} 已结束连接: {r}", t.handle.host_name)
+                                    }
+                                    _ => format!("与 {} 的连接已断开", t.handle.host_name),
+                                };
+                                t.disconnect_notice = Some(msg);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let WindowKind::Session(s) = kind else {
                         continue;
                     };
@@ -1264,98 +1451,23 @@ impl EntangleApp {
                 self.connect_error = None;
                 Task::none()
             }
+            Message::LanQuickConnect { peer, intent } => {
+                self.connect_addr = peer.addr.to_string();
+                self.selected_peer_id = Some(peer.device_id);
+                self.connect_error = None;
+                self.start_connect(intent)
+            }
             Message::SelectRecentAddr(addr) => {
                 self.connect_addr = addr;
                 self.selected_peer_id = None;
                 self.connect_error = None;
                 Task::none()
             }
-            Message::ConnectSubmitted => {
-                if self.connecting {
-                    return Task::none();
-                }
-                let raw = self.connect_addr.trim().to_string();
-                if raw.is_empty() {
-                    self.connect_error =
-                        Some("请输入目标局域网 IP:端口 或公网设备码 (ENT-XXX-XXX-XXX)".into());
-                    return Task::none();
-                }
-
-                let (locator, display_target) = if let Some(dev_id) = parse_wan_device_id(&raw) {
-                    if !self.config.wan.enabled || self.config.wan.signaling_url.trim().is_empty() {
-                        self.connect_error = Some(
-                            "通过设备码跨公网连接前，请先在「设置与安全」启用并配置 Cloudflare 信令服务器".into(),
-                        );
-                        return Task::none();
-                    }
-                    let target_str = dev_id.as_str().to_string();
-                    (
-                        EndpointLocator::WanPeer {
-                            device_id: dev_id,
-                            signaling_url: self.config.wan.signaling_url.clone(),
-                            ice_servers: self.config.wan.stun_servers.clone(),
-                            relay_fallback: None,
-                        },
-                        target_str,
-                    )
-                } else {
-                    let normalized = if raw.contains(':') {
-                        raw.clone()
-                    } else {
-                        format!("{raw}:{}", entangle_proto::DEFAULT_PORT)
-                    };
-                    let addr: SocketAddr = match normalized.parse() {
-                        Ok(a) => a,
-                        Err(_) => {
-                            self.connect_error = Some(format!(
-                                "无效的地址或设备码: {normalized}（示例: 192.168.1.20:29480 或 ENT-123-456-789）"
-                            ));
-                            return Task::none();
-                        }
-                    };
-                    (
-                        EndpointLocator::LanDirect {
-                            addr,
-                            expected_device_id: self.selected_peer_id.clone(),
-                        },
-                        normalized,
-                    )
-                };
-
-                self.connecting = true;
-                self.connect_error = None;
-
-                let transport = self.transport.clone();
-                let identity = self.identity.clone();
-                let req = ConnectRequest {
-                    locator,
-                    pin_or_password: if self.connect_pin.trim().is_empty() {
-                        None
-                    } else {
-                        Some(self.connect_pin.trim().to_string())
-                    },
-                    request_trust: self.remember_trust,
-                    device_name: self.config.device_name.clone(),
-                    preferred_codec: Some(self.config.preferred_codec),
-                    enable_audio: self.config.audio_enabled,
-                    enable_clipboard: self.config.clipboard_sync_enabled,
-                };
-
-                Task::perform(
-                    async move {
-                        ClientSessionHandle::connect(&transport, &identity, req)
-                            .await
-                            .map(|handle| ConnectedSessionPayload { handle })
-                            .map_err(|e| e.to_string())
-                    },
-                    move |result| Message::ConnectFinished {
-                        target_addr: display_target,
-                        result,
-                    },
-                )
-            }
+            Message::ConnectSubmitted => self.start_connect(ConnectIntent::Desktop),
+            Message::ConnectWithIntent(intent) => self.start_connect(intent),
             Message::ConnectFinished {
                 target_addr,
+                intent,
                 result,
             } => {
                 self.connecting = false;
@@ -1377,25 +1489,40 @@ impl EntangleApp {
                         let _ = self.store.save(&self.config);
                         self.host.update_config(|c| *c = self.config.clone());
 
-                        let session_key = self.next_session_key;
-                        self.next_session_key += 1;
-                        let size = if handle.is_system_service_only() {
-                            Size::new(640.0, 420.0)
-                        } else {
-                            Size::new(1280.0, 780.0)
-                        };
-                        self.pending_sessions.insert(session_key, (handle, None));
+                        match intent {
+                            ConnectIntent::Desktop => {
+                                let session_key = self.next_session_key;
+                                self.next_session_key += 1;
+                                let size = if handle.is_system_service_only() {
+                                    Size::new(640.0, 420.0)
+                                } else {
+                                    Size::new(1280.0, 780.0)
+                                };
+                                self.pending_sessions.insert(session_key, (handle, None));
 
-                        let (_id, open_task) = window::open(window::Settings {
-                            size,
-                            min_size: Some(Size::new(640.0, 420.0)),
-                            icon: app_window_icon(),
-                            ..window::Settings::default()
-                        });
-                        open_task.map(move |window_id| Message::SessionWindowOpened {
-                            window_id,
-                            session_key,
-                        })
+                                let (_id, open_task) = window::open(window::Settings {
+                                    size,
+                                    min_size: Some(Size::new(640.0, 420.0)),
+                                    icon: app_window_icon(),
+                                    ..window::Settings::default()
+                                });
+                                open_task.map(move |window_id| Message::SessionWindowOpened {
+                                    window_id,
+                                    session_key,
+                                })
+                            }
+                            ConnectIntent::FilesOnly => self.open_files_window_for_handle(handle),
+                            ConnectIntent::TerminalOnly => {
+                                if !handle.supports_terminal() {
+                                    handle.disconnect();
+                                    self.connect_error = Some(
+                                        "被控端未开启轻量远程终端（请在对方「设置」中启用）".into(),
+                                    );
+                                    return Task::none();
+                                }
+                                self.open_terminal_window_for_handle(handle, None)
+                            }
+                        }
                     }
                     Err(err) => {
                         self.connect_error = Some(format!("连接失败: {err}"));
@@ -1700,27 +1827,71 @@ impl EntangleApp {
                 Task::none()
             }
             Message::SessionOpenFileManager(win_id) => {
-                let (key, handle) = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                let handle = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.open_toolbar_menu = None;
-                    (s.session_key, s.handle.clone())
+                    s.handle.clone()
                 } else {
                     return Task::none();
                 };
-                if let Some((&existing_id, _)) = self.windows.iter().find(|(_, kind)| {
-                    matches!(kind, WindowKind::Files(f) if f.handle.host_device_id == handle.host_device_id)
-                }) {
-                    return window::gain_focus(existing_id);
+                self.open_files_window_for_handle(handle)
+            }
+            Message::SessionToggleTerminalDrawer(win_id) => {
+                let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
+                };
+                s.open_toolbar_menu = None;
+                if let Some(mut panel) = s.terminal_drawer.take() {
+                    panel.close_all();
+                    s.sync_viewport_to_host();
+                    return Task::none();
                 }
-                self.pending_files.insert(key, handle);
+                if !s.handle.supports_terminal() {
+                    s.set_notice("对端未开启或不支持轻量远程终端");
+                    return Task::none();
+                }
+                let (cols, rows) = default_terminal_dims();
+                let tab_id = self.next_terminal_tab_id;
+                self.next_terminal_tab_id += 1;
+                let tab = TerminalTabState::new(tab_id, cols, rows, None);
+                s.ime_preedit.clear();
+                s.suppressed_keys.clear();
+                s.handle.send_input(InputEvent::ReleaseAll);
+                s.terminal_drawer = Some(TerminalPanelState::new(tab));
+                s.sync_viewport_to_host();
+                let handle = s.handle.clone();
+                spawn_open_terminal_task(
+                    TerminalTarget::SessionDrawer(win_id),
+                    handle,
+                    tab_id,
+                    cols,
+                    rows,
+                    None,
+                )
+            }
+            Message::SessionPopOutTerminal(win_id) => {
+                let (handle, panel) =
+                    if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                        let Some(panel) = s.terminal_drawer.take() else {
+                            return Task::none();
+                        };
+                        s.sync_viewport_to_host();
+                        (s.handle.clone(), panel)
+                    } else {
+                        return Task::none();
+                    };
+                let session_key = self.next_session_key;
+                self.next_session_key += 1;
+                self.pending_terminals
+                    .insert(session_key, PendingTerminalInit::Migrated { handle, panel });
                 let (_id, open_task) = window::open(window::Settings {
-                    size: Size::new(980.0, 620.0),
-                    min_size: Some(Size::new(720.0, 480.0)),
+                    size: Size::new(920.0, 580.0),
+                    min_size: Some(Size::new(620.0, 380.0)),
                     icon: app_window_icon(),
                     ..window::Settings::default()
                 });
-                open_task.map(move |window_id| Message::FilesWindowOpened {
+                open_task.map(move |window_id| Message::TerminalWindowOpened {
                     window_id,
-                    session_key: key,
+                    session_key,
                 })
             }
             Message::SessionReconnectNow(win_id) => {
@@ -1797,6 +1968,19 @@ impl EntangleApp {
 
             // --- File Manager Window ---
             Message::FilesClose(win_id) => window::close(win_id),
+            Message::FilesOpenTerminal { window_id, cwd } => {
+                let handle = match self.windows.get(&window_id) {
+                    Some(WindowKind::Files(f)) => f.handle.clone(),
+                    _ => return Task::none(),
+                };
+                if !handle.supports_terminal() {
+                    if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                        f.remote_error = Some("对端未开启或不支持轻量远程终端".into());
+                    }
+                    return Task::none();
+                }
+                self.open_terminal_window_for_handle(handle, cwd)
+            }
             Message::FilesLocalNavigate(win_id, path) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
                     match list_dir(&path) {
@@ -2292,6 +2476,258 @@ impl EntangleApp {
                 Task::none()
             }
 
+            // --- Lightweight Remote Terminal ---
+            Message::TerminalCloseWindow(win_id) => window::close(win_id),
+            Message::TerminalOpenFileManager(win_id) => {
+                let handle = match self.windows.get(&win_id) {
+                    Some(WindowKind::Terminal(t)) => t.handle.clone(),
+                    _ => return Task::none(),
+                };
+                self.open_files_window_for_handle(handle)
+            }
+            Message::TerminalSelectTab { target, index } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && index < panel.tabs.len()
+                {
+                    panel.active_tab = index;
+                    panel.focused = true;
+                }
+                Task::none()
+            }
+            Message::TerminalNewTab { target, cwd } => {
+                let Some(handle) = self.terminal_session_handle(target) else {
+                    return Task::none();
+                };
+                let tab_id = self.next_terminal_tab_id;
+                self.next_terminal_tab_id += 1;
+                let (cols, rows) = self
+                    .terminal_panel_mut(target)
+                    .and_then(|p| p.active().map(|t| (t.cols, t.rows)))
+                    .unwrap_or_else(default_terminal_dims);
+                let tab = TerminalTabState::new(tab_id, cols, rows, cwd.clone());
+                if let Some(panel) = self.terminal_panel_mut(target) {
+                    panel.tabs.push(tab);
+                    panel.active_tab = panel.tabs.len() - 1;
+                    panel.focused = true;
+                }
+                spawn_open_terminal_task(target, handle, tab_id, cols, rows, cwd)
+            }
+            Message::TerminalCloseTab { target, tab_id } => {
+                let mut should_close_container = false;
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(pos) = panel.tabs.iter().position(|t| t.tab_id == tab_id)
+                {
+                    let mut removed = panel.tabs.remove(pos);
+                    removed.close();
+                    if panel.tabs.is_empty() {
+                        should_close_container = true;
+                    } else if panel.active_tab >= panel.tabs.len() {
+                        panel.active_tab = panel.tabs.len() - 1;
+                    }
+                }
+                if should_close_container {
+                    match target {
+                        TerminalTarget::Window(win_id) => return window::close(win_id),
+                        TerminalTarget::SessionDrawer(win_id) => {
+                            if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                                s.terminal_drawer = None;
+                                s.sync_viewport_to_host();
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TerminalRestartTab { target, tab_id } => {
+                let Some(handle) = self.terminal_session_handle(target) else {
+                    return Task::none();
+                };
+                let (cols, rows, cwd) = {
+                    let Some(panel) = self.terminal_panel_mut(target) else {
+                        return Task::none();
+                    };
+                    let Some(tab) = panel.tab_by_id_mut(tab_id) else {
+                        return Task::none();
+                    };
+                    tab.reset_for_reconnect();
+                    (tab.cols, tab.rows, tab.requested_cwd.clone())
+                };
+                spawn_open_terminal_task(target, handle, tab_id, cols, rows, cwd)
+            }
+            Message::TerminalStreamReady {
+                target,
+                tab_id,
+                result,
+            } => {
+                let lifecycle_tx = self.terminal_lifecycle_tx.clone();
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    match result {
+                        Ok(payload) => {
+                            if let Some(ev_rx) = payload.events.lock().take() {
+                                tab.attach_stream(payload.stream, ev_rx, lifecycle_tx);
+                            }
+                        }
+                        Err(e) => {
+                            tab.status = TerminalTabStatus::Error(e);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TerminalResized {
+                target,
+                tab_id,
+                cols,
+                rows,
+            } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.resize(cols, rows);
+                }
+                Task::none()
+            }
+            Message::TerminalFocus(target, focused) => {
+                if let Some(panel) = self.terminal_panel_mut(target) {
+                    panel.focused = focused;
+                }
+                if focused
+                    && let TerminalTarget::SessionDrawer(win_id) = target
+                    && let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                {
+                    s.ime_preedit.clear();
+                    s.suppressed_keys.clear();
+                    s.handle.send_input(InputEvent::ReleaseAll);
+                }
+                Task::none()
+            }
+            Message::TerminalSelectionStart {
+                target,
+                tab_id,
+                pos,
+            } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.selection = Some(TerminalSelection {
+                        start: pos,
+                        end: pos,
+                    });
+                    tab.selecting = true;
+                }
+                Task::none()
+            }
+            Message::TerminalSelectionUpdate {
+                target,
+                tab_id,
+                pos,
+            } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                    && tab.selecting
+                    && let Some(sel) = &mut tab.selection
+                {
+                    sel.end = pos;
+                }
+                Task::none()
+            }
+            Message::TerminalSelectionEnd { target, tab_id } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.selecting = false;
+                    if tab.selection.is_some_and(|s| s.is_single_cell()) {
+                        tab.selection = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::TerminalScroll {
+                target,
+                tab_id,
+                delta_lines,
+            } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.scroll_by(delta_lines);
+                }
+                Task::none()
+            }
+            Message::TerminalScrollToBottom { target, tab_id } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.set_scrollback(0);
+                }
+                Task::none()
+            }
+            Message::TerminalCopySelection(target) => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.active_mut()
+                    && let Some(text) = tab.selected_text()
+                {
+                    tab.selection = None;
+                    return iced::clipboard::write(text);
+                }
+                Task::none()
+            }
+            Message::TerminalPasteClipboard(target) => {
+                iced::clipboard::read().map(move |text| Message::TerminalPasteText { target, text })
+            }
+            Message::TerminalPasteText { target, text } => {
+                if let Some(txt) = text
+                    && let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.active_mut()
+                {
+                    tab.send_paste(&txt);
+                }
+                Task::none()
+            }
+            Message::TerminalZoom { target, delta } => {
+                if let Some(panel) = self.terminal_panel_mut(target) {
+                    panel.font_size = (panel.font_size + delta).clamp(10.0, 22.0);
+                }
+                Task::none()
+            }
+            Message::TerminalImePreedit {
+                target,
+                tab_id,
+                text,
+            } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.ime_preedit = text;
+                }
+                Task::none()
+            }
+            Message::TerminalImeCommit {
+                target,
+                tab_id,
+                text,
+            } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.ime_preedit.clear();
+                    if !text.is_empty() {
+                        tab.send_bytes(text.into_bytes());
+                    }
+                }
+                Task::none()
+            }
+            Message::TerminalImeClosed { target, tab_id } => {
+                if let Some(panel) = self.terminal_panel_mut(target)
+                    && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                {
+                    tab.ime_preedit.clear();
+                }
+                Task::none()
+            }
+
             // --- Address Book & Wake-on-LAN ---
             Message::AddressBookStartAdd => {
                 self.address_book_editor = Some(AddressBookEditor::default());
@@ -2511,33 +2947,10 @@ impl EntangleApp {
                 Task::none()
             }
             Message::AddressBookConnect(id) => {
-                let Some(entry) = self.config.address_book.iter().find(|e| e.id == id).cloned()
-                else {
-                    return Task::none();
-                };
-                // Smart route selection: prefer live LAN mDNS address -> WAN DeviceId -> saved addr
-                let lan_peer = self.discovered_peers.iter().find(|p| {
-                    entry.device_id.as_ref() == Some(&p.device_id)
-                        || (!entry.addr.is_empty() && p.addr.to_string() == entry.addr)
-                });
-                if let Some(peer) = lan_peer {
-                    self.connect_addr = peer.addr.to_string();
-                    self.selected_peer_id = Some(peer.device_id.clone());
-                } else if let Some(ref dev_id) = entry.device_id
-                    && self.config.wan.enabled
-                    && !self.config.wan.signaling_url.trim().is_empty()
-                {
-                    self.connect_addr = dev_id.as_str().to_string();
-                    self.selected_peer_id = Some(dev_id.clone());
-                } else if !entry.addr.is_empty() {
-                    self.connect_addr = entry.addr;
-                    self.selected_peer_id = entry.device_id;
-                } else if let Some(dev_id) = entry.device_id {
-                    self.connect_addr = dev_id.as_str().to_string();
-                    self.selected_peer_id = Some(dev_id);
-                }
-                self.connect_error = None;
-                Task::done(Message::ConnectSubmitted)
+                self.connect_address_book_entry(&id, ConnectIntent::Desktop)
+            }
+            Message::AddressBookConnectWithIntent(id, intent) => {
+                self.connect_address_book_entry(&id, intent)
             }
             Message::AddressBookRefreshPresence => {
                 self.query_all_saved_presence();
@@ -2599,6 +3012,11 @@ impl EntangleApp {
             }
             Message::SettingToggleAllowPrivacyMode(v) => {
                 self.config.allow_privacy_mode = v;
+                self.persist_config();
+                Task::none()
+            }
+            Message::SettingToggleAllowRemoteTerminal(v) => {
+                self.config.allow_remote_terminal = v;
                 self.persist_config();
                 Task::none()
             }
@@ -2817,13 +3235,7 @@ impl EntangleApp {
                 if let Some(id) = self.main_window {
                     window::gain_focus(id)
                 } else {
-                    let (_id, open_task) = window::open(window::Settings {
-                        size: Size::new(1140.0, 720.0),
-                        min_size: Some(Size::new(900.0, 580.0)),
-                        icon: app_window_icon(),
-                        ..window::Settings::default()
-                    });
-                    open_task.map(Message::MainWindowOpened)
+                    open_main_window()
                 }
             }
             TrayAction::ToggleHostEnabled => {
@@ -2854,9 +3266,24 @@ impl EntangleApp {
 
     fn shutdown_and_exit(&mut self) -> Task<Message> {
         self.tray = None;
-        for w in self.windows.values() {
-            if let WindowKind::Session(s) = w {
-                s.handle.disconnect();
+        for w in self.windows.values_mut() {
+            match w {
+                WindowKind::Session(s) => {
+                    if let Some(panel) = &mut s.terminal_drawer {
+                        panel.close_all();
+                    }
+                    s.handle.disconnect();
+                }
+                WindowKind::Files(f) if f.handle.is_headless() => {
+                    f.handle.disconnect();
+                }
+                WindowKind::Terminal(t) => {
+                    t.panel.close_all();
+                    if t.handle.is_headless() {
+                        t.handle.disconnect();
+                    }
+                }
+                WindowKind::Main | WindowKind::Files(_) => {}
             }
         }
         if let Some(disc) = self.discovery.take() {
@@ -2864,6 +3291,357 @@ impl EntangleApp {
         }
         self.transport.close();
         iced::exit()
+    }
+
+    fn start_connect(&mut self, intent: ConnectIntent) -> Task<Message> {
+        if self.connecting {
+            return Task::none();
+        }
+        let raw = self.connect_addr.trim().to_string();
+        if raw.is_empty() {
+            self.connect_error =
+                Some("请输入目标局域网 IP:端口 或公网设备码 (ENT-XXX-XXX-XXX)".into());
+            return Task::none();
+        }
+
+        let (locator, display_target) = if let Some(dev_id) = parse_wan_device_id(&raw) {
+            if !self.config.wan.enabled || self.config.wan.signaling_url.trim().is_empty() {
+                self.connect_error = Some(
+                    "通过设备码跨公网连接前，请先在「设置与安全」启用并配置 Cloudflare 信令服务器"
+                        .into(),
+                );
+                return Task::none();
+            }
+            let target_str = dev_id.as_str().to_string();
+            (
+                EndpointLocator::WanPeer {
+                    device_id: dev_id,
+                    signaling_url: self.config.wan.signaling_url.clone(),
+                    ice_servers: self.config.wan.stun_servers.clone(),
+                    relay_fallback: None,
+                },
+                target_str,
+            )
+        } else {
+            let normalized = if raw.contains(':') {
+                raw.clone()
+            } else {
+                format!("{raw}:{}", entangle_proto::DEFAULT_PORT)
+            };
+            let addr: SocketAddr = match normalized.parse() {
+                Ok(a) => a,
+                Err(_) => {
+                    self.connect_error = Some(format!(
+                        "无效的地址或设备码: {normalized}（示例: 192.168.1.20:29480 或 ENT-123-456-789）"
+                    ));
+                    return Task::none();
+                }
+            };
+            (
+                EndpointLocator::LanDirect {
+                    addr,
+                    expected_device_id: self.selected_peer_id.clone(),
+                },
+                normalized,
+            )
+        };
+
+        self.connecting = true;
+        self.connect_error = None;
+
+        let session_mode = match intent {
+            ConnectIntent::Desktop => SessionMode::Desktop,
+            ConnectIntent::FilesOnly | ConnectIntent::TerminalOnly => SessionMode::Headless,
+        };
+        let transport = self.transport.clone();
+        let identity = self.identity.clone();
+        let req = ConnectRequest {
+            locator,
+            pin_or_password: if self.connect_pin.trim().is_empty() {
+                None
+            } else {
+                Some(self.connect_pin.trim().to_string())
+            },
+            request_trust: self.remember_trust,
+            device_name: self.config.device_name.clone(),
+            preferred_codec: Some(self.config.preferred_codec),
+            enable_audio: session_mode == SessionMode::Desktop && self.config.audio_enabled,
+            enable_clipboard: session_mode == SessionMode::Desktop
+                && self.config.clipboard_sync_enabled,
+            session_mode,
+        };
+
+        Task::perform(
+            async move {
+                ClientSessionHandle::connect(&transport, &identity, req)
+                    .await
+                    .map(|handle| ConnectedSessionPayload { handle })
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::ConnectFinished {
+                target_addr: display_target,
+                intent,
+                result,
+            },
+        )
+    }
+
+    fn connect_address_book_entry(&mut self, id: &str, intent: ConnectIntent) -> Task<Message> {
+        let Some(entry) = self
+            .config
+            .address_book
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+        else {
+            return Task::none();
+        };
+        // Smart route selection: prefer live LAN mDNS address -> WAN DeviceId -> saved addr
+        let lan_peer = self.discovered_peers.iter().find(|p| {
+            entry.device_id.as_ref() == Some(&p.device_id)
+                || (!entry.addr.is_empty() && p.addr.to_string() == entry.addr)
+        });
+        if let Some(peer) = lan_peer {
+            self.connect_addr = peer.addr.to_string();
+            self.selected_peer_id = Some(peer.device_id.clone());
+        } else if let Some(ref dev_id) = entry.device_id
+            && self.config.wan.enabled
+            && !self.config.wan.signaling_url.trim().is_empty()
+        {
+            self.connect_addr = dev_id.as_str().to_string();
+            self.selected_peer_id = Some(dev_id.clone());
+        } else if !entry.addr.is_empty() {
+            self.connect_addr = entry.addr;
+            self.selected_peer_id = entry.device_id;
+        } else if let Some(dev_id) = entry.device_id {
+            self.connect_addr = dev_id.as_str().to_string();
+            self.selected_peer_id = Some(dev_id);
+        }
+        self.connect_error = None;
+        self.start_connect(intent)
+    }
+
+    fn has_window_using_session(&self, session_uid: u64) -> bool {
+        self.windows.values().any(|kind| match kind {
+            WindowKind::Session(s) => s.handle.session_uid() == session_uid,
+            WindowKind::Files(f) => f.handle.session_uid() == session_uid,
+            WindowKind::Terminal(t) => t.handle.session_uid() == session_uid,
+            WindowKind::Main => false,
+        })
+    }
+
+    fn open_files_window_for_handle(&mut self, handle: ClientSessionHandle) -> Task<Message> {
+        if let Some((&existing_id, _)) = self.windows.iter().find(|(_, kind)| {
+            matches!(kind, WindowKind::Files(f) if f.handle.session_uid() == handle.session_uid())
+        }) {
+            return window::gain_focus(existing_id);
+        }
+        let session_key = self.next_session_key;
+        self.next_session_key += 1;
+        self.pending_files.insert(session_key, handle);
+        let (_id, open_task) = window::open(window::Settings {
+            size: Size::new(980.0, 620.0),
+            min_size: Some(Size::new(720.0, 480.0)),
+            icon: app_window_icon(),
+            ..window::Settings::default()
+        });
+        open_task.map(move |window_id| Message::FilesWindowOpened {
+            window_id,
+            session_key,
+        })
+    }
+
+    fn open_terminal_window_for_handle(
+        &mut self,
+        handle: ClientSessionHandle,
+        cwd: Option<String>,
+    ) -> Task<Message> {
+        if let Some((&existing_id, _)) = self.windows.iter().find(|(_, kind)| {
+            matches!(kind, WindowKind::Terminal(t) if t.handle.session_uid() == handle.session_uid())
+        }) {
+            let focus = window::gain_focus(existing_id);
+            if cwd.is_some() {
+                return Task::batch([
+                    focus,
+                    Task::done(Message::TerminalNewTab {
+                        target: TerminalTarget::Window(existing_id),
+                        cwd,
+                    }),
+                ]);
+            }
+            return focus;
+        }
+        let session_key = self.next_session_key;
+        self.next_session_key += 1;
+        self.pending_terminals
+            .insert(session_key, PendingTerminalInit::New { handle, cwd });
+        let (_id, open_task) = window::open(window::Settings {
+            size: Size::new(920.0, 580.0),
+            min_size: Some(Size::new(620.0, 380.0)),
+            icon: app_window_icon(),
+            ..window::Settings::default()
+        });
+        open_task.map(move |window_id| Message::TerminalWindowOpened {
+            window_id,
+            session_key,
+        })
+    }
+
+    fn terminal_panel_mut(&mut self, target: TerminalTarget) -> Option<&mut TerminalPanelState> {
+        match target {
+            TerminalTarget::Window(win_id) => match self.windows.get_mut(&win_id) {
+                Some(WindowKind::Terminal(t)) => Some(&mut t.panel),
+                _ => None,
+            },
+            TerminalTarget::SessionDrawer(win_id) => match self.windows.get_mut(&win_id) {
+                Some(WindowKind::Session(s)) => s.terminal_drawer.as_mut(),
+                _ => None,
+            },
+        }
+    }
+
+    fn terminal_session_handle(&self, target: TerminalTarget) -> Option<ClientSessionHandle> {
+        match target {
+            TerminalTarget::Window(win_id) => match self.windows.get(&win_id) {
+                Some(WindowKind::Terminal(t)) => Some(t.handle.clone()),
+                _ => None,
+            },
+            TerminalTarget::SessionDrawer(win_id) => match self.windows.get(&win_id) {
+                Some(WindowKind::Session(s)) => Some(s.handle.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    fn drain_terminal_lifecycle_events(&mut self) {
+        while let Ok((tab_id, ev)) = self.terminal_lifecycle_rx.try_recv() {
+            for kind in self.windows.values_mut() {
+                match kind {
+                    WindowKind::Terminal(t) => {
+                        if let Some(tab) = t.panel.tab_by_id_mut(tab_id) {
+                            tab.apply_lifecycle(ev);
+                            break;
+                        }
+                    }
+                    WindowKind::Session(s) => {
+                        if let Some(panel) = &mut s.terminal_drawer
+                            && let Some(tab) = panel.tab_by_id_mut(tab_id)
+                        {
+                            tab.apply_lifecycle(ev);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn handle_terminal_window_event(
+        &mut self,
+        window_id: window::Id,
+        event: Event,
+    ) -> Task<Message> {
+        match event {
+            Event::Window(window::Event::Focused) => {
+                if let Some(WindowKind::Terminal(t)) = self.windows.get_mut(&window_id) {
+                    t.panel.focused = true;
+                }
+                Task::none()
+            }
+            Event::Window(window::Event::Unfocused) => {
+                if let Some(WindowKind::Terminal(t)) = self.windows.get_mut(&window_id) {
+                    t.panel.focused = false;
+                    if let Some(tab) = t.panel.active_mut() {
+                        tab.ime_preedit.clear();
+                    }
+                }
+                Task::none()
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+                self.handle_terminal_key_event(TerminalTarget::Window(window_id), event)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_terminal_key_event(
+        &mut self,
+        target: TerminalTarget,
+        event: Event,
+    ) -> Task<Message> {
+        let Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            text,
+            ..
+        }) = event
+        else {
+            return Task::none();
+        };
+
+        let canonical = physical_to_canonical(physical_key);
+        let is_macos = cfg!(target_os = "macos");
+
+        // Window / tab / clipboard shortcuts
+        if matches!(target, TerminalTarget::Window(_))
+            && is_macos
+            && modifiers.logo()
+            && canonical == Some(CanonicalKey::KeyW)
+        {
+            return window::close(target.window_id());
+        }
+        if (is_macos && modifiers.logo() && canonical == Some(CanonicalKey::KeyT))
+            || (!is_macos
+                && modifiers.control()
+                && modifiers.shift()
+                && canonical == Some(CanonicalKey::KeyT))
+        {
+            return Task::done(Message::TerminalNewTab { target, cwd: None });
+        }
+        if (is_macos && modifiers.logo() && canonical == Some(CanonicalKey::KeyC))
+            || (modifiers.control() && modifiers.shift() && canonical == Some(CanonicalKey::KeyC))
+        {
+            return Task::done(Message::TerminalCopySelection(target));
+        }
+        if (is_macos && modifiers.logo() && canonical == Some(CanonicalKey::KeyV))
+            || (modifiers.control() && modifiers.shift() && canonical == Some(CanonicalKey::KeyV))
+        {
+            return Task::done(Message::TerminalPasteClipboard(target));
+        }
+        if (is_macos && modifiers.logo()) || (!is_macos && modifiers.control() && modifiers.shift())
+        {
+            if canonical == Some(CanonicalKey::Equal) {
+                return Task::done(Message::TerminalZoom { target, delta: 1.0 });
+            }
+            if canonical == Some(CanonicalKey::Minus) {
+                return Task::done(Message::TerminalZoom {
+                    target,
+                    delta: -1.0,
+                });
+            }
+        }
+
+        if let Some(panel) = self.terminal_panel_mut(target)
+            && let Some(tab) = panel.active_mut()
+        {
+            // While IME is actively composing preedit text, do not send raw pinyin/kana keys
+            if !tab.ime_preedit.is_empty() && !modifiers.control() && !modifiers.alt() {
+                return Task::none();
+            }
+            let app_cursor = tab.app_cursor_mode();
+            if let Some(bytes) = encode_terminal_key(
+                &key,
+                physical_key,
+                modifiers,
+                text.as_deref(),
+                app_cursor,
+            ) {
+                tab.send_bytes(bytes);
+            }
+        }
+        Task::none()
     }
 
     fn spawn_reconnect_task(&self, window_id: window::Id, req: ConnectRequest) -> Task<Message> {
@@ -3449,6 +4227,57 @@ fn build_cursor_watch_stream(
         let _ = *rx.borrow_and_update();
         Some((Message::CursorShapeChanged, rx))
     })
+}
+
+struct TerminalWatchSubscription {
+    tab_id: u64,
+    rx: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Hash for TerminalWatchSubscription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0x7E51u64.hash(state);
+        self.tab_id.hash(state);
+    }
+}
+
+fn build_terminal_watch_stream(
+    sub: &TerminalWatchSubscription,
+) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let tab_id = sub.tab_id;
+    let rx = sub.rx.clone();
+    iced::futures::stream::unfold(rx, move |mut rx| async move {
+        rx.changed().await.ok()?;
+        let _ = *rx.borrow_and_update();
+        Some((Message::TerminalOutputReady(tab_id), rx))
+    })
+}
+
+fn spawn_open_terminal_task(
+    target: TerminalTarget,
+    handle: ClientSessionHandle,
+    tab_id: u64,
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            handle
+                .open_terminal(cols, rows, None, cwd)
+                .await
+                .map(|(stream, ev_rx)| OpenedTerminalPayload {
+                    stream,
+                    events: Arc::new(Mutex::new(Some(ev_rx))),
+                })
+                .map_err(|e| e.to_string())
+        },
+        move |result| Message::TerminalStreamReady {
+            target,
+            tab_id,
+            result,
+        },
+    )
 }
 
 fn build_exit_signal_stream() -> impl iced::futures::Stream<Item = Message> {

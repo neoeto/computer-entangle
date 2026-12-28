@@ -29,45 +29,114 @@ pub fn view_files<'a>(
         "Esc / Ctrl+W 关闭"
     };
 
-    let header_bar = container(
-        row![
-            icons::icon(icons::FOLDER, 16.0, p.accent_sky),
-            text("文件传输")
-                .size(14)
-                .font(theme::FONT_SEMIBOLD)
-                .color(p.text_primary)
-                .wrapping(Wrapping::None),
+    let telemetry = state.handle.telemetry();
+    let route_short = match telemetry.route {
+        Some(entangle_transport::TransportRouteKind::LanDirect) => "LAN",
+        Some(entangle_transport::TransportRouteKind::WanP2pDirect) => "P2P",
+        Some(entangle_transport::TransportRouteKind::WanRelayed) => "中继",
+        None => "连接中",
+    };
+
+    let mut header_row = row![
+        icons::icon(icons::FOLDER, 16.0, p.accent_sky),
+        text("文件传输")
+            .size(14)
+            .font(theme::FONT_SEMIBOLD)
+            .color(p.text_primary)
+            .wrapping(Wrapping::None),
+        container(
+            row![
+                text(&state.handle.host_name)
+                    .size(11.5)
+                    .font(theme::FONT_MEDIUM)
+                    .color(p.text_primary)
+                    .wrapping(Wrapping::None)
+                    .shaping(Shaping::Advanced),
+                text(format!("({})", state.handle.host_device_id))
+                    .size(11.5)
+                    .font(theme::FONT_MONO)
+                    .color(p.text_secondary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 9])
+        .style(theme::neutral_pill_container),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    if state.handle.is_headless() {
+        let badge_label = if telemetry.rtt_ms > 0.0 {
+            format!("免画面直连 · {route_short} · {:.1}ms", telemetry.rtt_ms)
+        } else {
+            format!("免画面直连 · {route_short}")
+        };
+        header_row = header_row.push(
             container(
-                row![
-                    text(&state.handle.host_name)
-                        .size(11.5)
-                        .font(theme::FONT_MEDIUM)
-                        .color(p.text_primary)
-                        .wrapping(Wrapping::None)
-                        .shaping(Shaping::Advanced),
-                    text(format!("({})", state.handle.host_device_id))
-                        .size(11.5)
-                        .font(theme::FONT_MONO)
-                        .color(p.text_secondary)
-                        .wrapping(Wrapping::None),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
+                text(badge_label)
+                    .size(11)
+                    .font(theme::FONT_MEDIUM)
+                    .wrapping(Wrapping::None),
             )
             .padding([3, 9])
-            .style(theme::neutral_pill_container),
-            Space::new().width(Length::Fill),
+            .style(theme::badge_container(p.accent_green)),
+        );
+    }
+
+    header_row = header_row.push(Space::new().width(Length::Fill));
+
+    if state.handle.supports_terminal() {
+        let cwd = (!state.remote_dir.is_empty()).then(|| state.remote_dir.clone());
+        header_row = header_row.push(
+            tooltip(
+                button(
+                    row![
+                        icons::icon(icons::TERMINAL, 13.0, p.accent_cyan),
+                        text("远程终端")
+                            .size(12)
+                            .font(theme::FONT_MEDIUM)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 11])
+                .style(theme::secondary_button)
+                .on_press(Message::FilesOpenTerminal { window_id, cwd }),
+                container(
+                    text("复用当前加密连接，在远端当前目录打开轻量终端")
+                        .size(11.5)
+                        .color(p.text_primary),
+                )
+                .padding([5, 9])
+                .style(theme::tooltip_container),
+                Position::Bottom,
+            )
+            .gap(6),
+        );
+    }
+
+    header_row = header_row
+        .push(
             text(shortcut_hint)
                 .size(11)
                 .color(p.text_muted)
                 .wrapping(Wrapping::None),
+        )
+        .push(
             button(
                 row![
                     icons::icon(icons::CLOSE, 13.0, p.text_danger_ghost),
-                    text("关闭")
-                        .size(12)
-                        .font(theme::FONT_SEMIBOLD)
-                        .wrapping(Wrapping::None),
+                    text(if state.handle.is_headless() {
+                        "断开关闭"
+                    } else {
+                        "关闭"
+                    })
+                    .size(12)
+                    .font(theme::FONT_SEMIBOLD)
+                    .wrapping(Wrapping::None),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -75,13 +144,12 @@ pub fn view_files<'a>(
             .padding([5, 12])
             .style(theme::danger_ghost_button)
             .on_press(Message::FilesClose(window_id)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 16])
-    .width(Length::Fill)
-    .style(theme::toolbar_container);
+        );
+
+    let header_bar = container(header_row)
+        .padding([8, 16])
+        .width(Length::Fill)
+        .style(theme::toolbar_container);
 
     let local_pane = view_local_pane(window_id, state, p);
     let remote_pane = view_remote_pane(window_id, state, p);

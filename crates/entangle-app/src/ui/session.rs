@@ -142,6 +142,10 @@ pub fn view_session<'a>(
         None
     };
     let menu_open = active_menu.is_some();
+    let terminal_focused = state
+        .terminal_drawer
+        .as_ref()
+        .is_some_and(|panel| panel.focused);
 
     let canvas: Element<'a, Message> = shader(VideoCanvasProgram {
         window_id,
@@ -298,7 +302,7 @@ pub fn view_session<'a>(
     let canvas_area: Element<'a, Message> = {
         let base: Element<'a, Message> = ImeCanvas::new(
             window_id,
-            state.ime_passthrough && !state.view_only && !menu_open,
+            state.ime_passthrough && !state.view_only && !menu_open && !terminal_focused,
             canvas_core,
         )
         .into();
@@ -515,7 +519,7 @@ pub fn view_session<'a>(
 
         bar = bar.push(toolbar_sep());
 
-        // Direct high-frequency action: File Manager
+        // Direct high-frequency action: File Manager & Remote Terminal
         bar = bar.push(with_tooltip(
             button(
                 row![
@@ -534,6 +538,44 @@ pub fn view_session<'a>(
             "打开双栏文件传输管理器",
             p,
         ));
+
+        if !state.is_secondary_display_window && state.handle.supports_terminal() {
+            let term_open = state.terminal_drawer.is_some();
+            bar = bar.push(with_tooltip(
+                button(
+                    row![
+                        icons::icon(
+                            icons::TERMINAL,
+                            13.5,
+                            if term_open {
+                                active_tb_accent
+                            } else {
+                                p.accent_cyan
+                            },
+                        ),
+                        text("终端")
+                            .size(12)
+                            .font(if term_open {
+                                theme::FONT_SEMIBOLD
+                            } else {
+                                theme::FONT_MEDIUM
+                            })
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::toolbar_button(term_open))
+                .on_press(Message::SessionToggleTerminalDrawer(window_id)),
+                if term_open {
+                    "收起会话内轻量远程终端抽屉"
+                } else {
+                    "打开会话内轻量远程终端（可一键弹出独立窗口）"
+                },
+                p,
+            ));
+        }
 
         bar = bar.push(Space::new().width(Length::Fill));
 
@@ -682,20 +724,31 @@ pub fn view_session<'a>(
             canvas_area
         };
 
-        container(column![
+        let mut workspace_col = column![
             container(bar)
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(theme::toolbar_container),
             container(body)
                 .width(Length::Fill)
-                .height(Length::Fill)
+                .height(if state.terminal_drawer.is_some() {
+                    Length::FillPortion(3)
+                } else {
+                    Length::Fill
+                })
                 .style(theme::session_canvas_container),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::session_canvas_container)
-        .into()
+        ];
+
+        if let Some(panel) = &state.terminal_drawer {
+            workspace_col =
+                workspace_col.push(crate::ui::terminal::view_terminal_drawer(window_id, panel, p));
+        }
+
+        container(workspace_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::session_canvas_container)
+            .into()
     } else {
         // Collapsed state: 100% full-height canvas with a compact centered floating glass pill
         let compact_stats = format!("{:.1}ms · {:.0} FPS", telemetry.rtt_ms, telemetry.fps);

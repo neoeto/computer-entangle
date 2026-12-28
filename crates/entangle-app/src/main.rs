@@ -5,6 +5,7 @@ mod autostart;
 mod keymap;
 mod message;
 mod renderer;
+mod terminal_keys;
 mod tray;
 mod ui;
 mod updater;

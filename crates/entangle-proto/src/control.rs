@@ -48,6 +48,17 @@ pub enum SystemSasOutcome {
     RateLimited,
 }
 
+/// Session operating mode negotiated between controller and host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SessionMode {
+    /// Full interactive desktop session (video, audio, input, clipboard, files, terminal).
+    #[default]
+    Desktop,
+    /// Headless utility session (file transfer & remote terminal only; skips screen capture,
+    /// virtual display creation, video encoding, audio loopback, cursor polling, clipboard, and input).
+    Headless,
+}
+
 /// Capabilities negotiated upon successful authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCapabilities {
@@ -234,5 +245,16 @@ pub enum ControlMessage {
     SystemSasResult {
         request_id: u64,
         outcome: SystemSasOutcome,
+    },
+
+    // Appended for protocol v3 (headless file/terminal sessions & remote PTY capability flags).
+    EnterHeadlessMode,
+    HeadlessModeAck {
+        supports_file_transfer: bool,
+        supports_terminal: bool,
+    },
+    HostFeatureFlags {
+        supports_headless: bool,
+        supports_terminal: bool,
     },
 }
