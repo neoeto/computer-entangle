@@ -2,15 +2,18 @@ pub mod ime;
 pub mod pipeline;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use entangle_media::DecodedFrame;
-use entangle_proto::{CursorShape, InputEvent, MouseButton};
+use entangle_proto::{CursorShape, InputEvent, MouseButton, NormalizedPoint};
 use iced::mouse::{self, Cursor, ScrollDelta};
 use iced::widget::shader::{self, Action};
 use iced::{Event, Point, Rectangle, window};
 
 use crate::message::Message;
-use crate::renderer::pipeline::{VideoFramePrimitive, ViewScaleMode, compute_video_layout};
+use crate::renderer::pipeline::{
+    AnnotationOverlayFrame, VideoFramePrimitive, ViewScaleMode, compute_video_layout,
+};
 
 /// Interactive GPU video canvas widget capturing pointer events directly in aspect-fitted or 1:1 panned space.
 pub struct VideoCanvasProgram {
@@ -18,6 +21,9 @@ pub struct VideoCanvasProgram {
     pub session_key: u64,
     pub display_id: u32,
     pub frame: Option<Arc<DecodedFrame>>,
+    pub annotation_frame: Option<Arc<AnnotationOverlayFrame>>,
+    pub annotation_mode: bool,
+    pub chat_focused: bool,
     pub scale_mode: ViewScaleMode,
     pub pan: (f32, f32),
     pub scale_factor: f32,
@@ -30,6 +36,9 @@ pub struct VideoCanvasProgram {
 pub struct CanvasState {
     /// Active middle-mouse drag panning state in `Original` (1:1) mode.
     panning_origin: Option<(Point, (f32, f32))>,
+    /// Active left-button annotation drawing drag.
+    annotating: bool,
+    last_annot_emit: Option<Instant>,
 }
 
 impl VideoCanvasProgram {
@@ -168,6 +177,7 @@ impl shader::Program<Message> for VideoCanvasProgram {
         VideoFramePrimitive {
             session_key: self.session_key,
             frame: self.frame.clone(),
+            annotation: self.annotation_frame.clone(),
             scale_mode: self.scale_mode,
             pan: self.pan,
             sharpen_enabled: self.sharpen_enabled,
@@ -214,6 +224,29 @@ impl shader::Program<Message> for VideoCanvasProgram {
                     )));
                 }
 
+                if self.annotation_mode {
+                    if state.annotating
+                        && let Some((nx, ny)) = self.map_cursor_to_normalized(bounds, cursor)
+                    {
+                        let now = Instant::now();
+                        let should_emit = state
+                            .last_annot_emit
+                            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(24));
+                        if should_emit {
+                            state.last_annot_emit = Some(now);
+                            return Some(
+                                Action::publish(Message::SessionAnnotationMove {
+                                    window_id: self.window_id,
+                                    point: NormalizedPoint::new(nx, ny),
+                                })
+                                .and_capture(),
+                            );
+                        }
+                        return Some(Action::capture());
+                    }
+                    return None;
+                }
+
                 if self.view_only {
                     return None;
                 }
@@ -247,6 +280,28 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 Some(Action::capture())
             }
             mouse::Event::ButtonPressed(btn) => {
+                if self.annotation_mode {
+                    if *btn == mouse::Button::Left
+                        && let Some((nx, ny)) = self.map_cursor_to_normalized(bounds, cursor)
+                    {
+                        state.annotating = true;
+                        state.last_annot_emit = Some(Instant::now());
+                        return Some(
+                            Action::publish(Message::SessionAnnotationStart {
+                                window_id: self.window_id,
+                                display_id: self.display_id,
+                                point: NormalizedPoint::new(nx, ny),
+                            })
+                            .and_capture(),
+                        );
+                    }
+                    return None;
+                }
+                if self.chat_focused && cursor.is_over(bounds) {
+                    return Some(
+                        Action::publish(Message::SessionBlurChat(self.window_id)).and_capture(),
+                    );
+                }
                 if self.view_only {
                     return None;
                 }
@@ -267,7 +322,21 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 )
             }
             mouse::Event::ButtonReleased(btn) => {
-                if self.view_only {
+                if state.annotating && *btn == mouse::Button::Left {
+                    state.annotating = false;
+                    state.last_annot_emit = None;
+                    let pt = self
+                        .map_cursor_to_normalized(bounds, cursor)
+                        .map(|(nx, ny)| NormalizedPoint::new(nx, ny));
+                    return Some(
+                        Action::publish(Message::SessionAnnotationEnd {
+                            window_id: self.window_id,
+                            point: pt,
+                        })
+                        .and_capture(),
+                    );
+                }
+                if self.annotation_mode || self.view_only {
                     return None;
                 }
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
@@ -287,7 +356,7 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 )
             }
             mouse::Event::WheelScrolled { delta } => {
-                if self.view_only || !cursor.is_over(bounds) {
+                if self.annotation_mode || self.view_only || !cursor.is_over(bounds) {
                     return None;
                 }
                 let (dx, dy) = match delta {
@@ -318,7 +387,9 @@ impl shader::Program<Message> for VideoCanvasProgram {
         // Host streams cursor-free video frames and sends real-time CursorUpdate events;
         // render one zero-latency local OS cursor shaped to match the remote host pointer.
         if self.cursor_over_video_quad(bounds, cursor) {
-            if self.view_only {
+            if self.annotation_mode {
+                mouse::Interaction::Crosshair
+            } else if self.view_only {
                 mouse::Interaction::Idle
             } else {
                 cursor_shape_to_interaction(self.remote_cursor.0, self.remote_cursor.1)

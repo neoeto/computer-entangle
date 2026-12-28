@@ -18,9 +18,11 @@ use entangle_identity::{
     AddressBookEntry, AppConfig, ConfigStore, DeviceId, DeviceIdentity, ThemeMode,
 };
 use entangle_proto::{
-    CanonicalKey, ChromaMode, FileControlRequest, FileControlResponse, FileEntry, InputEvent,
-    KeyMapMode, OsKind, QualityPreset, ResolutionAdaptMode, SessionMode, SpecialCombo,
-    TransferDirection, VideoCodecKind,
+    AnnotationCommand, AnnotationShape, AnnotationStroke, CanonicalKey, ChromaMode,
+    DEFAULT_ANNOTATION_COLOR_RGBA, DEFAULT_ANNOTATION_FADE_MS, DEFAULT_ANNOTATION_HOLD_MS,
+    DEFAULT_ANNOTATION_STROKE_WIDTH, DisplayInfo, FileControlRequest, FileControlResponse,
+    FileEntry, InputEvent, KeyMapMode, MAX_ANNOTATION_POINTS, OsKind, QualityPreset,
+    ResolutionAdaptMode, SessionMode, SpecialCombo, TransferDirection, VideoCodecKind,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
@@ -30,20 +32,24 @@ use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
+use crate::annotation::overlay::HostAnnotationOverlay;
+use crate::annotation::raster::{PixelOrder, rasterize_strokes};
+use crate::annotation::{AnnotationStore, AnnotationTool};
 use crate::autostart;
 use crate::keymap::physical_to_canonical;
 use crate::message::{
     ConnectIntent, ConnectedSessionPayload, HomeTab, Message, OpenedTerminalPayload,
     SessionToolbarMenu,
 };
-use crate::renderer::pipeline::ViewScaleMode;
+use crate::renderer::pipeline::{AnnotationOverlayFrame, ViewScaleMode};
 use crate::terminal_keys::encode_terminal_key;
 use crate::tray::{AppTray, TrayAction};
+use crate::ui::support::SessionChatState;
 use crate::ui::terminal::{
     TerminalLifecycleEvent, TerminalPanelState, TerminalSelection, TerminalTabState,
     TerminalTabStatus, TerminalTarget, TerminalWindowState, default_terminal_dims,
 };
-use crate::ui::{files, home, session, terminal, theme};
+use crate::ui::{files, home, session, support, terminal, theme};
 use crate::updater::{
     DEFAULT_GITHUB_REPO, ReleaseUpdateInfo, check_for_github_update, open_url_in_browser,
 };
@@ -141,6 +147,7 @@ pub enum WindowKind {
     Session(Box<SessionWindowState>),
     Files(Box<FilesWindowState>),
     Terminal(Box<TerminalWindowState>),
+    HostSupportChat,
 }
 
 pub enum PendingTerminalInit {
@@ -189,6 +196,16 @@ pub struct SessionWindowState {
     pub toolbar_visible: bool,
     pub open_toolbar_menu: Option<SessionToolbarMenu>,
     pub terminal_drawer: Option<TerminalPanelState>,
+    // Remote support: auto-fading screen annotation & quick chat
+    pub annotation_mode: bool,
+    pub annotation_tool: AnnotationTool,
+    pub annotation_color: [u8; 4],
+    pub active_drag_stroke: Option<AnnotationStroke>,
+    pub annotations: AnnotationStore,
+    pub annotation_overlay_cache: Option<Arc<AnnotationOverlayFrame>>,
+    pub annotation_overlay_version: u64,
+    pub chat_open: bool,
+    pub chat_focused: bool,
     pub last_frame_id: u64,
     last_refresh_probe: Option<Instant>,
     pub reconnect: Option<ReconnectState>,
@@ -242,6 +259,34 @@ impl SessionWindowState {
     fn set_notice(&mut self, msg: impl Into<String>) {
         self.session_notice = Some(msg.into());
         self.session_notice_at = Some(Instant::now());
+    }
+
+    fn refresh_annotation_overlay(&mut self, now: Instant) {
+        self.annotations.prune_expired(now);
+        let active = self
+            .annotations
+            .active_for_display(self.active_display_id, now);
+        if active.is_empty() {
+            self.annotation_overlay_cache = None;
+            return;
+        }
+        let (src_w, src_h) = self
+            .handle
+            .latest_frame_for_display(self.active_display_id)
+            .map(|f| (f.width.max(64), f.height.max(64)))
+            .unwrap_or((1280, 720));
+        let aspect = (src_h as f32) / (src_w as f32).max(1.0);
+        let bmp_w = src_w.clamp(320, 1440);
+        let bmp_h = ((bmp_w as f32) * aspect).round().clamp(180.0, 960.0) as u32;
+        let mut rgba = Vec::new();
+        rasterize_strokes(&active, bmp_w, bmp_h, PixelOrder::PremulRgba, &mut rgba);
+        self.annotation_overlay_version = self.annotation_overlay_version.wrapping_add(1).max(1);
+        self.annotation_overlay_cache = Some(Arc::new(AnnotationOverlayFrame {
+            version: self.annotation_overlay_version,
+            width: bmp_w,
+            height: bmp_h,
+            rgba,
+        }));
     }
 }
 
@@ -311,6 +356,17 @@ pub struct EntangleApp {
     pub pending_terminals: BTreeMap<u64, PendingTerminalInit>,
     pub next_session_key: u64,
     pub next_terminal_tab_id: u64,
+    pub next_annotation_id: u64,
+
+    // Remote technical support: controller chat states (keyed by session_uid) & host overlay/chat
+    pub session_chats: HashMap<u64, SessionChatState>,
+    pub host_chat_window: Option<window::Id>,
+    pub host_chat_opening: bool,
+    pub host_chat_state: SessionChatState,
+    pub host_privacy_blanked: bool,
+    pub host_annotations: AnnotationStore,
+    pub host_annotation_displays: Vec<DisplayInfo>,
+    pub host_overlay: HostAnnotationOverlay,
 
     // Home UI state
     pub system_theme_mode: iced::theme::Mode,
@@ -446,6 +502,15 @@ impl EntangleApp {
             pending_terminals: BTreeMap::new(),
             next_session_key: 1,
             next_terminal_tab_id: 1,
+            next_annotation_id: 1,
+            session_chats: HashMap::new(),
+            host_chat_window: None,
+            host_chat_opening: false,
+            host_chat_state: SessionChatState::default(),
+            host_privacy_blanked: false,
+            host_annotations: AnnotationStore::default(),
+            host_annotation_displays: Vec::new(),
+            host_overlay: HostAnnotationOverlay::new(),
             system_theme_mode: iced::theme::Mode::None,
             home_tab: initial_tab,
             host_enabled,
@@ -518,6 +583,13 @@ impl EntangleApp {
                     format!("远程终端 · {}", t.handle.host_name)
                 }
             }
+            Some(WindowKind::HostSupportChat) => {
+                if let Some(ctrl) = &self.active_controller {
+                    format!("远程协助聊天 · {}", ctrl.device_name)
+                } else {
+                    "远程协助聊天".into()
+                }
+            }
             None => "Computer Entangle".into(),
         }
     }
@@ -577,7 +649,18 @@ impl EntangleApp {
             subs.push(window::frames().map(Message::RadarAnimFrame));
         }
 
-        // Event-driven video frame, cursor shape & terminal PTY output wakeup:
+        // Smooth 30fps auto-fade animation tick ONLY while host or controller has active annotations.
+        // Uses a timer rather than `window::frames()` so host overlays still fade smoothly when
+        // the host main window is minimized to tray!
+        let has_active_annotations = !self.host_annotations.is_empty()
+            || self.windows.values().any(|kind| {
+                matches!(kind, WindowKind::Session(s) if !s.annotations.is_empty())
+            });
+        if has_active_annotations {
+            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::AnnotationTick));
+        }
+
+        // Event-driven video frame, cursor shape, chat & terminal PTY output wakeup:
         // renders immediately on arrival with ~0% idle CPU when static.
         for kind in self.windows.values() {
             match kind {
@@ -593,6 +676,15 @@ impl EntangleApp {
                         rx: s.handle.cursor_subscription(),
                     };
                     subs.push(Subscription::run_with(cur_data, build_cursor_watch_stream));
+
+                    if s.handle.supports_support_tools() {
+                        let chat_data = ChatWatchSubscription {
+                            session_key: s.session_key,
+                            session_uid: s.handle.session_uid(),
+                            rx: s.handle.chat_subscription(),
+                        };
+                        subs.push(Subscription::run_with(chat_data, build_chat_watch_stream));
+                    }
 
                     if let Some(panel) = &s.terminal_drawer {
                         for tab in &panel.tabs {
@@ -617,7 +709,7 @@ impl EntangleApp {
                         ));
                     }
                 }
-                WindowKind::Main | WindowKind::Files(_) => {}
+                WindowKind::Main | WindowKind::Files(_) | WindowKind::HostSupportChat => {}
             }
         }
 
@@ -628,9 +720,26 @@ impl EntangleApp {
         let p = self.palette();
         match self.windows.get(&window_id) {
             Some(WindowKind::Main) => home::view_home(self),
-            Some(WindowKind::Session(s)) => session::view_session(window_id, s, p),
+            Some(WindowKind::Session(s)) => {
+                let chat = self.session_chats.get(&s.handle.session_uid());
+                session::view_session(window_id, s, chat, p)
+            }
             Some(WindowKind::Files(f)) => files::view_files(window_id, f, p),
             Some(WindowKind::Terminal(t)) => terminal::view_terminal_window(window_id, t, p),
+            Some(WindowKind::HostSupportChat) => {
+                let ctrl_name = self
+                    .active_controller
+                    .as_ref()
+                    .map(|c| c.device_name.as_str())
+                    .unwrap_or("远端协助方");
+                support::view_host_support_chat_window(
+                    window_id,
+                    ctrl_name,
+                    &self.host_chat_state,
+                    self.host.active_session_supports_chat(),
+                    p,
+                )
+            }
             None => home::view_home(self),
         }
     }
@@ -714,6 +823,15 @@ impl EntangleApp {
                         toolbar_visible: true,
                         open_toolbar_menu: None,
                         terminal_drawer: None,
+                        annotation_mode: false,
+                        annotation_tool: AnnotationTool::Ellipse,
+                        annotation_color: DEFAULT_ANNOTATION_COLOR_RGBA,
+                        active_drag_stroke: None,
+                        annotations: AnnotationStore::default(),
+                        annotation_overlay_cache: None,
+                        annotation_overlay_version: 0,
+                        chat_open: false,
+                        chat_focused: false,
                         last_frame_id: 0,
                         last_refresh_probe: None,
                         reconnect: None,
@@ -721,6 +839,9 @@ impl EntangleApp {
                     state.sync_viewport_to_host();
                     self.windows
                         .insert(window_id, WindowKind::Session(Box::new(state)));
+                    if let Some(WindowKind::Session(s)) = self.windows.get(&window_id) {
+                        self.session_chats.entry(s.handle.session_uid()).or_default();
+                    }
 
                     if is_secondary {
                         self.sync_subscribed_displays_for_host(window_id);
@@ -858,6 +979,13 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::HostChatWindowOpened(window_id) => {
+                self.host_chat_opening = false;
+                self.host_chat_window = Some(window_id);
+                self.host_chat_state.mark_read();
+                self.windows.insert(window_id, WindowKind::HostSupportChat);
+                Task::none()
+            }
             Message::WindowClosed(id) => {
                 if let Some(kind) = self.windows.remove(&id) {
                     match kind {
@@ -875,6 +1003,7 @@ impl EntangleApp {
                             }
                             let host_id = s.handle.host_device_id.clone();
                             let was_secondary = s.is_secondary_display_window;
+                            let session_uid = s.handle.session_uid();
                             if was_secondary {
                                 // Only unsubscribe the secondary display; keep primary session alive!
                                 self.sync_subscribed_displays_by_host_id(&host_id, &s.handle);
@@ -882,9 +1011,18 @@ impl EntangleApp {
                                 if s.privacy_mode {
                                     s.handle.set_privacy_mode(false, false);
                                 }
+                                s.handle
+                                    .send_annotation(AnnotationCommand::Clear { display_id: None });
                                 s.handle.send_input(InputEvent::ReleaseAll);
                                 s.handle.disconnect();
+                                self.session_chats.remove(&session_uid);
                             }
+                        }
+                        WindowKind::HostSupportChat => {
+                            if self.host_chat_window == Some(id) {
+                                self.host_chat_window = None;
+                            }
+                            self.host_chat_opening = false;
                         }
                         WindowKind::Files(f) => {
                             for flag in f.cancel_flags.values() {
@@ -980,6 +1118,22 @@ impl EntangleApp {
                 if sess.handle.is_system_service_only() {
                     return Task::none();
                 }
+                // Route keyboard events away from remote desktop when chat panel has focus
+                if sess.chat_open && sess.chat_focused {
+                    match &event {
+                        Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
+                            if physical_to_canonical(*physical_key) == Some(CanonicalKey::Escape) {
+                                sess.chat_focused = false;
+                                sess.chat_open = false;
+                            }
+                            return Task::none();
+                        }
+                        Event::Keyboard(keyboard::Event::KeyReleased { .. }) => {
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 // Route keyboard events to the in-session terminal drawer while it has focus
                 if sess.terminal_drawer.as_ref().is_some_and(|p| p.focused) {
                     match &event {
@@ -1024,6 +1178,14 @@ impl EntangleApp {
                             if sess.open_toolbar_menu.is_some() {
                                 if key == CanonicalKey::Escape {
                                     sess.open_toolbar_menu = None;
+                                }
+                                sess.suppressed_keys.insert(key);
+                                return Task::none();
+                            }
+                            if sess.annotation_mode {
+                                if key == CanonicalKey::Escape {
+                                    sess.annotation_mode = false;
+                                    sess.active_drag_stroke = None;
                                 }
                                 sess.suppressed_keys.insert(key);
                                 return Task::none();
@@ -1181,14 +1343,19 @@ impl EntangleApp {
                 }
 
                 // Drain HostService events
+                let mut tasks: Vec<Task<Message>> = Vec::new();
                 while let Ok(ev) = self.host_events_rx.try_recv() {
-                    self.handle_host_event(ev);
+                    tasks.push(self.handle_host_event(ev));
                 }
-                // Drain file transfer progress updates & remote terminal lifecycle events
+                // Drain file transfer progress updates, chat messages & remote terminal lifecycle events
                 while let Ok((win_id, prog)) = self.transfer_progress_rx.try_recv() {
                     self.apply_transfer_progress(win_id, prog);
                 }
                 self.drain_terminal_lifecycle_events();
+                self.drain_all_session_chats();
+                for chat in self.session_chats.values_mut() {
+                    chat.prune_expired_toast();
+                }
                 // Auto-dismiss transient UI feedback states
                 if let Some((_, at)) = self.copied_feedback
                     && at.elapsed() >= Duration::from_secs(2)
@@ -1203,7 +1370,6 @@ impl EntangleApp {
                 }
 
                 // Inspect active session windows: handle graceful closes vs network-loss auto-reconnect
-                let mut tasks: Vec<Task<Message>> = Vec::new();
                 let mut close_windows = Vec::new();
                 let mut reconnect_launches: Vec<(window::Id, ConnectRequest)> = Vec::new();
                 let mut remote_close_notice: Option<String> = None;
@@ -1364,6 +1530,29 @@ impl EntangleApp {
                     tasks.push(self.spawn_reconnect_task(wid, req));
                 }
                 Task::batch(tasks)
+            }
+            Message::AnnotationTick => {
+                let now = Instant::now();
+                for kind in self.windows.values_mut() {
+                    if let WindowKind::Session(s) = kind
+                        && !s.annotations.is_empty()
+                    {
+                        s.refresh_annotation_overlay(now);
+                    }
+                }
+                if !self.host_annotations.is_empty() {
+                    self.host_annotations.prune_expired(now);
+                    self.host_overlay.sync(
+                        &self.host_annotations,
+                        &self.host_annotation_displays,
+                        now,
+                    );
+                }
+                Task::none()
+            }
+            Message::SessionChatReady(session_uid) => {
+                self.drain_session_chat_by_uid(session_uid);
+                Task::none()
             }
             Message::RadarAnimFrame(now) => {
                 // One full 360-degree clockwise sweep every 2.6 seconds.
@@ -1977,6 +2166,264 @@ impl EntangleApp {
                     session_key,
                 })
             }
+            Message::SessionToggleAnnotationMode(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.open_toolbar_menu = None;
+                    s.annotation_mode = !s.annotation_mode;
+                    if s.annotation_mode {
+                        s.chat_focused = false;
+                        s.handle.send_input(InputEvent::ReleaseAll);
+                    } else {
+                        s.active_drag_stroke = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionSetAnnotationTool(win_id, tool) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.annotation_tool = tool;
+                }
+                Task::none()
+            }
+            Message::SessionSetAnnotationColor(win_id, rgba) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.annotation_color = rgba;
+                }
+                Task::none()
+            }
+            Message::SessionClearAnnotations(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    let disp_id = s.active_display_id;
+                    s.active_drag_stroke = None;
+                    let cmd = AnnotationCommand::Clear {
+                        display_id: Some(disp_id),
+                    };
+                    s.annotations.apply_command(cmd.clone(), Instant::now());
+                    s.annotation_overlay_cache = None;
+                    s.handle.send_annotation(cmd);
+                }
+                Task::none()
+            }
+            Message::SessionAnnotationStart {
+                window_id,
+                display_id,
+                point,
+            } => {
+                let id = self.next_annotation_id;
+                self.next_annotation_id = self.next_annotation_id.wrapping_add(1).max(1);
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) {
+                    let shape = match s.annotation_tool {
+                        AnnotationTool::Ellipse => AnnotationShape::Ellipse {
+                            start: point,
+                            end: point,
+                        },
+                        AnnotationTool::Arrow => AnnotationShape::Arrow {
+                            start: point,
+                            end: point,
+                        },
+                        AnnotationTool::Freehand => AnnotationShape::Freehand {
+                            points: vec![point],
+                        },
+                    };
+                    let stroke = AnnotationStroke {
+                        id,
+                        display_id,
+                        shape,
+                        color_rgba: s.annotation_color,
+                        stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+                        in_progress: true,
+                        hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
+                        fade_ms: DEFAULT_ANNOTATION_FADE_MS,
+                    };
+                    s.active_drag_stroke = Some(stroke.clone());
+                    let now = Instant::now();
+                    let cmd = AnnotationCommand::Upsert(stroke);
+                    s.annotations.apply_command(cmd.clone(), now);
+                    s.refresh_annotation_overlay(now);
+                    s.handle.send_annotation(cmd);
+                }
+                Task::none()
+            }
+            Message::SessionAnnotationMove { window_id, point } => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id)
+                    && let Some(stroke) = s.active_drag_stroke.as_mut()
+                {
+                    let changed = match &mut stroke.shape {
+                        AnnotationShape::Ellipse { end, .. }
+                        | AnnotationShape::Arrow { end, .. } => {
+                            *end = point;
+                            true
+                        }
+                        AnnotationShape::Freehand { points } => {
+                            let far_enough = points.last().is_none_or(|last| {
+                                (last.x - point.x).hypot(last.y - point.y) >= 0.004
+                            });
+                            if far_enough && points.len() < MAX_ANNOTATION_POINTS {
+                                points.push(point);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if changed {
+                        let cmd = AnnotationCommand::Upsert(stroke.clone());
+                        let now = Instant::now();
+                        s.annotations.apply_command(cmd.clone(), now);
+                        s.refresh_annotation_overlay(now);
+                        s.handle.send_annotation(cmd);
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionAnnotationEnd { window_id, point } => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id)
+                    && let Some(mut stroke) = s.active_drag_stroke.take()
+                {
+                    if let Some(pt) = point {
+                        match &mut stroke.shape {
+                            AnnotationShape::Ellipse { end, .. }
+                            | AnnotationShape::Arrow { end, .. } => {
+                                *end = pt;
+                            }
+                            AnnotationShape::Freehand { points } => {
+                                if points.len() < MAX_ANNOTATION_POINTS {
+                                    points.push(pt);
+                                }
+                            }
+                        }
+                    }
+                    stroke.in_progress = false;
+                    let cmd = AnnotationCommand::Upsert(stroke);
+                    let now = Instant::now();
+                    s.annotations.apply_command(cmd.clone(), now);
+                    s.refresh_annotation_overlay(now);
+                    s.handle.send_annotation(cmd);
+                }
+                Task::none()
+            }
+            Message::SessionToggleChat(win_id) => {
+                let uid_and_open = if let Some(WindowKind::Session(s)) =
+                    self.windows.get_mut(&win_id)
+                {
+                    s.open_toolbar_menu = None;
+                    s.chat_open = !s.chat_open;
+                    s.chat_focused = s.chat_open;
+                    if s.chat_open {
+                        s.handle.send_input(InputEvent::ReleaseAll);
+                    }
+                    Some((s.handle.session_uid(), s.chat_open))
+                } else {
+                    None
+                };
+                if let Some((uid, true)) = uid_and_open {
+                    self.session_chats.entry(uid).or_default().mark_read();
+                }
+                Task::none()
+            }
+            Message::SessionFocusChat(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.chat_focused = true;
+                    s.handle.send_input(InputEvent::ReleaseAll);
+                }
+                Task::none()
+            }
+            Message::SessionBlurChat(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.chat_focused = false;
+                }
+                Task::none()
+            }
+            Message::SessionDismissChatToast(win_id) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id)
+                    && let Some(chat) = self.session_chats.get_mut(&s.handle.session_uid())
+                {
+                    chat.latest_toast = None;
+                }
+                Task::none()
+            }
+            Message::SessionChatDraftChanged(win_id, value) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.chat_focused = true;
+                    let uid = s.handle.session_uid();
+                    self.session_chats.entry(uid).or_default().draft = value;
+                }
+                Task::none()
+            }
+            Message::SessionChatSubmit(win_id) => {
+                let info = self.windows.get(&win_id).and_then(|k| match k {
+                    WindowKind::Session(s) => Some((s.handle.clone(), s.handle.session_uid())),
+                    _ => None,
+                });
+                if let Some((handle, uid)) = info {
+                    let text = self
+                        .session_chats
+                        .entry(uid)
+                        .or_default()
+                        .draft
+                        .trim()
+                        .to_string();
+                    if !text.is_empty() {
+                        match handle.send_chat_message(self.config.device_name.clone(), text) {
+                            Ok(msg) => {
+                                let chat = self.session_chats.entry(uid).or_default();
+                                chat.draft.clear();
+                                chat.push_self(msg);
+                            }
+                            Err(e) => {
+                                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                                    s.set_notice(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionChatSendQuick(win_id, phrase) => {
+                let info = self.windows.get(&win_id).and_then(|k| match k {
+                    WindowKind::Session(s) => Some((s.handle.clone(), s.handle.session_uid())),
+                    _ => None,
+                });
+                if let Some((handle, uid)) = info {
+                    match handle.send_chat_message(self.config.device_name.clone(), phrase) {
+                        Ok(msg) => {
+                            self.session_chats.entry(uid).or_default().push_self(msg);
+                        }
+                        Err(e) => {
+                            if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                                s.set_notice(e);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::HostChatOpen => self.open_host_chat_window(),
+            Message::HostChatClose(win_id) => window::close(win_id),
+            Message::HostChatDraftChanged(value) => {
+                self.host_chat_state.draft = value;
+                Task::none()
+            }
+            Message::HostChatSubmit => {
+                let text = self.host_chat_state.draft.trim().to_string();
+                if !text.is_empty() {
+                    match self.host.send_chat_message(text) {
+                        Ok(msg) => {
+                            self.host_chat_state.draft.clear();
+                            self.host_chat_state.push_self(msg);
+                        }
+                        Err(e) => {
+                            self.set_status_banner(e);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SupportOpenLink(url) => {
+                open_url_in_browser(&url);
+                Task::none()
+            }
             Message::SessionReconnectNow(win_id) => {
                 let req = if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.open_toolbar_menu = None;
@@ -2008,15 +2455,25 @@ impl EntangleApp {
                 };
                 match result {
                     Ok(payload) => {
+                        let old_uid = s.handle.session_uid();
+                        let new_uid = payload.handle.session_uid();
                         let host_name = payload.handle.host_name.clone();
                         s.handle = payload.handle;
                         s.reconnect = None;
-                        // Bump session_key so frame & cursor watch subscriptions rebind to the new handle
+                        s.annotations.clear_all();
+                        s.annotation_overlay_cache = None;
+                        s.active_drag_stroke = None;
+                        // Bump session_key so frame, cursor & chat watch subscriptions rebind to the new handle
                         self.next_session_key += 1;
                         s.session_key = self.next_session_key;
                         s.last_frame_id = 0;
                         s.last_refresh_probe = None;
                         s.restore_state_to_host(self.config.preferred_codec);
+                        if let Some(chat) = self.session_chats.remove(&old_uid) {
+                            self.session_chats.insert(new_uid, chat);
+                        } else {
+                            self.session_chats.entry(new_uid).or_default();
+                        }
                         self.set_status_banner(format!("已自动恢复与 {host_name} 的连接"));
                         Task::none()
                     }
@@ -3108,6 +3565,15 @@ impl EntangleApp {
                 self.persist_config();
                 Task::none()
             }
+            Message::SettingToggleAllowScreenAnnotation(v) => {
+                self.config.allow_screen_annotation = v;
+                self.persist_config();
+                if !v {
+                    self.host_annotations.clear_all();
+                    self.host_overlay.clear_all();
+                }
+                Task::none()
+            }
             Message::SettingTogglePreferExclusiveVirtualDisplay(v) => {
                 self.config.prefer_exclusive_virtual_display = v;
                 self.persist_config();
@@ -3254,31 +3720,145 @@ impl EntangleApp {
         }
     }
 
-    fn handle_host_event(&mut self, ev: HostEvent) {
+    fn handle_host_event(&mut self, ev: HostEvent) -> Task<Message> {
         match ev {
             HostEvent::Listening { port } => {
                 self.listen_port = port;
+                Task::none()
             }
             HostEvent::PinChanged(pin) => {
                 self.current_pin = pin;
                 self.sync_tray_state();
+                Task::none()
             }
             HostEvent::ApprovalRequested(info) => {
                 self.pending_approval = Some(info);
+                Task::none()
             }
             HostEvent::ControllerConnected(info) => {
                 self.pending_approval = None;
                 self.active_controller = Some(info);
+                self.host_privacy_blanked = false;
+                self.host_chat_state.clear();
+                self.host_annotations.clear_all();
+                self.host_overlay.clear_all();
                 self.sync_tray_state();
+                Task::none()
             }
             HostEvent::ControllerDisconnected { reason, .. } => {
                 self.active_controller = None;
+                self.host_privacy_blanked = false;
+                self.host_annotations.clear_all();
+                self.host_overlay.clear_all();
+                self.host_chat_state.clear();
                 self.sync_tray_state();
                 self.set_status_banner(format!("被控会话已结束: {reason}"));
+                if let Some(chat_win) = self.host_chat_window.take() {
+                    self.host_chat_opening = false;
+                    return window::close(chat_win);
+                }
+                self.host_chat_opening = false;
+                Task::none()
+            }
+            HostEvent::ChatMessageReceived { message, .. } => {
+                let win_open = self.host_chat_window.is_some();
+                self.host_chat_state.push_peer(message, win_open);
+                if !self.host_privacy_blanked {
+                    self.open_host_chat_window()
+                } else {
+                    Task::none()
+                }
+            }
+            HostEvent::ScreenAnnotationReceived {
+                command, displays, ..
+            } => {
+                if !self.host_privacy_blanked && self.config.allow_screen_annotation {
+                    let now = Instant::now();
+                    self.host_annotation_displays = displays;
+                    self.host_annotations.apply_command(command, now);
+                    self.host_overlay.sync(
+                        &self.host_annotations,
+                        &self.host_annotation_displays,
+                        now,
+                    );
+                }
+                Task::none()
+            }
+            HostEvent::PrivacyBlankChanged { blank_screen, .. } => {
+                self.host_privacy_blanked = blank_screen;
+                if blank_screen {
+                    self.host_annotations.clear_all();
+                    self.host_overlay.clear_all();
+                }
+                Task::none()
             }
             HostEvent::Error(e) => {
                 self.set_status_banner(format!("被控服务告警: {e}"));
+                Task::none()
             }
+        }
+    }
+
+    fn open_host_chat_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.host_chat_window {
+            self.host_chat_state.mark_read();
+            return window::gain_focus(id);
+        }
+        if self.host_chat_opening {
+            return Task::none();
+        }
+        self.host_chat_opening = true;
+        let (_id, open_task) = window::open(window::Settings {
+            size: Size::new(370.0, 420.0),
+            min_size: Some(Size::new(310.0, 260.0)),
+            level: window::Level::AlwaysOnTop,
+            icon: app_window_icon(),
+            ..window::Settings::default()
+        });
+        open_task.map(Message::HostChatWindowOpened)
+    }
+
+    fn drain_all_session_chats(&mut self) {
+        let uids: Vec<u64> = self
+            .windows
+            .values()
+            .filter_map(|k| match k {
+                WindowKind::Session(s) if s.handle.supports_support_tools() => {
+                    Some(s.handle.session_uid())
+                }
+                _ => None,
+            })
+            .collect();
+        for uid in uids {
+            self.drain_session_chat_by_uid(uid);
+        }
+    }
+
+    fn drain_session_chat_by_uid(&mut self, session_uid: u64) {
+        let mut handle_opt = None;
+        let mut any_chat_open = false;
+        for kind in self.windows.values() {
+            if let WindowKind::Session(s) = kind
+                && s.handle.session_uid() == session_uid
+            {
+                if handle_opt.is_none() {
+                    handle_opt = Some(s.handle.clone());
+                }
+                if s.chat_open {
+                    any_chat_open = true;
+                }
+            }
+        }
+        let Some(handle) = handle_opt else {
+            return;
+        };
+        let incoming = handle.drain_incoming_chat();
+        if incoming.is_empty() {
+            return;
+        }
+        let chat = self.session_chats.entry(session_uid).or_default();
+        for msg in incoming {
+            chat.push_peer(msg, any_chat_open);
         }
     }
 
@@ -3359,6 +3939,8 @@ impl EntangleApp {
 
     fn shutdown_and_exit(&mut self) -> Task<Message> {
         self.tray = None;
+        self.host_annotations.clear_all();
+        self.host_overlay.clear_all();
         for w in self.windows.values_mut() {
             match w {
                 WindowKind::Session(s) => {
@@ -3376,7 +3958,7 @@ impl EntangleApp {
                         t.handle.disconnect();
                     }
                 }
-                WindowKind::Main | WindowKind::Files(_) => {}
+                WindowKind::Main | WindowKind::Files(_) | WindowKind::HostSupportChat => {}
             }
         }
         if let Some(disc) = self.discovery.take() {
@@ -3519,7 +4101,7 @@ impl EntangleApp {
             WindowKind::Session(s) => s.handle.session_uid() == session_uid,
             WindowKind::Files(f) => f.handle.session_uid() == session_uid,
             WindowKind::Terminal(t) => t.handle.session_uid() == session_uid,
-            WindowKind::Main => false,
+            WindowKind::Main | WindowKind::HostSupportChat => false,
         })
     }
 
@@ -4319,6 +4901,31 @@ fn build_cursor_watch_stream(
         rx.changed().await.ok()?;
         let _ = *rx.borrow_and_update();
         Some((Message::CursorShapeChanged, rx))
+    })
+}
+
+struct ChatWatchSubscription {
+    session_key: u64,
+    session_uid: u64,
+    rx: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Hash for ChatWatchSubscription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0xC4A7u64.hash(state);
+        self.session_key.hash(state);
+    }
+}
+
+fn build_chat_watch_stream(
+    sub: &ChatWatchSubscription,
+) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let rx = sub.rx.clone();
+    let uid = sub.session_uid;
+    iced::futures::stream::unfold(rx, move |mut rx| async move {
+        rx.changed().await.ok()?;
+        let _ = *rx.borrow_and_update();
+        Some((Message::SessionChatReady(uid), rx))
     })
 }
 

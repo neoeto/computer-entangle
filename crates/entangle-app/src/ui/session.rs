@@ -16,12 +16,16 @@ use crate::message::{Message, SessionToolbarMenu};
 use crate::renderer::VideoCanvasProgram;
 use crate::renderer::ime::ImeCanvas;
 use crate::renderer::pipeline::ViewScaleMode;
-use crate::ui::theme::{self, UiPalette};
 use crate::ui::icons;
+use crate::ui::support::{
+    SessionChatState, view_annotation_bar, view_controller_chat_panel, view_incoming_chat_toast,
+};
+use crate::ui::theme::{self, UiPalette};
 
 pub fn view_session<'a>(
     window_id: window::Id,
     state: &'a SessionWindowState,
+    chat: Option<&'a SessionChatState>,
     p: &'static UiPalette,
 ) -> Element<'a, Message> {
     if state.handle.is_system_service_only() {
@@ -152,6 +156,9 @@ pub fn view_session<'a>(
         session_key: state.session_key,
         display_id: state.active_display_id,
         frame,
+        annotation_frame: state.annotation_overlay_cache.clone(),
+        annotation_mode: state.annotation_mode && !menu_open,
+        chat_focused: state.chat_open && state.chat_focused,
         scale_mode: state.scale_mode,
         pan: state.pan,
         scale_factor: state.scale_factor,
@@ -300,12 +307,28 @@ pub fn view_session<'a>(
     };
 
     let canvas_area: Element<'a, Message> = {
-        let base: Element<'a, Message> = ImeCanvas::new(
-            window_id,
-            state.ime_passthrough && !state.view_only && !menu_open && !terminal_focused,
-            canvas_core,
-        )
-        .into();
+        let mut layers = vec![
+            Element::from(ImeCanvas::new(
+                window_id,
+                state.ime_passthrough
+                    && !state.view_only
+                    && !menu_open
+                    && !terminal_focused
+                    && !state.annotation_mode
+                    && !(state.chat_open && state.chat_focused),
+                canvas_core,
+            )),
+        ];
+
+        if state.annotation_mode && state.reconnect.is_none() {
+            layers.push(view_annotation_bar(
+                window_id,
+                state.annotation_tool,
+                state.annotation_color,
+                p,
+            ));
+        }
+
         if let Some(notice) = &state.session_notice {
             let toast = container(
                 row![
@@ -317,15 +340,44 @@ pub fn view_session<'a>(
             )
             .padding([7, 12])
             .style(theme::floating_pill_container);
+            let notice_align_x = if state.chat_open
+                || chat.is_some_and(|c| c.latest_toast.is_some())
+            {
+                Alignment::Start
+            } else {
+                Alignment::End
+            };
             let overlay = container(toast)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(18)
-                .align_x(Alignment::End)
+                .align_x(notice_align_x)
                 .align_y(Alignment::End);
-            stack![base, overlay].into()
+            layers.push(overlay.into());
+        }
+
+        if state.reconnect.is_none()
+            && let Some(chat_state) = chat
+        {
+            if state.chat_open {
+                layers.push(view_controller_chat_panel(
+                    window_id,
+                    &state.handle.host_name,
+                    chat_state,
+                    p,
+                ));
+            } else if let Some((entry, _)) = &chat_state.latest_toast {
+                layers.push(view_incoming_chat_toast(window_id, entry, p));
+            }
+        }
+
+        if layers.len() == 1 {
+            layers.pop().unwrap()
         } else {
-            base
+            iced::widget::Stack::with_children(layers)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         }
     };
 
@@ -523,6 +575,121 @@ pub fn view_session<'a>(
         ));
 
         bar = bar.push(toolbar_sep());
+
+        // Remote technical support actions: Screen Annotation Brush & Quick Chat / Link Bubbles
+        if state.handle.supports_support_tools() {
+            let show_support_label = win_w >= 880.0;
+            let annot_active = state.annotation_mode;
+            let mut annot_row = row![icons::icon(
+                icons::PEN_TOOL,
+                13.5,
+                if annot_active {
+                    p.accent_red
+                } else {
+                    p.text_secondary
+                },
+            )]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if show_support_label || annot_active {
+                annot_row = annot_row.push(
+                    text("批注")
+                        .size(12)
+                        .font(if annot_active {
+                            theme::FONT_SEMIBOLD
+                        } else {
+                            theme::FONT_MEDIUM
+                        })
+                        .wrapping(Wrapping::None),
+                );
+            }
+            let annot_btn = button(annot_row)
+                .padding(if show_support_label || annot_active {
+                    [5, 9]
+                } else {
+                    [5, 7]
+                })
+                .on_press(Message::SessionToggleAnnotationMode(window_id));
+            let annot_btn: Element<'a, Message> = if annot_active {
+                annot_btn
+                    .style(theme::toolbar_alert_button(p.accent_red))
+                    .into()
+            } else {
+                annot_btn.style(theme::toolbar_button(false)).into()
+            };
+            bar = bar.push(with_tooltip(
+                annot_btn,
+                if annot_active {
+                    "退出屏幕批注模式（或按 Esc）"
+                } else {
+                    "开启被控端屏幕自动渐隐批注画笔（红圈 / 箭头 / 画笔，支持只读模式）"
+                },
+                p,
+            ));
+
+            let unread = chat.map(|c| c.unread).unwrap_or(0);
+            let chat_open = state.chat_open;
+            let mut chat_row = row![icons::icon(
+                icons::MESSAGE_CIRCLE,
+                13.5,
+                if chat_open {
+                    active_tb_accent
+                } else if unread > 0 {
+                    p.accent_amber
+                } else {
+                    p.text_secondary
+                },
+            )]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if show_support_label || chat_open {
+                chat_row = chat_row.push(
+                    text("聊天")
+                        .size(12)
+                        .font(if chat_open {
+                            theme::FONT_SEMIBOLD
+                        } else {
+                            theme::FONT_MEDIUM
+                        })
+                        .wrapping(Wrapping::None),
+                );
+            }
+            if unread > 0 && !chat_open {
+                chat_row = chat_row.push(
+                    container(
+                        text(if unread > 9 {
+                            "9+".to_string()
+                        } else {
+                            unread.to_string()
+                        })
+                        .size(10)
+                        .font(theme::FONT_SEMIBOLD)
+                        .color(Color::WHITE),
+                    )
+                    .padding([1, 5])
+                    .style(theme::badge_container(p.accent_red)),
+                );
+            }
+            let chat_btn = button(chat_row)
+                .padding(if show_support_label || chat_open || unread > 0 {
+                    [5, 9]
+                } else {
+                    [5, 7]
+                })
+                .on_press(Message::SessionToggleChat(window_id));
+            let chat_btn: Element<'a, Message> = if unread > 0 && !chat_open {
+                chat_btn
+                    .style(theme::toolbar_alert_button(p.accent_amber))
+                    .into()
+            } else {
+                chat_btn.style(theme::toolbar_button(chat_open)).into()
+            };
+            bar = bar.push(with_tooltip(
+                chat_btn,
+                "打开会话内快捷聊天与发链接气泡",
+                p,
+            ));
+        }
 
         // Direct high-frequency action: File Manager & Remote Terminal
         bar = bar.push(with_tooltip(

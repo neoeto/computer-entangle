@@ -122,6 +122,15 @@ pub fn compute_video_layout(
     }
 }
 
+/// Premultiplied RGBA annotation overlay bitmap composited onto the remote video quad.
+#[derive(Debug)]
+pub struct AnnotationOverlayFrame {
+    pub version: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ShaderUniforms {
@@ -135,7 +144,7 @@ struct ShaderUniforms {
     mode: u32,
     filter_mode: u32,
     sharpen_strength: f32,
-    _pad: u32,
+    has_annot: u32,
 }
 
 struct SessionGpuResources {
@@ -143,9 +152,13 @@ struct SessionGpuResources {
     height: u32,
     uv_full_res: bool,
     last_frame_id: u64,
+    annot_width: u32,
+    annot_height: u32,
+    last_annot_version: u64,
     tex_y: wgpu::Texture,
     tex_uv: wgpu::Texture,
     tex_rgba: wgpu::Texture,
+    tex_annot: wgpu::Texture,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -217,6 +230,16 @@ impl shader::Pipeline for VideoCanvasPipeline {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -344,6 +367,8 @@ impl VideoCanvasPipeline {
                 view_formats: &[],
             });
 
+            let tex_annot = create_annot_texture(device, 1, 1);
+
             let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("entangle-video-uniforms"),
                 size: std::mem::size_of::<ShaderUniforms>() as u64,
@@ -351,36 +376,16 @@ impl VideoCanvasPipeline {
                 mapped_at_creation: false,
             });
 
-            let y_view = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
-            let uv_view = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
-            let rgba_view = tex_rgba.create_view(&wgpu::TextureViewDescriptor::default());
-
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("entangle-video-bg"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&y_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&uv_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&rgba_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
+            let bind_group = build_session_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.sampler,
+                &uniform_buf,
+                &tex_y,
+                &tex_uv,
+                &tex_rgba,
+                &tex_annot,
+            );
 
             self.sessions.insert(
                 session_key,
@@ -389,9 +394,13 @@ impl VideoCanvasPipeline {
                     height: h,
                     uv_full_res,
                     last_frame_id: 0,
+                    annot_width: 1,
+                    annot_height: 1,
+                    last_annot_version: 0,
                     tex_y,
                     tex_uv,
                     tex_rgba,
+                    tex_annot,
                     uniform_buf,
                     bind_group,
                 },
@@ -400,6 +409,128 @@ impl VideoCanvasPipeline {
 
         self.sessions.get_mut(&session_key).unwrap()
     }
+
+    fn upload_annotation(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session_key: u64,
+        annot: &AnnotationOverlayFrame,
+    ) -> bool {
+        let Some(res) = self.sessions.get_mut(&session_key) else {
+            return false;
+        };
+        let aw = annot.width.max(1);
+        let ah = annot.height.max(1);
+        let expected = (aw as usize) * (ah as usize) * 4;
+        if annot.rgba.len() < expected {
+            return false;
+        }
+        if res.annot_width != aw || res.annot_height != ah {
+            res.tex_annot = create_annot_texture(device, aw, ah);
+            res.annot_width = aw;
+            res.annot_height = ah;
+            res.last_annot_version = 0;
+            res.bind_group = build_session_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.sampler,
+                &res.uniform_buf,
+                &res.tex_y,
+                &res.tex_uv,
+                &res.tex_rgba,
+                &res.tex_annot,
+            );
+        }
+        if res.last_annot_version != annot.version {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &res.tex_annot,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &annot.rgba[..expected],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(aw * 4),
+                    rows_per_image: Some(ah),
+                },
+                wgpu::Extent3d {
+                    width: aw,
+                    height: ah,
+                    depth_or_array_layers: 1,
+                },
+            );
+            res.last_annot_version = annot.version;
+        }
+        true
+    }
+}
+
+fn create_annot_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("entangle-annot-plane"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    uniform_buf: &wgpu::Buffer,
+    tex_y: &wgpu::Texture,
+    tex_uv: &wgpu::Texture,
+    tex_rgba: &wgpu::Texture,
+    tex_annot: &wgpu::Texture,
+) -> wgpu::BindGroup {
+    let y_view = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+    let uv_view = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
+    let rgba_view = tex_rgba.create_view(&wgpu::TextureViewDescriptor::default());
+    let annot_view = tex_annot.create_view(&wgpu::TextureViewDescriptor::default());
+
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("entangle-video-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&y_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&uv_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&rgba_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&annot_view),
+            },
+        ],
+    })
 }
 
 /// Compute aspect-ratio-preserving scale factors `(scale_x, scale_y)` in `(0.0..=1.0]`.
@@ -416,11 +547,12 @@ pub fn compute_fit_scales(canvas_w: f32, canvas_h: f32, video_w: f32, video_h: f
     }
 }
 
-/// Iced shader primitive rendering one remote desktop frame.
+/// Iced shader primitive rendering one remote desktop frame (with optional annotation overlay).
 #[derive(Debug)]
 pub struct VideoFramePrimitive {
     pub session_key: u64,
     pub frame: Option<Arc<DecodedFrame>>,
+    pub annotation: Option<Arc<AnnotationOverlayFrame>>,
     pub scale_mode: ViewScaleMode,
     pub pan: (f32, f32),
     pub sharpen_enabled: bool,
@@ -450,7 +582,7 @@ impl shader::Primitive for VideoFramePrimitive {
                 mode: 2,
                 filter_mode: 0,
                 sharpen_strength: 0.0,
-                _pad: 0,
+                has_annot: 0,
             };
             queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
             return;
@@ -628,6 +760,12 @@ impl shader::Primitive for VideoFramePrimitive {
             0.50
         };
 
+        let has_annot = if let Some(annot) = &self.annotation {
+            u32::from(pipeline.upload_annotation(device, queue, self.session_key, annot))
+        } else {
+            0
+        };
+
         let uniforms = ShaderUniforms {
             scale_x: layout.ndc_scale.0,
             scale_y: layout.ndc_scale.1,
@@ -639,9 +777,11 @@ impl shader::Primitive for VideoFramePrimitive {
             mode,
             filter_mode,
             sharpen_strength,
-            _pad: 0,
+            has_annot,
         };
-        queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        if let Some(res) = pipeline.sessions.get(&self.session_key) {
+            queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        }
     }
 
     fn render(

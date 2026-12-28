@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use entangle_files::{
     ClipboardFileVault, IndexClipboardOutcome, TransferProgress, client_download_file,
@@ -18,10 +18,11 @@ use entangle_media::{
     codec::lossless::LosslessRgbaDecoder, create_video_decoder, supported_video_codecs,
 };
 use entangle_proto::{
-    AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape, DisplayInfo,
-    FileControlRequest, FileControlResponse, HostCapabilities, InputEvent, LEGACY_PROTOCOL_VERSION,
-    MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_VERSION, QualityPreset,
-    ResolutionAdaptMode, SessionMode, VideoCodecKind, read_framed, write_framed,
+    AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, CursorShape,
+    DisplayInfo, FileControlRequest, FileControlResponse, HostCapabilities, InputEvent,
+    LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_V3,
+    PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage, SessionMode,
+    VideoCodecKind, read_framed, write_framed,
 };
 use entangle_transport::{
     EndpointLocator, QuicTransport, TransportConnector, TransportRouteKind, TransportSession,
@@ -157,12 +158,16 @@ pub struct ClientSessionHandle {
     system_sas: Option<SystemSasClient>,
     supports_high_refresh: bool,
     supports_terminal: Arc<AtomicBool>,
+    supports_support_tools: bool,
     virtual_display: Arc<RwLock<VirtualDisplayStatus>>,
     virtual_display_notice: Arc<RwLock<Option<String>>>,
     viewer_refresh: Arc<AtomicU8>,
     active_display: Arc<AtomicU32>,
     frames: Arc<FrameBufferSlot>,
     cursor_tx: watch::Sender<(bool, CursorShape)>,
+    chat_inbox: Arc<Mutex<VecDeque<SessionChatMessage>>>,
+    chat_tx: watch::Sender<u64>,
+    next_chat_id: Arc<AtomicU64>,
     telemetry: Arc<RwLock<SessionTelemetry>>,
     audio_muted: Arc<AtomicBool>,
     audio_volume: Arc<RwLock<f32>>,
@@ -228,7 +233,8 @@ impl ClientSessionHandle {
         };
         let supports_high_refresh = version >= PROTOCOL_V2
             && matches!(req.locator, EndpointLocator::LanDirect { .. });
-        let supports_v3 = version >= PROTOCOL_VERSION;
+        let supports_v3 = version >= PROTOCOL_V3;
+        let supports_v4 = version >= PROTOCOL_VERSION;
         let session_uid = NEXT_SESSION_UID.fetch_add(1, Ordering::Relaxed);
         let peer_cert_pk = session.peer_public_key()?;
         let tls_exporter = session.tls_exporter_secret()?;
@@ -341,6 +347,7 @@ impl ClientSessionHandle {
             }));
             let (ctrl_tx, _) = mpsc::channel(1);
             let (cursor_tx, _) = watch::channel((false, CursorShape::Arrow));
+            let (chat_tx, _) = watch::channel(0u64);
             return Ok(Self {
                 session,
                 session_uid,
@@ -355,12 +362,16 @@ impl ClientSessionHandle {
                 system_sas: Some(system_sas),
                 supports_high_refresh: false,
                 supports_terminal: Arc::new(AtomicBool::new(false)),
+                supports_support_tools: false,
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
                 active_display: Arc::new(AtomicU32::new(0)),
                 frames: Arc::default(),
                 cursor_tx,
+                chat_inbox: Arc::default(),
+                chat_tx,
+                next_chat_id: Arc::new(AtomicU64::new(1)),
                 telemetry,
                 audio_muted: Arc::new(AtomicBool::new(true)),
                 audio_volume: Arc::new(RwLock::new(0.0)),
@@ -411,6 +422,9 @@ impl ClientSessionHandle {
             let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(64);
             let frames = Arc::new(FrameBufferSlot::new());
             let (cursor_tx, _) = watch::channel((false, CursorShape::Arrow));
+            let chat_inbox: Arc<Mutex<VecDeque<SessionChatMessage>>> =
+                Arc::new(Mutex::new(VecDeque::new()));
+            let (chat_tx, _) = watch::channel(0u64);
             let telemetry = Arc::new(RwLock::new(SessionTelemetry {
                 route: Some(session.route_kind()),
                 ..Default::default()
@@ -441,10 +455,12 @@ impl ClientSessionHandle {
                 writer_running.store(false, Ordering::Relaxed);
             });
 
-            // Control reader task (keepalive Pong, Disconnect, feature updates)
+            // Control reader task (keepalive Pong, Disconnect, feature updates, quick chat)
             let r_running = running.clone();
             let r_disc = disconnect_kind.clone();
             let r_term = supports_terminal.clone();
+            let r_chat_inbox = chat_inbox.clone();
+            let r_chat_tx = chat_tx.clone();
             tokio::spawn(async move {
                 let mut remote_closed = false;
                 while r_running.load(Ordering::Relaxed) {
@@ -459,6 +475,19 @@ impl ClientSessionHandle {
                             ..
                         } => {
                             r_term.store(st, Ordering::Relaxed);
+                        }
+                        ControlMessage::ChatMessage(chat) => {
+                            if let Some(clean) = chat.sanitized() {
+                                {
+                                    let mut q = r_chat_inbox.lock();
+                                    if q.len() >= 128 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(clean);
+                                }
+                                let next = r_chat_tx.borrow().wrapping_add(1);
+                                let _ = r_chat_tx.send(next);
+                            }
                         }
                         ControlMessage::Disconnect { reason } => {
                             *r_disc.write() = DisconnectKind::RemoteClosed(reason);
@@ -513,12 +542,16 @@ impl ClientSessionHandle {
                 system_sas: None,
                 supports_high_refresh: false,
                 supports_terminal,
+                supports_support_tools: supports_v4,
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
                 viewer_refresh: Arc::new(AtomicU8::new(60)),
                 active_display: Arc::new(AtomicU32::new(0)),
                 frames,
                 cursor_tx,
+                chat_inbox,
+                chat_tx,
+                next_chat_id: Arc::new(AtomicU64::new(1)),
                 telemetry,
                 audio_muted: Arc::new(AtomicBool::new(true)),
                 audio_volume: Arc::new(RwLock::new(0.0)),
@@ -538,6 +571,9 @@ impl ClientSessionHandle {
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let frames = Arc::new(FrameBufferSlot::new());
         let (cursor_tx, _cursor_rx) = watch::channel((true, CursorShape::Arrow));
+        let chat_inbox: Arc<Mutex<VecDeque<SessionChatMessage>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let (chat_tx, _chat_rx) = watch::channel(0u64);
         let telemetry = Arc::new(RwLock::new(SessionTelemetry {
             route: Some(session.route_kind()),
             ..Default::default()
@@ -721,6 +757,8 @@ impl ClientSessionHandle {
         let r_cb_session = session.clone();
         let r_cb_staging = clipboard_staging_root.clone();
         let r_cursor_tx = cursor_tx.clone();
+        let r_chat_inbox = chat_inbox.clone();
+        let r_chat_tx = chat_tx.clone();
         let r_cb_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             let mut remote_closed = false;
@@ -877,6 +915,19 @@ impl ClientSessionHandle {
                         } else if !active && prev.active {
                             *r_vdisp_notice.write() =
                                 Some("已关闭独享虚拟屏并切回物理显示器".into());
+                        }
+                    }
+                    ControlMessage::ChatMessage(chat) => {
+                        if let Some(clean) = chat.sanitized() {
+                            {
+                                let mut q = r_chat_inbox.lock();
+                                if q.len() >= 128 {
+                                    q.pop_front();
+                                }
+                                q.push_back(clean);
+                            }
+                            let next = r_chat_tx.borrow().wrapping_add(1);
+                            let _ = r_chat_tx.send(next);
                         }
                     }
                     _ => {}
@@ -1156,12 +1207,16 @@ impl ClientSessionHandle {
             system_sas: None,
             supports_high_refresh,
             supports_terminal,
+            supports_support_tools: supports_v4,
             virtual_display,
             virtual_display_notice,
             viewer_refresh,
             active_display,
             frames,
             cursor_tx,
+            chat_inbox,
+            chat_tx,
+            next_chat_id: Arc::new(AtomicU64::new(1)),
             telemetry,
             audio_muted,
             audio_volume,
@@ -1188,6 +1243,56 @@ impl ClientSessionHandle {
 
     pub fn supports_terminal(&self) -> bool {
         !self.is_system_service_only() && self.supports_terminal.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_support_tools(&self) -> bool {
+        !self.is_system_service_only() && self.supports_support_tools
+    }
+
+    pub fn chat_subscription(&self) -> watch::Receiver<u64> {
+        self.chat_tx.subscribe()
+    }
+
+    pub fn drain_incoming_chat(&self) -> Vec<SessionChatMessage> {
+        self.chat_inbox.lock().drain(..).collect()
+    }
+
+    /// Send an in-session quick chat / link bubble message to the remote Host.
+    pub fn send_chat_message(
+        &self,
+        sender_name: String,
+        text: String,
+    ) -> Result<SessionChatMessage, String> {
+        if !self.supports_support_tools() {
+            return Err("被控端版本较旧，暂不支持会话聊天".into());
+        }
+        let sent_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let id = self.next_chat_id.fetch_add(1, Ordering::Relaxed);
+        let msg = SessionChatMessage {
+            id,
+            sender_name,
+            text,
+            sent_at_unix_ms,
+        }
+        .sanitized()
+        .ok_or_else(|| "消息内容不能为空".to_string())?;
+        self.ctrl_tx
+            .try_send(ControlMessage::ChatMessage(msg.clone()))
+            .map_err(|_| "控制通道繁忙或已断开，发送失败".to_string())?;
+        Ok(msg)
+    }
+
+    /// Send an auto-fading screen annotation stroke or clear command to the remote Host.
+    pub fn send_annotation(&self, command: AnnotationCommand) {
+        if !self.supports_support_tools() || self.is_headless() {
+            return;
+        }
+        if let Some(clean) = command.sanitized() {
+            let _ = self.ctrl_tx.try_send(ControlMessage::ScreenAnnotation(clean));
+        }
     }
 
     pub fn virtual_display_status(&self) -> VirtualDisplayStatus {
@@ -1551,7 +1656,9 @@ fn next_fallback_protocol_version(current: u16, hinted: Option<u16>) -> u16 {
     {
         return h;
     }
-    if current > PROTOCOL_V2 {
+    if current > PROTOCOL_V3 {
+        PROTOCOL_V3
+    } else if current > PROTOCOL_V2 {
         PROTOCOL_V2
     } else {
         LEGACY_PROTOCOL_VERSION
@@ -1686,7 +1793,12 @@ mod tests {
         let client = QuicTransport::bind_addr(client_identity.clone(), loopback).unwrap();
         let addr = server.local_addr();
         let server_task = tokio::spawn(async move {
-            for expected in [PROTOCOL_VERSION, PROTOCOL_V2, LEGACY_PROTOCOL_VERSION] {
+            for expected in [
+                PROTOCOL_VERSION,
+                PROTOCOL_V3,
+                PROTOCOL_V2,
+                LEGACY_PROTOCOL_VERSION,
+            ] {
                 let session = server.accept().await.unwrap();
                 let (kind, mut tx, mut rx) = session.accept_bi_stream().await.unwrap();
                 assert_eq!(kind, BiStreamKind::Control);
@@ -2182,6 +2294,158 @@ mod tests {
         .expect("host should report virtual display disabled");
         assert!(!client.virtual_display_status().active);
         assert_eq!(vstate.lock().create_calls, 1);
+
+        client.disconnect();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_support_chat_and_screen_annotations() {
+        use entangle_proto::{
+            AnnotationShape, AnnotationStroke, DEFAULT_ANNOTATION_COLOR_RGBA,
+            DEFAULT_ANNOTATION_FADE_MS, DEFAULT_ANNOTATION_HOLD_MS, NormalizedPoint,
+        };
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.device_name = "Host Workstation".into();
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.lan_web_enabled = false;
+        host_cfg.allow_screen_annotation = true;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_transport =
+            QuicTransport::bind_addr(host_id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .unwrap();
+        let host_addr = host_transport.local_addr();
+        let capturer = Arc::new(MockScreenCapturer::new(640, 360));
+        let host = HostServiceHandle::start(
+            host_transport,
+            host_store,
+            host_cfg,
+            Some(capturer),
+            false,
+        );
+        let pin = host.current_pin();
+        let mut host_events = host.subscribe();
+
+        let ctrl_id = DeviceIdentity::generate();
+        let ctrl_transport = QuicTransport::bind_addr(
+            ctrl_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        let client = ClientSessionHandle::connect(
+            &ctrl_transport,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: None,
+                },
+                pin_or_password: Some(pin),
+                request_trust: false,
+                device_name: "Support Engineer".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await
+        .expect("connect should succeed");
+
+        assert!(client.supports_support_tools());
+
+        // 1. Controller -> Host quick chat with link (also wakes host post-auth mode detection)
+        let sent = client
+            .send_chat_message(
+                "Support Engineer".into(),
+                "请点击 https://example.com/patch 进行修复".into(),
+            )
+            .expect("controller send_chat_message");
+        assert_eq!(sent.urls(), vec!["https://example.com/patch"]);
+
+        let received_on_host = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(crate::HostEvent::ChatMessageReceived { message, .. }) =
+                    host_events.recv().await
+                {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("host should receive controller chat message");
+        assert_eq!(received_on_host.text, "请点击 https://example.com/patch 进行修复");
+        assert_eq!(received_on_host.sender_name, "Support Engineer");
+        assert!(host.active_session_supports_chat());
+
+        // 2. Host -> Controller quick reply
+        let mut chat_watch = client.chat_subscription();
+        let host_reply = host
+            .send_chat_message("收到，已打开链接！".into())
+            .expect("host send_chat_message");
+        assert_eq!(host_reply.sender_name, "Host Workstation");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let _ = chat_watch.changed().await;
+        })
+        .await
+        .expect("controller chat watch should wake up");
+        let inbox = client.drain_incoming_chat();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].text, "收到，已打开链接！");
+        assert_eq!(inbox[0].sender_name, "Host Workstation");
+
+        // 3. Controller -> Host screen annotation (red ellipse + arrow)
+        client.send_annotation(AnnotationCommand::Upsert(AnnotationStroke {
+            id: 101,
+            display_id: 1,
+            shape: AnnotationShape::Ellipse {
+                start: NormalizedPoint::new(0.25, 0.25),
+                end: NormalizedPoint::new(0.55, 0.65),
+            },
+            color_rgba: DEFAULT_ANNOTATION_COLOR_RGBA,
+            stroke_width: 4.5,
+            in_progress: false,
+            hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
+            fade_ms: DEFAULT_ANNOTATION_FADE_MS,
+        }));
+
+        let annot_cmd = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(crate::HostEvent::ScreenAnnotationReceived { command, displays, .. }) =
+                    host_events.recv().await
+                {
+                    assert!(!displays.is_empty());
+                    return command;
+                }
+            }
+        })
+        .await
+        .expect("host should receive screen annotation");
+        assert!(matches!(
+            annot_cmd,
+            AnnotationCommand::Upsert(ref s) if s.id == 101
+        ));
+
+        // 4. Disabling allow_screen_annotation blocks forwarding on Host
+        host.update_config(|c| c.allow_screen_annotation = false);
+        client.send_annotation(AnnotationCommand::Clear { display_id: None });
+        let blocked = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Ok(crate::HostEvent::ScreenAnnotationReceived { .. }) =
+                    host_events.recv().await
+                {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(blocked.is_err(), "annotations should be ignored when host disables them");
 
         client.disconnect();
     }

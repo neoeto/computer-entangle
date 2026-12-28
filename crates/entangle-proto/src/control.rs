@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ChromaMode, InputEvent, OsKind, QualityPreset, ResolutionAdaptMode, VideoCodecKind};
+use crate::{
+    AnnotationCommand, ChromaMode, InputEvent, OsKind, QualityPreset, ResolutionAdaptMode,
+    SessionChatMessage, VideoCodecKind,
+};
 
 /// Information about a physical or virtual display on the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,4 +274,8 @@ pub enum ControlMessage {
         physical_height: u32,
         scale_factor: f32,
     },
+
+    // Appended for protocol v4 (in-session quick chat / link bubbles & auto-fading screen annotations).
+    ChatMessage(SessionChatMessage),
+    ScreenAnnotation(AnnotationCommand),
 }

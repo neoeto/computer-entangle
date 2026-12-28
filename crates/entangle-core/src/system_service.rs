@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use entangle_identity::{DeviceId, DeviceIdentity, generate_salt, verify_session_challenge};
 use entangle_proto::{
     AuthMethod, BiStreamKind, ControlMessage, DEFAULT_SYSTEM_SERVICE_PORT, HostCapabilities,
-    LEGACY_PROTOCOL_VERSION, OsKind, PROTOCOL_V2, PROTOCOL_VERSION, ProtoError,
+    LEGACY_PROTOCOL_VERSION, OsKind, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, ProtoError,
     SystemSasAvailability, SystemSasOutcome, read_framed, write_framed,
 };
 use entangle_transport::{LanDiscovery, QuicTransport, TransportSession};
@@ -304,7 +304,7 @@ async fn serve_session(
         let approval = directory.approval(&peer_key);
         if !matches!(
             protocol_version,
-            PROTOCOL_VERSION | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
+            PROTOCOL_VERSION | PROTOCOL_V3 | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
         )
             || public_key != peer_key
             || DeviceId::from_public_key(&peer_key).as_str() != device_id

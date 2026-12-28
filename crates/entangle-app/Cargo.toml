@@ -34,8 +34,8 @@ vt100.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSData"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSColor", "NSGraphics", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }

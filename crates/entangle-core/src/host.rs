@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use entangle_files::{
     ClipboardFileVault, IndexClipboardOutcome, create_session_clipboard_staging_dir,
@@ -24,10 +24,10 @@ use entangle_media::{
     frame_fingerprint, scale_rgba_cow, supported_video_codecs,
 };
 use entangle_proto::{
-    AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo, HostCapabilities,
-    LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_VERSION,
-    QualityPreset, ResolutionAdaptMode, SessionMode, VideoCodecKind, VideoFrameHeader, read_framed,
-    write_framed,
+    AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo,
+    HostCapabilities, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2,
+    PROTOCOL_V3, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage,
+    SessionMode, VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
 };
 use entangle_transport::{QuicTransport, TransportSession};
 use parking_lot::RwLock;
@@ -63,18 +63,35 @@ pub enum HostEvent {
     ApprovalRequested(PendingApprovalInfo),
     ControllerConnected(ActiveControllerInfo),
     ControllerDisconnected { session_id: u64, reason: String },
+    ChatMessageReceived {
+        session_id: u64,
+        message: SessionChatMessage,
+    },
+    ScreenAnnotationReceived {
+        session_id: u64,
+        command: AnnotationCommand,
+        displays: Vec<DisplayInfo>,
+    },
+    PrivacyBlankChanged {
+        session_id: u64,
+        blank_screen: bool,
+    },
     Error(String),
 }
 
 pub(crate) enum ActiveSessionHandle {
-    Quic(TransportSession),
+    Quic {
+        session: TransportSession,
+        ctrl_out_tx: mpsc::Sender<ControlMessage>,
+        supports_v4: bool,
+    },
     Web(Arc<AtomicBool>, Arc<tokio::sync::Notify>),
 }
 
 impl ActiveSessionHandle {
     pub(crate) fn close(&self, reason: &str) {
         match self {
-            Self::Quic(sess) => sess.close(reason),
+            Self::Quic { session, .. } => session.close(reason),
             Self::Web(running, notify) => {
                 running.store(false, Ordering::Relaxed);
                 notify.notify_waiters();
@@ -91,6 +108,7 @@ pub(crate) struct SharedHostState {
     pub(crate) active_session: RwLock<Option<(ActiveControllerInfo, ActiveSessionHandle)>>,
     pub(crate) pending_approvals: RwLock<std::collections::HashMap<u64, oneshot::Sender<bool>>>,
     pub(crate) next_id: AtomicU32,
+    pub(crate) next_chat_id: AtomicU64,
 }
 
 /// Handle for controlling the running `HostService` from any UI or headless daemon.
@@ -133,6 +151,7 @@ impl HostServiceHandle {
             active_session: RwLock::new(None),
             pending_approvals: RwLock::new(std::collections::HashMap::new()),
             next_id: AtomicU32::new(1),
+            next_chat_id: AtomicU64::new(1),
         });
 
         let capturer: Arc<dyn ScreenCapturer> =
@@ -320,6 +339,52 @@ impl HostServiceHandle {
             .map(|(info, _)| info.clone())
     }
 
+    /// Whether the currently connected controller supports v4 quick chat / link bubbles.
+    pub fn active_session_supports_chat(&self) -> bool {
+        matches!(
+            self.state.active_session.read().as_ref(),
+            Some((_, ActiveSessionHandle::Quic { supports_v4: true, .. }))
+        )
+    }
+
+    /// Send an in-session quick chat / link message from the Host to the active Controller.
+    pub fn send_chat_message(&self, text: String) -> Result<SessionChatMessage, String> {
+        let sender_name = self.state.config.read().device_name.clone();
+        let sent_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let id = self.state.next_chat_id.fetch_add(1, Ordering::Relaxed);
+        let msg = SessionChatMessage {
+            id,
+            sender_name,
+            text,
+            sent_at_unix_ms,
+        }
+        .sanitized()
+        .ok_or_else(|| "消息内容不能为空".to_string())?;
+
+        let tx = {
+            let active = self.state.active_session.read();
+            match active.as_ref() {
+                Some((_, ActiveSessionHandle::Quic { ctrl_out_tx, supports_v4: true, .. })) => {
+                    ctrl_out_tx.clone()
+                }
+                Some((_, ActiveSessionHandle::Quic { supports_v4: false, .. })) => {
+                    return Err("对端版本较旧，暂不支持会话聊天".into());
+                }
+                Some((_, ActiveSessionHandle::Web(..))) => {
+                    return Err("Web 浏览器会话暂不支持聊天窗口".into());
+                }
+                None => return Err("当前没有活跃的远程控制会话".into()),
+            }
+        };
+
+        tx.try_send(ControlMessage::ChatMessage(msg.clone()))
+            .map_err(|_| "控制通道繁忙或已断开，发送失败".to_string())?;
+        Ok(msg)
+    }
+
     pub fn disconnect_active_controller(&self, reason: &str) {
         if let Some((info, sess)) = self.state.active_session.write().take() {
             sess.close(reason);
@@ -379,7 +444,7 @@ async fn handle_incoming_session(
 
     if !matches!(
         protocol_version,
-        PROTOCOL_VERSION | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
+        PROTOCOL_VERSION | PROTOCOL_V3 | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
     ) {
         let _ = write_framed(
             &mut ctrl_send,
@@ -397,7 +462,8 @@ async fn handle_incoming_session(
         return Ok(());
     }
     let supports_high_refresh = protocol_version >= PROTOCOL_V2;
-    let supports_v3 = protocol_version >= PROTOCOL_VERSION;
+    let supports_v3 = protocol_version >= PROTOCOL_V3;
+    let supports_v4 = protocol_version >= PROTOCOL_VERSION;
 
     // Bind protocol identity strictly to the mTLS certificate public key!
     if public_key != peer_cert_pk || DeviceId::from_public_key(&peer_cert_pk).as_str() != device_id
@@ -671,12 +737,18 @@ async fn handle_incoming_session(
         session_mode,
     };
 
+    // Shared control outbound channel (for Pong, ClipboardSync, DisplayList, VirtualDisplayState, ChatMessage)
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
+
     // Replace any previous active session cleanly
-    if let Some((prev, prev_sess)) = state
-        .active_session
-        .write()
-        .replace((ctrl_info.clone(), ActiveSessionHandle::Quic(session.clone())))
-    {
+    if let Some((prev, prev_sess)) = state.active_session.write().replace((
+        ctrl_info.clone(),
+        ActiveSessionHandle::Quic {
+            session: session.clone(),
+            ctrl_out_tx: ctrl_out_tx.clone(),
+            supports_v4,
+        },
+    )) {
         prev_sess.close("replaced by newer session");
         let _ = events_tx.send(HostEvent::ControllerDisconnected {
             session_id: prev.session_id,
@@ -702,7 +774,6 @@ async fn handle_incoming_session(
         .await?;
 
         let running = Arc::new(AtomicBool::new(true));
-        let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
         let ctrl_writer = tokio::spawn(async move {
             while let Some(msg) = ctrl_out_rx.recv().await {
                 if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
@@ -761,6 +832,14 @@ async fn handle_incoming_session(
             match msg {
                 ControlMessage::Ping { seq, sent_at_us } => {
                     let _ = ctrl_out_tx.try_send(ControlMessage::Pong { seq, sent_at_us });
+                }
+                ControlMessage::ChatMessage(msg) if supports_v4 => {
+                    if let Some(clean) = msg.sanitized() {
+                        let _ = events_tx.send(HostEvent::ChatMessageReceived {
+                            session_id,
+                            message: clean,
+                        });
+                    }
                 }
                 ControlMessage::Disconnect { reason } => {
                     disconnect_reason = reason;
@@ -900,8 +979,6 @@ async fn handle_incoming_session(
     let display_mode_mgr = Arc::new(parking_lot::Mutex::new(DisplayModeManager::new()));
     let running = Arc::new(AtomicBool::new(true));
 
-    // Control outbound channel (for Pong, ClipboardSync, DisplayList, VirtualDisplayState)
-    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(64);
     if displays_changed_post_auth {
         let _ = ctrl_out_tx.try_send(ControlMessage::DisplayList(displays.clone()));
     }
@@ -2113,12 +2190,41 @@ async fn handle_incoming_session(
                 blank_screen,
                 block_local_input,
             } => {
+                let prev_blank = privacy_guard.state().0;
                 if enable_native_input && state.config.read().allow_privacy_mode {
                     if let Err(e) = privacy_guard.apply(blank_screen, block_local_input) {
                         tracing::warn!("privacy mode apply failed: {e}");
                     }
                 } else {
                     privacy_guard.restore();
+                }
+                let next_blank = privacy_guard.state().0;
+                if next_blank != prev_blank {
+                    let _ = events_tx.send(HostEvent::PrivacyBlankChanged {
+                        session_id,
+                        blank_screen: next_blank,
+                    });
+                }
+            }
+            ControlMessage::ChatMessage(msg) if supports_v4 => {
+                if let Some(clean) = msg.sanitized() {
+                    let _ = events_tx.send(HostEvent::ChatMessageReceived {
+                        session_id,
+                        message: clean,
+                    });
+                }
+            }
+            ControlMessage::ScreenAnnotation(cmd) if supports_v4 => {
+                if state.config.read().allow_screen_annotation
+                    && !privacy_guard.state().0
+                    && let Some(clean) = cmd.sanitized()
+                {
+                    let current_displays = displays_shared.read().clone();
+                    let _ = events_tx.send(HostEvent::ScreenAnnotationReceived {
+                        session_id,
+                        command: clean,
+                        displays: current_displays,
+                    });
                 }
             }
             ControlMessage::SubscribeDisplays { display_ids } => {

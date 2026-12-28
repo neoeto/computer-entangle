@@ -150,6 +150,13 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 p,
             ),
             toggle_row(
+                "允许主控端在屏幕绘制渐隐批注",
+                "允许远程协助方在本机屏幕上绘制红圈、箭头或画笔批注（鼠标点击穿透、自动渐隐，断连立即清除）",
+                app.config.allow_screen_annotation,
+                Message::SettingToggleAllowScreenAnnotation,
+                p,
+            ),
+            toggle_row(
                 "允许主控端创建独享虚拟屏 (macOS)",
                 "允许主控端在已有物理显示器时按视口分辨率/HiDPI 创建独立虚拟屏（不打乱物理屏窗口，断开自动销毁）",
                 app.config.allow_virtual_display,

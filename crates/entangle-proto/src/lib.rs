@@ -5,6 +5,7 @@ pub mod files;
 pub mod framing;
 pub mod input;
 pub mod media;
+pub mod support;
 pub mod terminal;
 
 pub use control::*;
@@ -12,10 +13,13 @@ pub use files::*;
 pub use framing::*;
 pub use input::*;
 pub use media::*;
+pub use support::*;
 pub use terminal::*;
 
-/// Current wire protocol version (v3 adds headless file/terminal sessions & remote PTY).
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Current wire protocol version (v4 adds in-session quick chat / link bubbles & screen annotations).
+pub const PROTOCOL_VERSION: u16 = 4;
+/// Protocol v3 introduced headless file/terminal sessions & remote PTY.
+pub const PROTOCOL_V3: u16 = 3;
 /// Protocol v2 introduced LAN high-refresh negotiation.
 pub const PROTOCOL_V2: u16 = 2;
 pub const LEGACY_PROTOCOL_VERSION: u16 = 1;

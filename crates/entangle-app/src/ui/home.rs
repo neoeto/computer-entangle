@@ -446,53 +446,86 @@ fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
                 "立即断开控制",
             )
         };
-        col = col.push(
-            container(
-                column![
+        let mut active_col = column![
+            row![
+                icons::icon(card_icon, 15.0, card_accent),
+                text(card_title)
+                    .size(13)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(card_accent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(format!("{} ({})", ctrl.device_name, os_label(ctrl.os)))
+                .size(13)
+                .font(theme::FONT_MEDIUM)
+                .color(p.text_primary),
+            row![
+                text("来源:").size(11.5).color(p.text_secondary),
+                text(ctrl.remote_addr.to_string())
+                    .size(11.5)
+                    .font(theme::FONT_MONO)
+                    .color(p.text_secondary),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(7);
+
+        if app.host.active_session_supports_chat() {
+            let unread = app.host_chat_state.unread;
+            let chat_label = if unread > 0 {
+                format!("会话聊天 ({unread} 条新消息)")
+            } else {
+                "打开会话聊天".to_string()
+            };
+            active_col = active_col.push(
+                button(
+                    container(
+                        row![
+                            icons::icon(icons::MESSAGE_CIRCLE, 13.0, p.accent_sky),
+                            text(chat_label)
+                                .size(12)
+                                .font(theme::FONT_MEDIUM)
+                                .color(p.text_primary),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                )
+                .padding([7, 12])
+                .width(Length::Fill)
+                .style(theme::secondary_button)
+                .on_press(Message::HostChatOpen),
+            );
+        }
+
+        active_col = active_col.push(
+            button(
+                container(
                     row![
-                        icons::icon(card_icon, 15.0, card_accent),
-                        text(card_title)
-                            .size(13)
-                            .font(theme::FONT_SEMIBOLD)
-                            .color(card_accent),
+                        icons::icon(icons::POWER, 13.0, Color::WHITE),
+                        text(kick_label).size(12).font(theme::FONT_MEDIUM),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                    text(format!("{} ({})", ctrl.device_name, os_label(ctrl.os)))
-                        .size(13)
-                        .font(theme::FONT_MEDIUM)
-                        .color(p.text_primary),
-                    row![
-                        text("来源:").size(11.5).color(p.text_secondary),
-                        text(ctrl.remote_addr.to_string())
-                            .size(11.5)
-                            .font(theme::FONT_MONO)
-                            .color(p.text_secondary),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                    button(
-                        container(
-                            row![
-                                icons::icon(icons::POWER, 13.0, Color::WHITE),
-                                text(kick_label).size(12).font(theme::FONT_MEDIUM),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        )
-                        .width(Length::Fill)
-                        .center_x(Length::Fill),
-                    )
-                    .padding([7, 12])
-                    .width(Length::Fill)
-                    .style(theme::danger_button)
-                    .on_press(Message::KickActiveController),
-                ]
-                .spacing(7),
+                )
+                .width(Length::Fill)
+                .center_x(Length::Fill),
             )
-            .padding(13)
+            .padding([7, 12])
             .width(Length::Fill)
-            .style(theme::alert_card_container(card_accent)),
+            .style(theme::danger_button)
+            .on_press(Message::KickActiveController),
+        );
+
+        col = col.push(
+            container(active_col)
+                .padding(13)
+                .width(Length::Fill)
+                .style(theme::alert_card_container(card_accent)),
         );
     }
 

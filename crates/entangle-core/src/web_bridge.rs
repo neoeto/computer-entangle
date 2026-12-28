@@ -1559,6 +1559,7 @@ mod tests {
             active_session: RwLock::new(None),
             pending_approvals: RwLock::new(std::collections::HashMap::new()),
             next_id: AtomicU32::new(1),
+            next_chat_id: std::sync::atomic::AtomicU64::new(1),
         });
         let (events_tx, _) = broadcast::channel(16);
         let capturer: Arc<dyn ScreenCapturer> = Arc::new(MockScreenCapturer::new(320, 240));

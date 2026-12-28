@@ -130,6 +130,8 @@ pub struct AppConfig {
     pub allow_remote_terminal: bool,
     #[serde(default = "default_true")]
     pub allow_virtual_display: bool,
+    #[serde(default = "default_true")]
+    pub allow_screen_annotation: bool,
     #[serde(default)]
     pub prefer_exclusive_virtual_display: bool,
     #[serde(default = "default_true")]
@@ -337,6 +339,7 @@ impl ConfigStore {
             allow_privacy_mode: true,
             allow_remote_terminal: true,
             allow_virtual_display: true,
+            allow_screen_annotation: true,
             prefer_exclusive_virtual_display: false,
             check_updates_on_startup: true,
             lan_web_enabled: true,

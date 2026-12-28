@@ -17,7 +17,8 @@ struct Uniforms {
     filter_mode: u32,
     // FidelityFX CAS adaptive sharpening strength (0.0 = off, typical 0.35..0.65)
     sharpen_strength: f32,
-    _pad: u32,
+    // 1 when `tex_annot` contains active premultiplied-alpha screen annotations, 0 otherwise
+    has_annot: u32,
 };
 
 @group(0) @binding(0)
@@ -34,6 +35,9 @@ var tex_rgba: texture_2d<f32>;
 
 @group(0) @binding(4)
 var tex_sampler: sampler;
+
+@group(0) @binding(5)
+var tex_annot: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
@@ -203,6 +207,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var rgb_srgb = sample_filtered(in.uv);
     if (u.sharpen_strength > 0.001) {
         rgb_srgb = apply_cas(rgb_srgb, in.uv);
+    }
+
+    if (u.has_annot != 0u) {
+        let annot = textureSampleLevel(tex_annot, tex_sampler, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        rgb_srgb = clamp(annot.rgb + rgb_srgb * (1.0 - annot.a), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // Iced's wgpu render target is sRGB on standard surfaces, so convert sRGB -> linear

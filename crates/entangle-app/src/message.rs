@@ -5,14 +5,15 @@ use std::time::Instant;
 use entangle_core::{ClientSessionHandle, TerminalEvent, TerminalStreamHandle};
 use entangle_identity::{DeviceId, RecentPeer, ThemeMode, TrustedDevice};
 use entangle_proto::{
-    ChromaMode, FileEntry, InputEvent, KeyMapMode, QualityPreset, ResolutionAdaptMode,
-    SpecialCombo, VideoCodecKind,
+    ChromaMode, FileEntry, InputEvent, KeyMapMode, NormalizedPoint, QualityPreset,
+    ResolutionAdaptMode, SpecialCombo, VideoCodecKind,
 };
 use entangle_transport::DiscoveredPeer;
 use iced::{Event, window};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
+use crate::annotation::AnnotationTool;
 use crate::renderer::pipeline::ViewScaleMode;
 use crate::tray::TrayAction;
 use crate::ui::terminal::{TerminalCellPos, TerminalTarget};
@@ -73,16 +74,19 @@ pub enum Message {
         window_id: window::Id,
         session_key: u64,
     },
+    HostChatWindowOpened(window::Id),
     WindowClosed(window::Id),
     SystemEvent(window::Id, Event),
     SystemThemeChanged(iced::theme::Mode),
 
     // Background polling / ticks
     Tick,
+    AnnotationTick,
     RadarAnimFrame(Instant),
     AppQuitRequested,
     VideoFrameReady(u64),
     TerminalOutputReady(u64),
+    SessionChatReady(u64),
     CursorShapeChanged,
     TrayActionReceived(TrayAction),
 
@@ -154,6 +158,38 @@ pub enum Message {
     SessionOpenFileManager(window::Id),
     SessionToggleTerminalDrawer(window::Id),
     SessionPopOutTerminal(window::Id),
+
+    // Remote technical support: Screen Annotation Brush & Quick Chat / Link Bubbles
+    SessionToggleAnnotationMode(window::Id),
+    SessionSetAnnotationTool(window::Id, AnnotationTool),
+    SessionSetAnnotationColor(window::Id, [u8; 4]),
+    SessionClearAnnotations(window::Id),
+    SessionAnnotationStart {
+        window_id: window::Id,
+        display_id: u32,
+        point: NormalizedPoint,
+    },
+    SessionAnnotationMove {
+        window_id: window::Id,
+        point: NormalizedPoint,
+    },
+    SessionAnnotationEnd {
+        window_id: window::Id,
+        point: Option<NormalizedPoint>,
+    },
+    SessionToggleChat(window::Id),
+    SessionFocusChat(window::Id),
+    SessionBlurChat(window::Id),
+    SessionDismissChatToast(window::Id),
+    SessionChatDraftChanged(window::Id, String),
+    SessionChatSubmit(window::Id),
+    SessionChatSendQuick(window::Id, String),
+    HostChatOpen,
+    HostChatClose(window::Id),
+    HostChatDraftChanged(String),
+    HostChatSubmit,
+    SupportOpenLink(String),
+
     SessionReconnectNow(window::Id),
     SessionReconnectFinished {
         window_id: window::Id,
@@ -343,6 +379,7 @@ pub enum Message {
     SettingToggleAllowPrivacyMode(bool),
     SettingToggleAllowRemoteTerminal(bool),
     SettingToggleAllowVirtualDisplay(bool),
+    SettingToggleAllowScreenAnnotation(bool),
     SettingTogglePreferExclusiveVirtualDisplay(bool),
     SettingToggleLanWebEnabled(bool),
     SettingToggleCheckUpdatesOnStartup(bool),
