@@ -1161,15 +1161,53 @@ fn view_address_book_editor(ed: &AddressBookEditor) -> Element<'_, Message> {
 }
 
 fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
+    let header_bar = row![
+        text("局域网设备")
+            .size(13.5)
+            .font(theme::FONT_SEMIBOLD)
+            .color(theme::TEXT_PRIMARY),
+        Space::new().width(Length::Fill),
+        button(
+            row![
+                icons::icon(icons::REFRESH, 12.0, theme::TEXT_SECONDARY),
+                text("刷新").size(11.5),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 11])
+        .style(theme::secondary_button)
+        .on_press(Message::LanRefreshDiscovery),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut root = Column::new().spacing(10).push(header_bar);
+
     if app.discovered_peers.is_empty() {
-        return view_empty_state(
-            icons::RADAR,
-            "正在扫描局域网设备...",
-            "同一局域网下运行 Computer Entangle 的电脑将自动出现在此，也可在上方直接输入 IP:端口 或公网设备码连接。",
-        );
+        let scanning_empty = container(
+            column![
+                icons::radar_scanner(app.radar_angle, 116.0),
+                text("正在扫描局域网设备...")
+                    .size(15.0)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(theme::TEXT_PRIMARY),
+                text("同一局域网下运行 Computer Entangle 的电脑将自动出现在此，也可在上方直接输入 IP:端口 或公网设备码连接。")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED)
+                    .align_x(Alignment::Center),
+            ]
+            .spacing(12)
+            .max_width(420.0)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([36, 24])
+        .center_x(Length::Fill);
+
+        return root.push(scanning_empty).into();
     }
 
-    let mut list = Column::new().spacing(10);
     for (idx, peer) in app.discovered_peers.iter().enumerate() {
         let is_selected = app.selected_peer_id.as_ref() == Some(&peer.device_id);
         let btn_style = if idx == 0 || is_selected {
@@ -1226,9 +1264,9 @@ fn view_discovered_list(app: &EntangleApp) -> Element<'_, Message> {
         .padding([12, 14])
         .width(Length::Fill)
         .style(theme::item_container);
-        list = list.push(card);
+        root = root.push(card);
     }
-    list.into()
+    root.into()
 }
 
 fn view_recent_list(app: &EntangleApp) -> Element<'_, Message> {
@@ -1415,10 +1453,8 @@ fn view_empty_state<'a>(
     container(
         column![
             container(icons::icon(svg_bytes, 22.0, theme::ACCENT_SKY))
-                .width(Length::Fixed(48.0))
-                .height(Length::Fixed(48.0))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
+                .center_x(Length::Fixed(48.0))
+                .center_y(Length::Fixed(48.0))
                 .style(theme::empty_icon_container),
             text(title)
                 .size(14.5)

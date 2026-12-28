@@ -271,6 +271,8 @@ pub struct EntangleApp {
     last_presence_poll: Instant,
     last_ip_poll: Instant,
     pub discovered_peers: Vec<DiscoveredPeer>,
+    radar_started_at: Instant,
+    pub radar_angle: f32,
     pub address_book_editor: Option<AddressBookEditor>,
     pub connect_addr: String,
     pub connect_pin: String,
@@ -402,6 +404,8 @@ impl EntangleApp {
             last_presence_poll: Instant::now() - Duration::from_secs(60),
             last_ip_poll: Instant::now(),
             discovered_peers: Vec::new(),
+            radar_started_at: Instant::now(),
+            radar_angle: 0.0,
             address_book_editor: None,
             connect_addr: String::new(),
             connect_pin: String::new(),
@@ -473,7 +477,17 @@ impl EntangleApp {
             }),
             // Background housekeeping tick (mDNS, host events, transfer progress, liveness)
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
+            // Graceful OS signal handler (Ctrl+C / SIGTERM) so mDNS goodbye packets flush cleanly
+            Subscription::run(build_exit_signal_stream),
         ];
+
+        // Smooth vsync radar sweep animation ONLY while the LAN scanning empty state is visible
+        if self.main_window.is_some()
+            && self.home_tab == HomeTab::LanDiscovery
+            && self.discovered_peers.is_empty()
+        {
+            subs.push(window::frames().map(Message::RadarAnimFrame));
+        }
 
         // Event-driven video frame & cursor shape wakeup: renders immediately when each decoded
         // frame or remote cursor shape change arrives with ~0% idle CPU when static.
@@ -694,6 +708,20 @@ impl EntangleApp {
                 {
                     self.permissions = check_permissions();
                     self.last_permission_check = Instant::now();
+                }
+
+                // Main window shortcuts: ensure Cmd+Q on macOS runs graceful shutdown (mDNS goodbye)
+                #[cfg(target_os = "macos")]
+                if matches!(self.windows.get(&window_id), Some(WindowKind::Main))
+                    && let Event::Keyboard(keyboard::Event::KeyPressed {
+                        physical_key,
+                        modifiers,
+                        ..
+                    }) = &event
+                    && modifiers.logo()
+                    && physical_to_canonical(*physical_key) == Some(CanonicalKey::KeyQ)
+                {
+                    return self.shutdown_and_exit();
                 }
 
                 // Files window events: drag-and-drop uploads & Esc / Cmd+W / Ctrl+W close shortcuts
@@ -1015,8 +1043,53 @@ impl EntangleApp {
                 }
                 Task::batch(tasks)
             }
+            Message::RadarAnimFrame(now) => {
+                // One full 360-degree clockwise sweep every 2.6 seconds.
+                const SWEEP_PERIOD_SECS: f32 = 2.6;
+                let elapsed = now
+                    .saturating_duration_since(self.radar_started_at)
+                    .as_secs_f32();
+                self.radar_angle =
+                    (elapsed * std::f32::consts::TAU / SWEEP_PERIOD_SECS) % std::f32::consts::TAU;
+                Task::none()
+            }
+            Message::AppQuitRequested => self.shutdown_and_exit(),
             Message::SelectHomeTab(tab) => {
+                if tab == HomeTab::LanDiscovery && self.home_tab != HomeTab::LanDiscovery {
+                    self.radar_started_at = Instant::now();
+                }
                 self.home_tab = tab;
+                Task::none()
+            }
+            Message::LanRefreshDiscovery => {
+                self.local_ips = local_lan_ipv4_addrs();
+                self.last_ip_poll = Instant::now();
+                if let Some(disc) = &self.discovery {
+                    match disc.refresh() {
+                        Ok(()) => {
+                            self.discovered_peers = disc.snapshot();
+                            self.set_status_banner("正在重新扫描局域网设备...");
+                        }
+                        Err(e) => {
+                            self.set_status_banner(format!("局域网刷新失败: {e}"));
+                        }
+                    }
+                } else {
+                    // Retry starting LAN discovery if it failed on boot
+                    self.discovery = LanDiscovery::start(
+                        self.identity.device_id().clone(),
+                        self.config.device_name.clone(),
+                        self.listen_port,
+                        self.host_enabled,
+                    )
+                    .ok();
+                    if let Some(disc) = &self.discovery {
+                        self.discovered_peers = disc.snapshot();
+                        self.set_status_banner("已重新启动局域网扫描");
+                    } else {
+                        self.set_status_banner("无法启动局域网 mDNS 扫描");
+                    }
+                }
                 Task::none()
             }
             Message::ToggleHostEnabled(enabled) => {
@@ -2544,6 +2617,15 @@ impl EntangleApp {
             Message::SettingSave => {
                 let _ = self.store.save(&self.config);
                 self.host.update_config(|c| *c = self.config.clone());
+                if self.host_enabled
+                    && let Some(disc) = &self.discovery
+                {
+                    let _ = disc.advertise(
+                        self.identity.device_id(),
+                        &self.config.device_name,
+                        self.listen_port,
+                    );
+                }
                 if self.config.wan.enabled && !self.config.wan.signaling_url.trim().is_empty() {
                     match self.transport.enable_wan(WanSettings {
                         signaling_url: self.config.wan.signaling_url.clone(),
@@ -2690,6 +2772,9 @@ impl EntangleApp {
             if let WindowKind::Session(s) = w {
                 s.handle.disconnect();
             }
+        }
+        if let Some(disc) = self.discovery.take() {
+            disc.shutdown();
         }
         self.transport.close();
         iced::exit()
@@ -3278,6 +3363,42 @@ fn build_cursor_watch_stream(
         let _ = *rx.borrow_and_update();
         Some((Message::CursorShapeChanged, rx))
     })
+}
+
+fn build_exit_signal_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::futures::stream::unfold(false, |fired| async move {
+        if fired {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        Some((Message::AppQuitRequested, true))
+    })
+}
+
+impl Drop for EntangleApp {
+    fn drop(&mut self) {
+        if let Some(disc) = self.discovery.take() {
+            disc.shutdown();
+        }
+    }
 }
 
 fn parse_wan_device_id(input: &str) -> Option<entangle_identity::DeviceId> {

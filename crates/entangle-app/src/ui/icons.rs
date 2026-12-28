@@ -1,5 +1,7 @@
-use iced::widget::svg;
-use iced::{Color, Element, Length};
+use std::sync::LazyLock;
+
+use iced::widget::{stack, svg};
+use iced::{Color, Element, Length, Radians, Rotation};
 
 use crate::message::Message;
 
@@ -116,5 +118,97 @@ pub fn icon<'a>(svg_bytes: &'static [u8], size: f32, color: Color) -> Element<'a
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .style(move |_theme, _status| svg::Style { color: Some(color) })
+        .into()
+}
+
+const RADAR_DIAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <radialGradient id="radarAperture" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="62%" stop-color="#38BDF8" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="60" cy="60" r="52" fill="url(#radarAperture)"/>
+  <circle cx="60" cy="60" r="52" fill="none" stroke="#38BDF8" stroke-opacity="0.38" stroke-width="1.3"/>
+  <circle cx="60" cy="60" r="35" fill="none" stroke="#38BDF8" stroke-opacity="0.24" stroke-width="1.1"/>
+  <circle cx="60" cy="60" r="18" fill="none" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.1"/>
+  <line x1="8" y1="60" x2="112" y2="60" stroke="#38BDF8" stroke-opacity="0.14" stroke-width="0.9"/>
+  <line x1="60" y1="8" x2="60" y2="112" stroke="#38BDF8" stroke-opacity="0.14" stroke-width="0.9"/>
+  <line x1="60" y1="5" x2="60" y2="11" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="60" y1="109" x2="60" y2="115" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="5" y1="60" x2="11" y2="60" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="109" y1="60" x2="115" y2="60" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.4" stroke-linecap="round"/>
+  <circle cx="60" cy="60" r="6.5" fill="#38BDF8" fill-opacity="0.20"/>
+  <circle cx="60" cy="60" r="3.2" fill="#38BDF8"/>
+  <circle cx="60" cy="60" r="1.4" fill="#E0F2FE"/>
+</svg>"##;
+
+static RADAR_DIAL_HANDLE: LazyLock<svg::Handle> =
+    LazyLock::new(|| svg::Handle::from_memory(RADAR_DIAL_SVG));
+
+static RADAR_SWEEP_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
+    // Build a smooth 84-degree trailing radar sweep sector (24 thin slices) behind the
+    // 12 o'clock leading scan beam so rotating clockwise produces a fluid phosphor trail.
+    const CX: f64 = 60.0;
+    const CY: f64 = 60.0;
+    const R: f64 = 51.5;
+    const SLICES: usize = 24;
+    const TRAIL_DEG: f64 = 84.0;
+    const STEP_DEG: f64 = TRAIL_DEG / SLICES as f64;
+
+    let mut doc = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">"##,
+    );
+
+    for i in 0..SLICES {
+        let a1 = (-TRAIL_DEG + i as f64 * STEP_DEG).to_radians();
+        // Slight 0.35-degree overlap eliminates hairline anti-aliasing seams between wedges.
+        let a2 = (-TRAIL_DEG + (i + 1) as f64 * STEP_DEG + if i + 1 < SLICES { 0.35 } else { 0.0 })
+            .to_radians();
+        let x1 = CX + R * a1.sin();
+        let y1 = CY - R * a1.cos();
+        let x2 = CX + R * a2.sin();
+        let y2 = CY - R * a2.cos();
+        let t = (i as f64 + 0.5) / SLICES as f64;
+        let opacity = 0.008 + 0.34 * t * t;
+        doc.push_str(&format!(
+            r##"<path d="M {CX:.2} {CY:.2} L {x1:.2} {y1:.2} A {R:.2} {R:.2} 0 0 1 {x2:.2} {y2:.2} Z" fill="#22D3EE" fill-opacity="{opacity:.3}"/>"##,
+        ));
+    }
+
+    // Highlighted leading outer rim arc (last 28 degrees)
+    let rim_a1 = (-28.0_f64).to_radians();
+    let rim_x1 = CX + 52.0 * rim_a1.sin();
+    let rim_y1 = CY - 52.0 * rim_a1.cos();
+    doc.push_str(&format!(
+        r##"<path d="M {rim_x1:.2} {rim_y1:.2} A 52 52 0 0 1 60.00 8.00" fill="none" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="1.8" stroke-linecap="round"/>"##,
+    ));
+
+    // Crisp glowing leading scan line + outer tip beacon
+    doc.push_str(
+        r##"<line x1="60" y1="60" x2="60" y2="8.5" stroke="#38BDF8" stroke-opacity="0.95" stroke-width="1.9" stroke-linecap="round"/>
+  <circle cx="60" cy="8.5" r="2.6" fill="#38BDF8" fill-opacity="0.45"/>
+  <circle cx="60" cy="8.5" r="1.4" fill="#E0F2FE"/>
+</svg>"##,
+    );
+
+    svg::Handle::from_memory(doc.into_bytes())
+});
+
+/// Large transparent animated radar scanner (concentric rings + GPU-rotated glowing sweep beam).
+pub fn radar_scanner<'a>(angle_rad: f32, size: f32) -> Element<'a, Message> {
+    let dial = svg(RADAR_DIAL_HANDLE.clone())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size));
+
+    let sweep = svg(RADAR_SWEEP_HANDLE.clone())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .rotation(Rotation::Floating(Radians(angle_rad)));
+
+    stack![dial, sweep]
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
         .into()
 }

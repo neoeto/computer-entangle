@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use entangle_core::ClientSessionHandle;
 use entangle_identity::{DeviceId, RecentPeer, TrustedDevice};
@@ -54,12 +55,15 @@ pub enum Message {
 
     // Background polling / ticks
     Tick,
+    RadarAnimFrame(Instant),
+    AppQuitRequested,
     VideoFrameReady(u64),
     CursorShapeChanged,
     TrayActionReceived(TrayAction),
 
     // Home / Dashboard controls
     SelectHomeTab(HomeTab),
+    LanRefreshDiscovery,
     ToggleHostEnabled(bool),
     ToggleShowPin,
     RotatePin,
