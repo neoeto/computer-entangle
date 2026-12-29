@@ -166,6 +166,7 @@ pub struct ClientSessionHandle {
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     ctrl_tx: mpsc::Sender<ControlMessage>,
     system_sas: Option<SystemSasClient>,
+    supports_v2: bool,
     supports_high_refresh: bool,
     supports_terminal: Arc<AtomicBool>,
     supports_support_tools: bool,
@@ -243,8 +244,9 @@ impl ClientSessionHandle {
             }
             break (session, send, recv, challenge);
         };
-        let supports_high_refresh = version >= PROTOCOL_V2
-            && matches!(req.locator, EndpointLocator::LanDirect { .. });
+        let supports_v2 = version >= PROTOCOL_V2;
+        let supports_high_refresh =
+            supports_v2 && matches!(req.locator, EndpointLocator::LanDirect { .. });
         let supports_v3 = version >= PROTOCOL_V3;
         let supports_v4 = version >= PROTOCOL_V4;
         let supports_v5 = version >= PROTOCOL_VERSION;
@@ -527,6 +529,7 @@ impl ClientSessionHandle {
                 displays: displays_arc,
                 ctrl_tx,
                 system_sas: Some(system_sas),
+                supports_v2,
                 supports_high_refresh: false,
                 supports_terminal: Arc::new(AtomicBool::new(false)),
                 supports_support_tools: false,
@@ -540,7 +543,7 @@ impl ClientSessionHandle {
                 })),
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
-                viewer_refresh: Arc::new(AtomicU8::new(60)),
+                viewer_refresh: Arc::new(AtomicU8::new(0)),
                 active_display: Arc::new(AtomicU32::new(1)),
                 frames,
                 cursor_tx,
@@ -731,6 +734,7 @@ impl ClientSessionHandle {
                 displays: Arc::default(),
                 ctrl_tx,
                 system_sas: None,
+                supports_v2,
                 supports_high_refresh: false,
                 supports_terminal,
                 supports_support_tools: supports_v4,
@@ -738,7 +742,7 @@ impl ClientSessionHandle {
                 granted_permissions,
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
-                viewer_refresh: Arc::new(AtomicU8::new(60)),
+                viewer_refresh: Arc::new(AtomicU8::new(0)),
                 active_display: Arc::new(AtomicU32::new(0)),
                 frames,
                 cursor_tx,
@@ -797,7 +801,7 @@ impl ClientSessionHandle {
             .map(|d| d.id)
             .unwrap_or(1);
         let active_display = Arc::new(AtomicU32::new(primary_display));
-        let viewer_refresh = Arc::new(AtomicU8::new(60));
+        let viewer_refresh = Arc::new(AtomicU8::new(0));
         let local_codecs = supported_video_codecs();
         let chosen_codec = req
             .preferred_codec
@@ -1079,7 +1083,7 @@ impl ClientSessionHandle {
                         remote_closed = true;
                         break;
                     }
-                    ControlMessage::VideoFrameRate { target_fps } if supports_high_refresh => {
+                    ControlMessage::VideoFrameRate { target_fps } if supports_v2 => {
                         r_telemetry.write().target_fps = Some(target_fps);
                     }
                     ControlMessage::HostFeatureFlags {
@@ -1419,6 +1423,7 @@ impl ClientSessionHandle {
             displays: displays_arc,
             ctrl_tx,
             system_sas: None,
+            supports_v2,
             supports_high_refresh,
             supports_terminal,
             supports_support_tools: supports_v4,
@@ -1678,19 +1683,24 @@ impl ClientSessionHandle {
         self.supports_high_refresh
     }
 
+    pub fn supports_fps_cap(&self) -> bool {
+        self.supports_v2
+    }
+
     pub fn supports_gestures(&self) -> bool {
         self.supports_gestures
     }
 
     pub fn set_viewer_refresh_rate(&self, max_fps: u8) {
-        if self.supports_high_refresh
-            && self.viewer_refresh.load(Ordering::Relaxed) != max_fps
+        let clamped = max_fps.clamp(5, 120);
+        if self.supports_v2
+            && self.viewer_refresh.load(Ordering::Relaxed) != clamped
             && self
                 .ctrl_tx
-                .try_send(ControlMessage::ViewerRefreshRate { max_fps })
+                .try_send(ControlMessage::ViewerRefreshRate { max_fps: clamped })
                 .is_ok()
         {
-            self.viewer_refresh.store(max_fps, Ordering::Relaxed);
+            self.viewer_refresh.store(clamped, Ordering::Relaxed);
         }
     }
 
@@ -2073,6 +2083,25 @@ mod tests {
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);
         assert!(client.telemetry().target_fps.is_none_or(|fps| fps <= 60));
+
+        // Lowering max FPS cap to 15 should take effect promptly on the host and report back
+        client.set_viewer_refresh_rate(15);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.telemetry().target_fps != Some(15) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("host should honor controller max FPS cap of 15");
+
+        client.set_viewer_refresh_rate(60);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.telemetry().target_fps != Some(60) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("host should restore FPS cap to 60");
 
         // Verify remote file listing over multiplexed FileControl stream
         let roots = client

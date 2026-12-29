@@ -103,6 +103,9 @@ pub enum BrokerToWorker {
         max_fps: u8,
         scale_percent: u8,
     },
+    SetMaxFps {
+        max_fps: u8,
+    },
     RequestKeyFrame {
         display_id: u32,
     },
@@ -422,6 +425,7 @@ where
     ));
     let target_bitrate_kbps = Arc::new(AtomicU32::new(10_000));
     let max_fps = Arc::new(AtomicU8::new(60));
+    let viewer_fps_cap = Arc::new(AtomicU8::new(60));
     let scale_percent = Arc::new(AtomicU8::new(100));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let preferred_codec_slot = Arc::new(RwLock::new(preferred_codec));
@@ -460,38 +464,50 @@ where
     let v_disp = active_display_id.clone();
     let v_bitrate = target_bitrate_kbps.clone();
     let v_fps = max_fps.clone();
+    let v_viewer_cap = viewer_fps_cap.clone();
     let v_scale = scale_percent.clone();
     let v_kf = force_keyframe.clone();
     let v_codec = preferred_codec_slot.clone();
     let v_vp = viewport_slot.clone();
     let v_out = out_tx.clone();
     let video_task = tokio::task::spawn_blocking(move || {
+        struct BrokerEncoder {
+            codec: VideoCodecKind,
+            width: u32,
+            height: u32,
+            fps: u8,
+            inner: Box<dyn VideoEncoder>,
+        }
         let started = Instant::now();
         let mut frame_id: u64 = 1;
-        let mut encoder: Option<(VideoCodecKind, u32, u32, Box<dyn VideoEncoder>)> = None;
-        let mut stream_opt: Option<(u32, Box<dyn CaptureStream>)> = None;
+        let mut encoder: Option<BrokerEncoder> = None;
+        let mut stream_opt: Option<(u32, u8, Box<dyn CaptureStream>)> = None;
         let mut last_fp: Option<u64> = None;
         let mut last_send = Instant::now() - Duration::from_secs(1);
 
         while v_run.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let fps = v_fps.load(Ordering::Relaxed).clamp(5, 60);
+            let base_fps = v_fps.load(Ordering::Relaxed).clamp(5, 60);
+            let cap_fps = v_viewer_cap.load(Ordering::Relaxed).clamp(5, 60);
+            let fps = base_fps.min(cap_fps);
             let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
             let disp_id = v_disp.load(Ordering::Relaxed);
             let pts_us = started.elapsed().as_micros() as u64;
 
-            let need_reopen = stream_opt.as_ref().is_none_or(|(id, _)| *id != disp_id);
+            let need_reopen = stream_opt
+                .as_ref()
+                .is_none_or(|(id, sfps, _)| *id != disp_id || *sfps != fps);
             if need_reopen {
                 stream_opt = None;
                 if let Ok(Some(s)) = v_cap.open_stream(disp_id, fps) {
-                    stream_opt = Some((disp_id, s));
+                    stream_opt = Some((disp_id, fps, s));
                 }
                 last_fp = None;
                 v_kf.store(true, Ordering::Relaxed);
             }
 
             let is_polling = stream_opt.is_none();
-            let captured = if let Some((_, ref mut stream)) = stream_opt {
+            let captured = if let Some((_, _, ref mut stream)) = stream_opt {
                 match stream.next_frame(frame_interval, pts_us) {
                     Ok(NextFrame::Frame(f)) => Some(f),
                     Ok(NextFrame::Timeout) => None,
@@ -511,8 +527,15 @@ where
                 continue;
             };
 
-            let fp = frame_fingerprint(&raw.rgba, raw.width, raw.height);
             let want_kf = v_kf.swap(false, Ordering::Relaxed);
+            if !is_polling
+                && fps < 60
+                && !want_kf
+                && last_send.elapsed() < Duration::from_micros(900_000 / u64::from(fps))
+            {
+                continue;
+            }
+            let fp = frame_fingerprint(&raw.rgba, raw.width, raw.height);
             if !want_kf && last_fp == Some(fp) && last_send.elapsed() < Duration::from_millis(600) {
                 continue;
             }
@@ -532,24 +555,32 @@ where
             let (sw, sh, scaled) =
                 scale_rgba_cow(&raw.rgba, raw.width, raw.height, target_w, target_h);
             let desired_codec = *v_codec.read();
-            let br = v_bitrate.load(Ordering::Relaxed);
+            let raw_br = v_bitrate.load(Ordering::Relaxed);
+            let br = crate::host::scale_bitrate_for_fps(raw_br, base_fps, fps);
 
-            let need_enc = encoder
-                .as_ref()
-                .is_none_or(|(c, ew, eh, _)| *c != desired_codec || *ew != sw || *eh != sh);
+            let need_enc = encoder.as_ref().is_none_or(|e| {
+                e.codec != desired_codec || e.width != sw || e.height != sh || e.fps != fps
+            });
             if need_enc {
                 encoder = None;
                 let created = create_video_encoder(desired_codec, sw, sh, br, fps).or_else(|_| {
                     OpenH264Encoder::new(br, fps).map(|e| Box::new(e) as Box<dyn VideoEncoder>)
                 });
                 if let Ok(enc) = created {
-                    encoder = Some((enc.codec_kind(), sw, sh, enc));
+                    encoder = Some(BrokerEncoder {
+                        codec: enc.codec_kind(),
+                        width: sw,
+                        height: sh,
+                        fps,
+                        inner: enc,
+                    });
                 }
             }
 
-            let Some((_, _, _, enc)) = encoder.as_mut() else {
+            let Some(enc_slot) = encoder.as_mut() else {
                 continue;
             };
+            let enc = &mut enc_slot.inner;
             enc.set_bitrate_kbps(br);
             let Ok(pkt) = enc.encode_rgba(scaled.as_ref(), sw, sh, want_kf) else {
                 encoder = None;
@@ -658,6 +689,9 @@ where
                 target_bitrate_kbps.store(br.clamp(500, 50_000), Ordering::Relaxed);
                 max_fps.store(fps.clamp(5, 60), Ordering::Relaxed);
                 scale_percent.store(sc.clamp(25, 100), Ordering::Relaxed);
+            }
+            BrokerToWorker::SetMaxFps { max_fps: cap } => {
+                viewer_fps_cap.store(cap.clamp(5, 60), Ordering::Relaxed);
             }
             BrokerToWorker::RequestKeyFrame { .. } => {
                 force_keyframe.store(true, Ordering::Relaxed);

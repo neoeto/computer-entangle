@@ -173,6 +173,10 @@ pub struct SessionWindowState {
     pub handle: ClientSessionHandle,
     pub active_display_id: u32,
     pub quality: QualityPreset,
+    /// Optional user-selected maximum FPS cap (`None` = auto / follow screen & quality).
+    pub max_fps_cap: Option<u8>,
+    /// Last probed local display refresh rate (60 / 90 / 120 Hz).
+    monitor_refresh_hz: u8,
     pub scale_mode: ViewScaleMode,
     pub pan: (f32, f32),
     pub adapt_mode: ResolutionAdaptMode,
@@ -246,9 +250,20 @@ impl SessionWindowState {
             .update_viewport(phys_w, phys_h, sf, self.adapt_mode);
     }
 
+    fn effective_max_fps(&self) -> u8 {
+        resolve_effective_max_fps(self.max_fps_cap, self.monitor_refresh_hz)
+    }
+
+    fn sync_max_fps_to_host(&self) {
+        if !self.is_secondary_display_window {
+            self.handle.set_viewer_refresh_rate(self.effective_max_fps());
+        }
+    }
+
     fn restore_state_to_host(&self, preferred_codec: VideoCodecKind) {
         self.handle
             .select_display(self.active_display_id, Some(preferred_codec), self.quality);
+        self.sync_max_fps_to_host();
         self.sync_viewport_to_host();
         self.handle.set_chroma_mode(self.chroma_mode);
         self.handle.set_audio_muted(self.audio_muted);
@@ -834,6 +849,8 @@ impl EntangleApp {
                         handle,
                         active_display_id,
                         quality: QualityPreset::Auto,
+                        max_fps_cap: self.config.default_max_fps,
+                        monitor_refresh_hz: 60,
                         scale_mode: ViewScaleMode::Fit,
                         pan: (0.5, 0.5),
                         adapt_mode: ResolutionAdaptMode::ViewportScale,
@@ -879,6 +896,7 @@ impl EntangleApp {
                         last_refresh_probe: None,
                         reconnect: None,
                     };
+                    state.sync_max_fps_to_host();
                     state.sync_viewport_to_host();
                     self.windows
                         .insert(window_id, WindowKind::Session(Box::new(state)));
@@ -934,11 +952,12 @@ impl EntangleApp {
                 session_key,
                 max_fps,
             } => {
-                if let Some(WindowKind::Session(s)) = self.windows.get(&window_id)
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id)
                     && s.session_key == session_key
                     && !s.is_secondary_display_window
                 {
-                    s.handle.set_viewer_refresh_rate(max_fps);
+                    s.monitor_refresh_hz = max_fps.clamp(60, 120);
+                    s.sync_max_fps_to_host();
                 }
                 Task::none()
             }
@@ -2088,6 +2107,21 @@ impl EntangleApp {
                         Some(self.config.preferred_codec),
                         s.quality,
                     );
+                }
+                Task::none()
+            }
+            Message::SessionSetMaxFpsCap(win_id, cap) => {
+                let normalized = cap.map(|v| v.clamp(5, 120));
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id)
+                    && s.max_fps_cap != normalized
+                {
+                    s.max_fps_cap = normalized;
+                    s.sync_max_fps_to_host();
+                    if let Some(fps) = normalized {
+                        s.set_notice(format!("最高帧率已设为 {fps} fps（已同步降低码率节省带宽）"));
+                    } else {
+                        s.set_notice("最高帧率已恢复为自动（跟随屏幕与画质档位）");
+                    }
                 }
                 Task::none()
             }
@@ -3954,6 +3988,14 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::SettingSetDefaultMaxFps(cap) => {
+                let normalized = cap.map(|v| v.clamp(5, 120));
+                if self.config.default_max_fps != normalized {
+                    self.config.default_max_fps = normalized;
+                    self.persist_config();
+                }
+                Task::none()
+            }
             Message::SettingToggleDefaultAudio(v) => {
                 self.config.audio_enabled = v;
                 self.persist_config();
@@ -5684,4 +5726,28 @@ fn parse_stun_input(raw: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+pub(crate) fn resolve_effective_max_fps(user_cap: Option<u8>, monitor_hz: u8) -> u8 {
+    let mon = monitor_hz.clamp(60, 120);
+    match user_cap {
+        Some(cap) => cap.clamp(5, 120).min(mon),
+        None => mon,
+    }
+}
+
+#[cfg(test)]
+mod max_fps_tests {
+    use super::resolve_effective_max_fps;
+
+    #[test]
+    fn user_fps_cap_is_never_overridden_by_high_refresh_monitor_probe() {
+        assert_eq!(resolve_effective_max_fps(None, 60), 60);
+        assert_eq!(resolve_effective_max_fps(None, 120), 120);
+        assert_eq!(resolve_effective_max_fps(Some(60), 120), 60);
+        assert_eq!(resolve_effective_max_fps(Some(30), 120), 30);
+        assert_eq!(resolve_effective_max_fps(Some(20), 90), 20);
+        assert_eq!(resolve_effective_max_fps(Some(15), 120), 15);
+        assert_eq!(resolve_effective_max_fps(Some(120), 60), 60);
+    }
 }

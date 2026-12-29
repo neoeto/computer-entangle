@@ -285,6 +285,12 @@ enum WebClientControl {
         codec: Option<String>,
         #[serde(default)]
         quality: Option<String>,
+        #[serde(default)]
+        max_fps: Option<u8>,
+    },
+    SetMaxFps {
+        #[serde(default)]
+        max_fps: Option<u8>,
     },
     ViewportUpdate {
         physical_width: u32,
@@ -927,8 +933,10 @@ where
             .map(|d| d.id)
             .unwrap_or(1),
     ));
-    let target_bitrate_kbps = Arc::new(AtomicU32::new(6_000));
-    let max_fps = Arc::new(AtomicU8::new(30));
+    let target_bitrate_kbps = Arc::new(AtomicU32::new(8_000));
+    let preset_fps = Arc::new(AtomicU8::new(45));
+    // 0 = auto (follow quality preset); otherwise explicit user FPS cap in 5..=60.
+    let user_fps_cap = Arc::new(AtomicU8::new(0));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let preferred_codec = Arc::new(RwLock::new(VideoCodecKind::H264));
     let viewport_dims = Arc::new(RwLock::new((1920u32, 1080u32)));
@@ -938,7 +946,8 @@ where
     let v_capturer = capturer.clone();
     let v_display = active_display_id.clone();
     let v_bitrate = target_bitrate_kbps.clone();
-    let v_fps = max_fps.clone();
+    let v_preset_fps = preset_fps.clone();
+    let v_user_fps_cap = user_fps_cap.clone();
     let v_kf = force_keyframe.clone();
     let v_codec = preferred_codec.clone();
     let v_vp = viewport_dims.clone();
@@ -951,6 +960,7 @@ where
         let mut encoder: Option<Box<dyn VideoEncoder>> = None;
         let mut enc_dims = (0u32, 0u32);
         let mut enc_codec = VideoCodecKind::H264;
+        let mut enc_fps: u8 = 0;
         let mut force_sw_h264 = false;
         let mut consecutive_empty = 0u32;
         let mut frame_id: u32 = 0;
@@ -960,8 +970,15 @@ where
 
         while v_running.load(Ordering::Relaxed) {
             let disp_id = v_display.load(Ordering::Relaxed);
-            let fps_cap = v_fps.load(Ordering::Relaxed).clamp(10, 60);
-            let bitrate = v_bitrate.load(Ordering::Relaxed).clamp(1_000, 20_000);
+            let nominal_fps = v_preset_fps.load(Ordering::Relaxed).clamp(10, 60);
+            let user_cap = v_user_fps_cap.load(Ordering::Relaxed);
+            let fps_cap = if user_cap > 0 {
+                nominal_fps.min(user_cap.clamp(5, 60))
+            } else {
+                nominal_fps
+            };
+            let raw_bitrate = v_bitrate.load(Ordering::Relaxed).clamp(1_000, 20_000);
+            let bitrate = crate::host::scale_bitrate_for_fps(raw_bitrate, nominal_fps, fps_cap);
             let desired_codec = if force_sw_h264 {
                 VideoCodecKind::H264
             } else {
@@ -1024,14 +1041,25 @@ where
                 scale_rgba_cow(&raw.rgba, raw.width, raw.height, tw, th);
 
             // Skip completely static duplicate frames unless keyframe is requested or 2s keepalive elapsed
-            let fp = frame_fingerprint(&scaled, out_w, out_h);
             let kf_req = v_kf.swap(false, Ordering::Relaxed) || frame_id == 0;
+            if capture_stream.is_some()
+                && fps_cap < 60
+                && !kf_req
+                && last_sent_at.elapsed() < Duration::from_micros(900_000 / u64::from(fps_cap))
+            {
+                continue;
+            }
+            let fp = frame_fingerprint(&scaled, out_w, out_h);
             if !kf_req && last_fp == Some(fp) && last_sent_at.elapsed() < Duration::from_secs(2) {
                 continue;
             }
             last_fp = Some(fp);
 
-            if encoder.is_none() || enc_dims != (out_w, out_h) || enc_codec != desired_codec {
+            if encoder.is_none()
+                || enc_dims != (out_w, out_h)
+                || enc_codec != desired_codec
+                || enc_fps != fps_cap
+            {
                 encoder = None;
                 let created: Result<Box<dyn VideoEncoder>, _> = if force_sw_h264 {
                     OpenH264Encoder::new(bitrate, fps_cap)
@@ -1054,6 +1082,7 @@ where
                         } else {
                             desired_codec
                         };
+                        enc_fps = fps_cap;
                         consecutive_empty = 0;
                     }
                     Err(e) => {
@@ -1201,6 +1230,7 @@ where
                 display_id,
                 codec,
                 quality,
+                max_fps: req_max_fps,
             } => {
                 active_display_id.store(display_id, Ordering::Relaxed);
                 if let Some(c) = codec.as_deref() {
@@ -1218,8 +1248,18 @@ where
                         _ => (8_000, 45), // auto
                     };
                     target_bitrate_kbps.store(br, Ordering::Relaxed);
-                    max_fps.store(fps, Ordering::Relaxed);
+                    preset_fps.store(fps, Ordering::Relaxed);
                 }
+                if let Some(cap) = req_max_fps {
+                    user_fps_cap.store(cap.clamp(5, 60), Ordering::Relaxed);
+                }
+                force_keyframe.store(true, Ordering::Relaxed);
+            }
+            WebClientControl::SetMaxFps { max_fps } => {
+                user_fps_cap.store(
+                    max_fps.map_or(0, |cap| cap.clamp(5, 60)),
+                    Ordering::Relaxed,
+                );
                 force_keyframe.store(true, Ordering::Relaxed);
             }
             WebClientControl::ViewportUpdate {
@@ -2006,6 +2046,19 @@ mod tests {
             nav,
             WebClientControl::NavigateGesture { ref direction, .. }
                 if parse_navigation_gesture(direction) == Some(NavigationGesture::Forward)
+        ));
+
+        let set_fps: WebClientControl =
+            serde_json::from_str(r#"{"type":"set_max_fps","max_fps":15}"#).unwrap();
+        assert!(matches!(
+            set_fps,
+            WebClientControl::SetMaxFps { max_fps: Some(15) }
+        ));
+        let auto_fps: WebClientControl =
+            serde_json::from_str(r#"{"type":"set_max_fps","max_fps":null}"#).unwrap();
+        assert!(matches!(
+            auto_fps,
+            WebClientControl::SetMaxFps { max_fps: None }
         ));
     }
 }

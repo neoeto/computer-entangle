@@ -116,6 +116,8 @@ pub struct AppConfig {
     pub fixed_password: Option<String>,
     pub require_manual_approval: bool,
     pub preferred_codec: VideoCodecKind,
+    #[serde(default)]
+    pub default_max_fps: Option<u8>,
     pub audio_enabled: bool,
     pub clipboard_sync_enabled: bool,
     pub trusted_devices: Vec<TrustedDevice>,
@@ -387,6 +389,7 @@ impl ConfigStore {
             fixed_password: None,
             require_manual_approval: false,
             preferred_codec: VideoCodecKind::H264,
+            default_max_fps: None,
             audio_enabled: true,
             clipboard_sync_enabled: true,
             trusted_devices: Vec::new(),
@@ -532,5 +535,22 @@ mod tests {
             store.load_or_create().unwrap().theme_mode,
             ThemeMode::System
         );
+    }
+
+    #[test]
+    fn default_max_fps_is_backward_compatible_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::from_dir(dir.path());
+        let mut cfg = store.load_or_create().unwrap();
+        assert_eq!(cfg.default_max_fps, None);
+
+        let mut val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        val.as_object_mut().unwrap().remove("default_max_fps");
+        let legacy: AppConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.default_max_fps, None);
+
+        cfg.default_max_fps = Some(30);
+        store.save(&cfg).unwrap();
+        assert_eq!(store.load_or_create().unwrap().default_max_fps, Some(30));
     }
 }

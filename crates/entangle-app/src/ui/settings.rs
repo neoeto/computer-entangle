@@ -63,6 +63,22 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
         .on_press(Message::SettingSelectCodec(codec))
     };
 
+    let fps_btn = |label: &'static str, cap: Option<u8>| {
+        let active = app.config.default_max_fps == cap;
+        button(
+            text(label)
+                .size(12)
+                .font(if active {
+                    theme::FONT_SEMIBOLD
+                } else {
+                    theme::FONT_MEDIUM
+                }),
+        )
+        .padding([6, 13])
+        .style(theme::segmented_tab_button(active))
+        .on_press(Message::SettingSetDefaultMaxFps(cap))
+    };
+
     let (wan_label, wan_color) = match &app.wan_status {
         WanSignalingStatus::Connected => ("信令已连接", p.accent_green),
         WanSignalingStatus::Connecting => ("连接中...", p.accent_amber),
@@ -306,6 +322,32 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                         codec_btn(VideoCodecKind::H264),
                         codec_btn(VideoCodecKind::LosslessRgba),
                         codec_btn(VideoCodecKind::RawRgba),
+                    ]
+                    .spacing(4)
+                )
+                .padding(3)
+                .style(theme::inset_well_container),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text("默认最高帧率")
+                        .size(13)
+                        .color(p.text_secondary),
+                    text("降帧同时缩减码率，适合弱网或省流办公")
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fixed(LABEL_WIDTH)),
+                container(
+                    row![
+                        fps_btn("自动", None),
+                        fps_btn("60 fps", Some(60)),
+                        fps_btn("30 fps", Some(30)),
+                        fps_btn("20 fps", Some(20)),
+                        fps_btn("15 fps", Some(15)),
                     ]
                     .spacing(4)
                 )

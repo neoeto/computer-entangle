@@ -84,6 +84,7 @@ class EntangleWebApp {
   private displays: DisplayInfo[] = [];
   private activeDisplayId = 1;
   private quality: QualityPreset = "auto";
+  private maxFpsCap: number | null = null;
   private scaleMode: "fit" | "actual" = "fit";
   private keyMapMode: "smart" | "raw" = "smart";
   private viewOnly = false;
@@ -483,7 +484,7 @@ class EntangleWebApp {
         });
 
         this.mountSessionView(canvas, session);
-        session.selectDisplay(this.activeDisplayId, this.quality, "h264");
+        session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
         this.sendCurrentViewport(session);
         this.showToast(
           info.signatureStatus === "verified"
@@ -566,6 +567,13 @@ class EntangleWebApp {
             <option value="ultra">画质: 超清原画</option>
             <option value="balanced">画质: 流畅均衡</option>
             <option value="low_latency">画质: 极速低延迟</option>
+          </select>
+          <select class="tb-select" id="fps-select" title="最高帧率上限（降低帧率可同步节省带宽）">
+            <option value="auto">帧率: 自动</option>
+            <option value="60">帧率: ≤ 60 fps</option>
+            <option value="30">帧率: ≤ 30 fps</option>
+            <option value="20">帧率: ≤ 20 fps</option>
+            <option value="15">帧率: ≤ 15 fps</option>
           </select>
 
           <button class="tb-btn" id="btn-scale" title="切换窗口适配 / 1:1 原画">适配窗口</button>
@@ -666,14 +674,28 @@ class EntangleWebApp {
     const dispSel = this.root.querySelector<HTMLSelectElement>("#display-select")!;
     dispSel.addEventListener("change", () => {
       this.activeDisplayId = Number(dispSel.value);
-      session.selectDisplay(this.activeDisplayId, this.quality, "h264");
+      session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
       this.showToast(`已切换至显示器 #${this.activeDisplayId}`);
     });
 
     const qualSel = this.root.querySelector<HTMLSelectElement>("#quality-select")!;
+    qualSel.value = this.quality;
     qualSel.addEventListener("change", () => {
       this.quality = qualSel.value as QualityPreset;
-      session.selectDisplay(this.activeDisplayId, this.quality, "h264");
+      session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
+    });
+
+    const fpsSel = this.root.querySelector<HTMLSelectElement>("#fps-select")!;
+    fpsSel.value = this.maxFpsCap === null ? "auto" : String(this.maxFpsCap);
+    fpsSel.addEventListener("change", () => {
+      const val = fpsSel.value;
+      this.maxFpsCap = val === "auto" ? null : Number(val);
+      session.setMaxFps(this.maxFpsCap);
+      this.showToast(
+        this.maxFpsCap === null
+          ? "最高帧率已恢复为自动"
+          : `最高帧率已设为 ${this.maxFpsCap} fps（已同步降码率省流）`,
+      );
     });
 
     const btnScale = this.root.querySelector<HTMLButtonElement>("#btn-scale")!;

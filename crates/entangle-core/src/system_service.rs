@@ -909,9 +909,15 @@ async fn serve_session(
                             let _ = bridge.send_command(BrokerToWorker::RequestKeyFrame { display_id });
                         }
                     }
+                    ControlMessage::ViewerRefreshRate { max_fps } => {
+                        if let Some(bridge) = active_bridge.as_ref() {
+                            let _ = bridge.send_command(BrokerToWorker::SetMaxFps {
+                                max_fps: max_fps.clamp(5, 60),
+                            });
+                        }
+                    }
                     // Ignore harmless viewer telemetry/negotiation frames on system service
-                    ControlMessage::ViewerRefreshRate { .. }
-                    | ControlMessage::ViewerVideoHealth { .. }
+                    ControlMessage::ViewerVideoHealth { .. }
                     | ControlMessage::ChromaModeUpdate { .. }
                     | ControlMessage::AudioControl { .. } => {}
                     _ => {

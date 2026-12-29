@@ -1392,6 +1392,51 @@ fn view_display_popover<'a>(
         .spacing(6),
     );
 
+    // 2b. Maximum FPS Cap (bandwidth saver)
+    let fps_cap_hint = match state.max_fps_cap {
+        None => "跟随屏幕与画质",
+        Some(60) => "≤ 60 fps",
+        Some(30) => "≤ 30 fps · 省带宽",
+        Some(20) => "≤ 20 fps · 较省流",
+        Some(15) => "≤ 15 fps · 极致省流",
+        Some(_) => "自定义上限",
+    };
+    let fps_row = row![
+        segmented_choice(
+            "自动",
+            state.max_fps_cap.is_none(),
+            Message::SessionSetMaxFpsCap(window_id, None),
+        ),
+        segmented_choice(
+            "60",
+            state.max_fps_cap == Some(60),
+            Message::SessionSetMaxFpsCap(window_id, Some(60)),
+        ),
+        segmented_choice(
+            "30",
+            state.max_fps_cap == Some(30),
+            Message::SessionSetMaxFpsCap(window_id, Some(30)),
+        ),
+        segmented_choice(
+            "20",
+            state.max_fps_cap == Some(20),
+            Message::SessionSetMaxFpsCap(window_id, Some(20)),
+        ),
+        segmented_choice(
+            "15",
+            state.max_fps_cap == Some(15),
+            Message::SessionSetMaxFpsCap(window_id, Some(15)),
+        ),
+    ]
+    .spacing(5);
+    col = col.push(
+        column![
+            section_label(icons::ZAP, "最高帧率上限", fps_cap_hint, p),
+            fps_row,
+        ]
+        .spacing(6),
+    );
+
     // 3. View Scale Mode
     let scale_row = row![
         segmented_choice(

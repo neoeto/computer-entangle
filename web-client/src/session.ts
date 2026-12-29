@@ -616,7 +616,12 @@ export class EntangleWebSession {
       });
   }
 
-  selectDisplay(displayId: number, quality: QualityPreset, codec: "h264" | "h265" = "h264"): void {
+  selectDisplay(
+    displayId: number,
+    quality: QualityPreset,
+    codec: "h264" | "h265" = "h264",
+    maxFps?: number | null,
+  ): void {
     this.assembler.reset();
     this.renderer.reset();
     this.sendControl({
@@ -624,6 +629,14 @@ export class EntangleWebSession {
       display_id: displayId,
       codec,
       quality,
+      ...(typeof maxFps === "number" ? { max_fps: maxFps } : {}),
+    });
+  }
+
+  setMaxFps(maxFps: number | null): void {
+    this.sendControl({
+      type: "set_max_fps",
+      max_fps: maxFps,
     });
   }
 

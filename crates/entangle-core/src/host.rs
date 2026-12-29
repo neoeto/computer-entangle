@@ -1364,7 +1364,7 @@ async fn handle_incoming_session(
         let mut refresh_display = None;
         let mut refresh_peer = None;
         let mut capture_limit = 120;
-        let mut reported_fps = 60;
+        let mut reported_fps = 0;
         let mut last_network = (0, 0);
         let mut processing_frames = 0u32;
         let mut slow_frames = 0u32;
@@ -1381,6 +1381,7 @@ async fn handle_incoming_session(
         let mut last_applied_vdisp_spec: Option<(u32, u32, u32)> = None;
         let mut last_raw_frame: Option<(u32, u32, Vec<u8>)> = None;
         let mut last_activity_at = Instant::now();
+        let mut last_encoded_at: Option<Instant> = None;
         let mut last_fp: u64 = 0;
         let mut last_dims: (u32, u32) = (0, 0);
         let mut still_refined = false;
@@ -1717,22 +1718,25 @@ async fn handle_incoming_session(
 
             let vp = *vid_viewport_slot.read();
             let base_fps = vid_fps.load(Ordering::Relaxed).clamp(5, 60);
+            let viewer_cap = viewer_limit.clamp(5, 120);
+            let capped_base_fps = base_fps.min(viewer_cap);
             let ceiling = if eligible
+                && viewer_cap > 60
                 && refresh_display == Some(display_id)
                 && base_fps == 60
                 && (refresh.fps() == 60 || refresh_peer == Some(vid_session.remote_address()))
             {
-                viewer_limit.min(capture_limit).min(encoder_limit)
+                viewer_cap.min(capture_limit).min(encoder_limit)
             } else {
                 60
             };
             refresh.limit(ceiling);
-            let fps = if refresh.fps() > 60 {
-                refresh.fps()
+            let fps = if refresh.fps() > 60 && viewer_cap > 60 {
+                refresh.fps().min(viewer_cap)
             } else if local_pressure_ticks >= 2 {
-                base_fps.min(30)
+                capped_base_fps.min(30)
             } else {
-                base_fps
+                capped_base_fps
             };
             if supports_high_refresh
                 && fps != reported_fps
@@ -1974,6 +1978,20 @@ async fn handle_incoming_session(
                     continue;
                 }
                 let force_kf = vid_force_kf.swap(false, Ordering::Relaxed) || frame_id == 1;
+                // Hard frame-interval gate: guarantees the user's lower FPS cap (<60) is strictly
+                // respected even on VSync-driven capture backends (e.g. Windows DXGI).
+                if is_streaming
+                    && fps < 60
+                    && !force_kf
+                    && last_encoded_at.is_some_and(|t| {
+                        t.elapsed() < Duration::from_micros(900_000 / u64::from(fps))
+                    })
+                {
+                    if let Some(s) = active_stream.as_ref() {
+                        s.recycle_buffer(frame.rgba);
+                    }
+                    continue;
+                }
                 let (tw, th) = match vp.adapt_mode {
                     ResolutionAdaptMode::ViewportScale
                         if vp.physical_width >= 64 && vp.physical_height >= 64 =>
@@ -2010,7 +2028,8 @@ async fn handle_incoming_session(
                     vid_scale.store(t.scale_percent, Ordering::Relaxed);
                 }
 
-                let bitrate = vid_bitrate.load(Ordering::Relaxed);
+                let raw_bitrate = vid_bitrate.load(Ordering::Relaxed);
+                let bitrate = scale_bitrate_for_fps(raw_bitrate, base_fps, fps);
 
                 // In hardware streaming mode (DXGI / SCStream), every delivered frame is an OS
                 // compositor update; skip expensive fingerprinting unless using polling fallback.
@@ -2033,6 +2052,7 @@ async fn handle_incoming_session(
                     if let Some(pkt) =
                         encoder.encode(want_codec, &rgba, sw, sh, bitrate, fps, force_kf)
                     {
+                        last_encoded_at = Some(Instant::now());
                         if let Some(received) = trace_received {
                             let captured_work = active_stream
                                 .as_ref()
@@ -2143,13 +2163,15 @@ async fn handle_incoming_session(
                     }
                 }
 
+                let effective_br =
+                    scale_bitrate_for_fps(vid_bitrate.load(Ordering::Relaxed), base_fps, fps);
                 if !sent_refined
                     && let Some(pkt) = encoder.encode(
                         want_codec,
                         &rgba,
                         sw,
                         sh,
-                        vid_bitrate.load(Ordering::Relaxed),
+                        effective_br,
                         fps,
                         true,
                     )
@@ -2189,12 +2211,14 @@ async fn handle_incoming_session(
                     _ => (rw & !1, rh & !1),
                 };
                 let (sw, sh, rgba) = scale_rgba_cow(raw_buf, rw, rh, tw, th);
+                let effective_br =
+                    scale_bitrate_for_fps(vid_bitrate.load(Ordering::Relaxed), base_fps, fps);
                 if let Some(pkt) = encoder.encode(
                     want_codec,
                     &rgba,
                     sw,
                     sh,
-                    vid_bitrate.load(Ordering::Relaxed),
+                    effective_br,
                     fps,
                     true,
                 ) {
@@ -2392,7 +2416,7 @@ async fn handle_incoming_session(
                 scale_percent.store(sc.clamp(25, 100), Ordering::Relaxed);
             }
             ControlMessage::ViewerRefreshRate { max_fps } if supports_high_refresh => {
-                viewer_fps.store(refresh_tier(max_fps), Ordering::Relaxed);
+                viewer_fps.store(sanitize_viewer_fps(max_fps), Ordering::Relaxed);
             }
             ControlMessage::ViewerVideoHealth {
                 hardware_decoding,
@@ -2521,6 +2545,7 @@ async fn handle_incoming_session(
                     let w_codec_slot = preferred_codec_slot.clone();
                     let w_bitrate = target_bitrate_kbps.clone();
                     let w_fps = max_fps.clone();
+                    let w_viewer_fps = viewer_fps.clone();
                     let handle = tokio::task::spawn_blocking(move || {
                         run_secondary_display_worker(
                             disp_id,
@@ -2531,6 +2556,7 @@ async fn handle_incoming_session(
                             w_codec_slot,
                             w_bitrate,
                             w_fps,
+                            w_viewer_fps,
                         );
                     });
                     extra_display_workers.insert(disp_id, (worker_running, handle));
@@ -2719,21 +2745,36 @@ fn run_secondary_display_worker(
     codec_slot: Arc<RwLock<VideoCodecKind>>,
     bitrate_kbps_slot: Arc<AtomicU32>,
     fps_slot: Arc<AtomicU8>,
+    viewer_fps_slot: Arc<AtomicU8>,
 ) {
     let mut frame_id: u64 = 1;
     let started = Instant::now();
     let mut encoder = ResilientVideoEncoder::new(*codec_slot.read());
     let mut last_fp: u64 = 0;
+    let mut last_encoded_at: Option<Instant> = None;
 
-    let fps_cap = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
+    let mut stream_fps_cap = fps_slot
+        .load(Ordering::Relaxed)
+        .min(viewer_fps_slot.load(Ordering::Relaxed))
+        .clamp(5, 30);
     let mut active_stream = capturer
-        .open_desktop_stream(display_id, fps_cap)
+        .open_desktop_stream(display_id, stream_fps_cap)
         .ok()
         .flatten();
 
     while worker_running.load(Ordering::Relaxed) && session_running.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
-        let fps = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
+        let base_fps = fps_slot.load(Ordering::Relaxed).clamp(5, 30);
+        let viewer_cap = viewer_fps_slot.load(Ordering::Relaxed).clamp(5, 120);
+        let fps = base_fps.min(viewer_cap);
+        if active_stream.is_some() && stream_fps_cap != fps {
+            drop(active_stream.take());
+            stream_fps_cap = fps;
+            active_stream = capturer
+                .open_desktop_stream(display_id, stream_fps_cap)
+                .ok()
+                .flatten();
+        }
         let pts_us = started.elapsed().as_micros() as u64;
 
         let captured = if let Some(stream) = active_stream.as_mut() {
@@ -2750,8 +2791,18 @@ fn run_secondary_display_worker(
         };
 
         if let Some(frame) = captured {
-            let fp = frame_fingerprint(&frame.rgba, frame.width, frame.height);
             let is_first = frame_id == 1;
+            if active_stream.is_some()
+                && !is_first
+                && last_encoded_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_micros(900_000 / u64::from(fps)))
+            {
+                if let Some(s) = active_stream.as_ref() {
+                    s.recycle_buffer(frame.rgba);
+                }
+                continue;
+            }
+            let fp = frame_fingerprint(&frame.rgba, frame.width, frame.height);
             if !is_first && fp == last_fp {
                 if let Some(s) = active_stream.as_ref() {
                     s.recycle_buffer(frame.rgba);
@@ -2761,7 +2812,8 @@ fn run_secondary_display_worker(
             last_fp = fp;
 
             let desired_codec = *codec_slot.read();
-            let br = (bitrate_kbps_slot.load(Ordering::Relaxed) / 2).clamp(1_500, 12_000);
+            let base_br = (bitrate_kbps_slot.load(Ordering::Relaxed) / 2).clamp(1_500, 12_000);
+            let br = scale_bitrate_for_fps(base_br, base_fps, fps);
             if let Some(pkt) = encoder.encode(
                 desired_codec,
                 &frame.rgba,
@@ -2771,6 +2823,7 @@ fn run_secondary_display_worker(
                 fps,
                 is_first,
             ) {
+                last_encoded_at = Some(Instant::now());
                 let header = VideoFrameHeader {
                     display_id,
                     codec: pkt.codec,
@@ -2810,6 +2863,29 @@ fn refresh_tier(fps: u8) -> u8 {
         90.. => 90,
         _ => 60,
     }
+}
+
+/// Sanitize a controller-requested FPS ceiling: preserves arbitrary user bandwidth caps in `5..=60`
+/// and snaps high-refresh display tiers (`>= 89`) to `90` / `120`.
+pub(crate) fn sanitize_viewer_fps(fps: u8) -> u8 {
+    match fps {
+        119.. => 120,
+        89..=118 => 90,
+        60..=88 => 60,
+        other => other.clamp(5, 60),
+    }
+}
+
+/// Scale encoder bitrate proportionally when effective FPS is capped below the preset's nominal FPS
+/// so lowering frame rate genuinely reduces network bandwidth while preserving per-frame sharpness.
+pub(crate) fn scale_bitrate_for_fps(bitrate_kbps: u32, nominal_fps: u8, effective_fps: u8) -> u32 {
+    if nominal_fps == 0 || effective_fps >= nominal_fps {
+        return bitrate_kbps;
+    }
+    let ratio = (f32::from(effective_fps) / f32::from(nominal_fps))
+        .clamp(0.1, 1.0)
+        .powf(0.65);
+    ((bitrate_kbps as f32 * ratio).round() as u32).clamp(800, bitrate_kbps)
 }
 
 /// Manages the session encoder, with hardware tier fallback and software fallback at standard rates.
@@ -3066,5 +3142,37 @@ mod tests {
         assert!(pkt.is_keyframe);
         assert!(!pkt.data.is_empty());
         assert!(!mgr.encoder.as_ref().unwrap().is_hardware());
+    }
+
+    #[test]
+    fn sanitize_viewer_fps_preserves_low_caps_and_snaps_high_refresh_tiers() {
+        assert_eq!(sanitize_viewer_fps(1), 5);
+        assert_eq!(sanitize_viewer_fps(15), 15);
+        assert_eq!(sanitize_viewer_fps(20), 20);
+        assert_eq!(sanitize_viewer_fps(30), 30);
+        assert_eq!(sanitize_viewer_fps(60), 60);
+        assert_eq!(sanitize_viewer_fps(75), 60);
+        assert_eq!(sanitize_viewer_fps(90), 90);
+        assert_eq!(sanitize_viewer_fps(120), 120);
+        assert_eq!(sanitize_viewer_fps(144), 120);
+    }
+
+    #[test]
+    fn scale_bitrate_for_fps_reduces_bandwidth_when_capped_below_nominal() {
+        // Uncapped stays intact
+        assert_eq!(scale_bitrate_for_fps(12_000, 60, 60), 12_000);
+        assert_eq!(scale_bitrate_for_fps(12_000, 60, 90), 12_000);
+
+        // 60 -> 30 fps saves ~36% bitrate
+        let br30 = scale_bitrate_for_fps(12_000, 60, 30);
+        assert!((7_400..=7_900).contains(&br30), "br30={br30}");
+
+        // 60 -> 15 fps saves ~59% bitrate
+        let br15 = scale_bitrate_for_fps(12_000, 60, 15);
+        assert!((4_600..=5_100).contains(&br15), "br15={br15}");
+        assert!(br15 < br30);
+
+        // Never drops below minimum readability floor (800 kbps)
+        assert_eq!(scale_bitrate_for_fps(1_200, 60, 5), 800);
     }
 }
