@@ -278,4 +278,74 @@ mod tests {
         client_ep.disable_wan();
         host_ep.disable_wan();
     }
+
+    /// Regression test: calling `disable_wan()` must wake the signaling loop and close
+    /// the WebSocket immediately rather than waiting for the 25-second ping timer.
+    #[tokio::test]
+    async fn disable_wan_closes_signaling_websocket_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("ws://127.0.0.1:{port}");
+
+        let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let online_srv = online.clone();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                online_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (mut sink, mut read) = ws.split();
+                let welcome = ServerSignalMessage::Registered {
+                    device_id: "ENT-000-000-001".into(),
+                    stun_servers: vec![],
+                };
+                let _ = sink
+                    .send(WsMessage::Text(serde_json::to_string(&welcome).unwrap().into()))
+                    .await;
+                while let Some(msg) = read.next().await {
+                    match msg {
+                        Ok(WsMessage::Text(txt)) if txt == "ping" => {
+                            let _ = sink.send(WsMessage::Text("pong".into())).await;
+                        }
+                        Ok(WsMessage::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+                online_srv.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let ident = DeviceIdentity::generate();
+        let ep = QuicTransport::bind_addr(
+            ident,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        ep.enable_wan(WanSettings {
+            signaling_url: base_url,
+            auth_token: String::new(),
+            stun_servers: vec![],
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !online.load(std::sync::atomic::Ordering::SeqCst)
+                || ep.wan_status() != super::WanSignalingStatus::Connected
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("device must come online");
+
+        ep.disable_wan();
+
+        // Must disconnect cleanly on the server side well under 1s (not 25s!)
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while online.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("disable_wan must close signaling WebSocket immediately");
+    }
 }

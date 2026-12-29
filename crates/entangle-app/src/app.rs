@@ -383,6 +383,10 @@ pub struct EntangleApp {
     pub permissions: PermissionStatus,
     last_permission_check: Instant,
     pub wan_status: WanSignalingStatus,
+    pub device_name_draft: String,
+    pub fixed_password_draft: String,
+    pub wan_signaling_url_draft: String,
+    pub wan_auth_token_draft: String,
     pub wan_stun_input: String,
     pub wan_presence: HashMap<DeviceId, bool>,
     last_presence_poll: Instant,
@@ -440,6 +444,10 @@ impl EntangleApp {
             });
         }
         let wan_status = transport.wan_status();
+        let device_name_draft = config.device_name.clone();
+        let fixed_password_draft = config.fixed_password.clone().unwrap_or_default();
+        let wan_signaling_url_draft = config.wan.signaling_url.clone();
+        let wan_auth_token_draft = config.wan.auth_token.clone();
         let wan_stun_input = config.wan.stun_servers.join(", ");
 
         let discovery = LanDiscovery::start(
@@ -529,6 +537,10 @@ impl EntangleApp {
             permissions: check_permissions(),
             last_permission_check: Instant::now(),
             wan_status,
+            device_name_draft,
+            fixed_password_draft,
+            wan_signaling_url_draft,
+            wan_auth_token_draft,
             wan_stun_input,
             wan_presence: HashMap::new(),
             last_presence_poll: Instant::now() - Duration::from_secs(60),
@@ -3614,15 +3626,58 @@ impl EntangleApp {
 
             // --- Settings ---
             Message::SettingDeviceNameChanged(v) => {
-                self.config.device_name = v;
+                self.device_name_draft = v;
+                Task::none()
+            }
+            Message::SettingSaveDeviceName => {
+                let trimmed = self.device_name_draft.trim().to_string();
+                if trimmed.is_empty() {
+                    self.device_name_draft = self.config.device_name.clone();
+                    self.set_status_banner("本机显示名称不能为空");
+                    return Task::none();
+                }
+                self.device_name_draft = trimmed.clone();
+                if self.config.device_name != trimmed {
+                    self.config.device_name = trimmed;
+                    self.persist_config();
+                    if self.host_enabled
+                        && let Some(disc) = &self.discovery
+                    {
+                        let _ = disc.advertise(
+                            self.identity.device_id(),
+                            &self.config.device_name,
+                            self.listen_port,
+                        );
+                    }
+                    self.set_status_banner("本机显示名称已保存并生效");
+                }
                 Task::none()
             }
             Message::SettingFixedPasswordChanged(v) => {
-                self.config.fixed_password = if v.is_empty() { None } else { Some(v) };
+                self.fixed_password_draft = v;
+                Task::none()
+            }
+            Message::SettingSaveFixedPassword => {
+                let next = if self.fixed_password_draft.is_empty() {
+                    None
+                } else {
+                    Some(self.fixed_password_draft.clone())
+                };
+                if self.config.fixed_password != next {
+                    let cleared = next.is_none();
+                    self.config.fixed_password = next;
+                    self.persist_config();
+                    self.set_status_banner(if cleared {
+                        "已清除固定访问密码（仅使用 6 位动态连接码）"
+                    } else {
+                        "固定访问密码已保存并生效"
+                    });
+                }
                 Task::none()
             }
             Message::SettingToggleManualApproval(v) => {
                 self.config.require_manual_approval = v;
+                self.persist_config();
                 Task::none()
             }
             Message::SettingToggleAutoLockOnDisconnect(v) => {
@@ -3757,66 +3812,88 @@ impl EntangleApp {
                 Task::none()
             }
             Message::SettingSelectCodec(c) => {
-                self.config.preferred_codec = c;
+                if self.config.preferred_codec != c {
+                    self.config.preferred_codec = c;
+                    self.persist_config();
+                }
                 Task::none()
             }
             Message::SettingToggleDefaultAudio(v) => {
                 self.config.audio_enabled = v;
+                self.persist_config();
                 Task::none()
             }
             Message::SettingToggleDefaultClipboard(v) => {
                 self.config.clipboard_sync_enabled = v;
+                self.persist_config();
                 Task::none()
             }
             Message::SettingToggleWanEnabled(v) => {
-                self.config.wan.enabled = v;
-                Task::none()
-            }
-            Message::SettingWanSignalingChanged(v) => {
-                self.config.wan.signaling_url = v;
-                Task::none()
-            }
-            Message::SettingWanAuthTokenChanged(v) => {
-                self.config.wan.auth_token = v;
-                Task::none()
-            }
-            Message::SettingWanStunChanged(v) => {
-                self.wan_stun_input = v.clone();
-                self.config.wan.stun_servers = v
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                Task::none()
-            }
-            Message::SettingSave => {
-                let _ = self.store.save(&self.config);
-                self.host.update_config(|c| *c = self.config.clone());
-                if self.host_enabled
-                    && let Some(disc) = &self.discovery
-                {
-                    let _ = disc.advertise(
-                        self.identity.device_id(),
-                        &self.config.device_name,
-                        self.listen_port,
-                    );
+                if v {
+                    self.apply_wan_draft_to_config();
                 }
-                if self.config.wan.enabled && !self.config.wan.signaling_url.trim().is_empty() {
-                    match self.transport.enable_wan(WanSettings {
-                        signaling_url: self.config.wan.signaling_url.clone(),
-                        auth_token: self.config.wan.auth_token.clone(),
-                        stun_servers: self.config.wan.stun_servers.clone(),
-                    }) {
-                        Ok(()) => {
-                            self.set_status_banner("配置已保存，正在连接公网信令服务器...");
+                self.config.wan.enabled = v;
+                self.persist_config();
+                if v {
+                    if !self.config.wan.signaling_url.trim().is_empty() {
+                        match self.transport.enable_wan(WanSettings {
+                            signaling_url: self.config.wan.signaling_url.clone(),
+                            auth_token: self.config.wan.auth_token.clone(),
+                            stun_servers: self.config.wan.stun_servers.clone(),
+                        }) {
+                            Ok(()) => {
+                                self.set_status_banner("已启用公网远程控制，正在连接信令服务器...");
+                            }
+                            Err(e) => {
+                                self.set_status_banner(format!("公网配置无效: {e}"));
+                            }
                         }
-                        Err(e) => {
-                            self.set_status_banner(format!("公网配置无效: {e}"));
-                        }
+                    } else {
+                        self.transport.disable_wan();
+                        self.set_status_banner("已开启公网开关，请填写 Worker URL 后点击应用");
                     }
                 } else {
                     self.transport.disable_wan();
-                    self.set_status_banner("配置已保存");
+                    self.set_status_banner("已关闭公网远程控制");
+                }
+                self.wan_status = self.transport.wan_status();
+                Task::none()
+            }
+            Message::SettingWanSignalingChanged(v) => {
+                self.wan_signaling_url_draft = v;
+                Task::none()
+            }
+            Message::SettingWanAuthTokenChanged(v) => {
+                self.wan_auth_token_draft = v;
+                Task::none()
+            }
+            Message::SettingWanStunChanged(v) => {
+                self.wan_stun_input = v;
+                Task::none()
+            }
+            Message::SettingApplyWanConfig => {
+                self.apply_wan_draft_to_config();
+                self.persist_config();
+                if self.config.wan.enabled {
+                    if !self.config.wan.signaling_url.trim().is_empty() {
+                        match self.transport.enable_wan(WanSettings {
+                            signaling_url: self.config.wan.signaling_url.clone(),
+                            auth_token: self.config.wan.auth_token.clone(),
+                            stun_servers: self.config.wan.stun_servers.clone(),
+                        }) {
+                            Ok(()) => {
+                                self.set_status_banner("公网配置已应用，正在连接信令服务器...");
+                            }
+                            Err(e) => {
+                                self.set_status_banner(format!("公网配置无效: {e}"));
+                            }
+                        }
+                    } else {
+                        self.transport.disable_wan();
+                        self.set_status_banner("公网参数已保存（Worker URL 为空，未连接）");
+                    }
+                } else {
+                    self.set_status_banner("公网参数已保存");
                 }
                 self.wan_status = self.transport.wan_status();
                 Task::none()
@@ -4031,6 +4108,19 @@ impl EntangleApp {
     fn persist_config(&self) {
         let _ = self.store.save(&self.config);
         self.host.update_config(|c| *c = self.config.clone());
+    }
+
+    fn apply_wan_draft_to_config(&mut self) {
+        self.config.wan.signaling_url = self.wan_signaling_url_draft.trim().to_string();
+        self.wan_signaling_url_draft = self.config.wan.signaling_url.clone();
+        self.config.wan.auth_token = self.wan_auth_token_draft.clone();
+        self.config.wan.stun_servers = parse_stun_input(&self.wan_stun_input);
+    }
+
+    pub fn wan_draft_dirty(&self) -> bool {
+        self.wan_signaling_url_draft.trim() != self.config.wan.signaling_url.trim()
+            || self.wan_auth_token_draft != self.config.wan.auth_token
+            || parse_stun_input(&self.wan_stun_input) != self.config.wan.stun_servers
     }
 
     fn ensure_tray_initialized(&mut self) {
@@ -5427,4 +5517,11 @@ fn toggle_permission_kind(perms: &mut SessionPermissions, kind: PermissionKind) 
         PermissionKind::Audio => perms.allow_audio = !perms.allow_audio,
         PermissionKind::Terminal => perms.allow_terminal = !perms.allow_terminal,
     }
+}
+
+fn parse_stun_input(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }

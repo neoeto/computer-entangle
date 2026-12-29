@@ -33,6 +33,9 @@ pub fn view_home(app: &EntangleApp) -> Element<'_, Message> {
     .height(Length::Fill)
     .style(theme::root_container);
 
+    // Keep the root widget type permanently as `Stack` so showing/dismissing the
+    // floating toast never recreates the subtree and resets `scrollable` offsets.
+    let mut root = stack![body];
     if let Some(note) = &app.status_banner {
         let toast = container(
             row![
@@ -56,10 +59,9 @@ pub fn view_home(app: &EntangleApp) -> Element<'_, Message> {
             .align_x(Alignment::End)
             .align_y(Alignment::End);
 
-        stack![body, overlay].into()
-    } else {
-        body.into()
+        root = root.push(overlay);
     }
+    root.into()
 }
 
 fn view_local_host_panel(app: &EntangleApp) -> Element<'_, Message> {
@@ -933,12 +935,14 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
     .height(Length::Fill)
     .style(theme::card_container);
 
-    let mut right_col = column![connect_card].spacing(14).height(Length::Fill);
+    // Group `connect_card` and optional banners into child 0 so `main_card` always
+    // stays at a stable child index (1) and never loses its `scrollable` state.
+    let mut top_col = column![connect_card].spacing(14);
     if let Some(upd) = &app.available_update
         && !app.update_banner_dismissed
     {
         let download_url = upd.asset_url.clone().unwrap_or_else(|| upd.html_url.clone());
-        right_col = right_col.push(
+        top_col = top_col.push(
             container(
                 row![
                     icons::icon(icons::SPARKLES, 15.0, p.accent_green),
@@ -982,7 +986,7 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
         );
     }
     if let Some(err) = &app.connect_error {
-        right_col = right_col.push(
+        top_col = top_col.push(
             container(
                 row![
                     icons::icon(icons::ALERT_TRIANGLE, 15.0, p.accent_red),
@@ -1003,8 +1007,10 @@ fn view_right_workspace(app: &EntangleApp) -> Element<'_, Message> {
             .style(theme::alert_card_container(p.accent_red)),
         );
     }
-    right_col = right_col.push(main_card);
-    right_col.into()
+    column![top_col, main_card]
+        .spacing(14)
+        .height(Length::Fill)
+        .into()
 }
 
 fn tab_button(

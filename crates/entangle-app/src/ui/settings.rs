@@ -70,6 +70,35 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
         WanSignalingStatus::Disabled => ("未启用", p.text_muted),
     };
 
+    let device_name_dirty = app.device_name_draft.trim() != app.config.device_name.trim();
+    let fixed_password_dirty =
+        app.fixed_password_draft != app.config.fixed_password.as_deref().unwrap_or("");
+    let wan_dirty = app.wan_draft_dirty();
+    let wan_needs_attention =
+        wan_dirty || (app.config.wan.enabled && !matches!(app.wan_status, WanSignalingStatus::Connected));
+
+    let inline_apply_btn = |dirty: bool, msg: Message| {
+        let mut btn = button(
+            text(if dirty { "应用" } else { "已保存" })
+                .size(12)
+                .font(if dirty {
+                    theme::FONT_SEMIBOLD
+                } else {
+                    theme::FONT_MEDIUM
+                }),
+        )
+        .padding([8, 14])
+        .style(if dirty {
+            theme::primary_button
+        } else {
+            theme::secondary_button
+        });
+        if dirty {
+            btn = btn.on_press(msg);
+        }
+        btn
+    };
+
     column![
         // Section 1: General & Security
         section_header(icons::SHIELD_CHECK, p.accent_sky, "通用与安全", None, p),
@@ -94,26 +123,38 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
             .align_y(Alignment::Center),
             form_row(
                 "本机显示名称",
-                text_input("设备名称", &app.config.device_name)
-                    .on_input(Message::SettingDeviceNameChanged)
-                    .size(13)
-                    .padding([8, 12])
-                    .style(theme::text_input_style)
-                    .width(Length::Fill),
+                row![
+                    text_input("设备名称", &app.device_name_draft)
+                        .on_input(Message::SettingDeviceNameChanged)
+                        .on_submit(Message::SettingSaveDeviceName)
+                        .size(13)
+                        .padding([8, 12])
+                        .style(theme::text_input_style)
+                        .width(Length::Fill),
+                    inline_apply_btn(device_name_dirty, Message::SettingSaveDeviceName),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
                 p,
             ),
             form_row(
                 "固定访问密码（可选）",
-                text_input(
-                    "留空则仅使用 6 位动态连接码",
-                    app.config.fixed_password.as_deref().unwrap_or(""),
-                )
-                .on_input(Message::SettingFixedPasswordChanged)
-                .secure(true)
-                .size(13)
-                .padding([8, 12])
-                .style(theme::text_input_style)
-                .width(Length::Fill),
+                row![
+                    text_input(
+                        "留空则仅使用 6 位动态连接码",
+                        &app.fixed_password_draft,
+                    )
+                    .on_input(Message::SettingFixedPasswordChanged)
+                    .on_submit(Message::SettingSaveFixedPassword)
+                    .secure(true)
+                    .size(13)
+                    .padding([8, 12])
+                    .style(theme::text_input_style)
+                    .width(Length::Fill),
+                    inline_apply_btn(fixed_password_dirty, Message::SettingSaveFixedPassword),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
                 p,
             ),
             toggle_row(
@@ -330,9 +371,10 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 "Cloudflare Worker URL",
                 text_input(
                     "https://computer-entangle-signaling.<account>.workers.dev",
-                    &app.config.wan.signaling_url,
+                    &app.wan_signaling_url_draft,
                 )
                 .on_input(Message::SettingWanSignalingChanged)
+                .on_submit(Message::SettingApplyWanConfig)
                 .font(theme::FONT_MONO)
                 .size(12.5)
                 .padding([8, 12])
@@ -344,9 +386,10 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 "访问令牌（可选）",
                 text_input(
                     "与 wrangler secret put SIGNALING_TOKEN 一致",
-                    &app.config.wan.auth_token,
+                    &app.wan_auth_token_draft,
                 )
                 .on_input(Message::SettingWanAuthTokenChanged)
+                .on_submit(Message::SettingApplyWanConfig)
                 .secure(true)
                 .size(12.5)
                 .padding([8, 12])
@@ -361,6 +404,7 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                     &app.wan_stun_input,
                 )
                 .on_input(Message::SettingWanStunChanged)
+                .on_submit(Message::SettingApplyWanConfig)
                 .font(theme::FONT_MONO)
                 .size(12.5)
                 .padding([8, 12])
@@ -368,24 +412,53 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 .width(Length::Fill),
                 p,
             ),
+            row![
+                text(if wan_dirty {
+                    "公网参数有未应用的修改"
+                } else {
+                    "上方所有开关与单选均即时生效；修改公网地址或令牌后点击右侧应用"
+                })
+                .size(11.5)
+                .color(if wan_dirty {
+                    p.accent_amber
+                } else {
+                    p.text_muted
+                }),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        icons::icon(
+                            icons::CHECK,
+                            14.0,
+                            if wan_needs_attention {
+                                Color::WHITE
+                            } else {
+                                p.text_secondary
+                            },
+                        ),
+                        text(if app.config.wan.enabled {
+                            "应用并重连公网"
+                        } else {
+                            "保存公网参数"
+                        })
+                        .size(12.5)
+                        .font(theme::FONT_SEMIBOLD),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 18])
+                .style(if wan_needs_attention {
+                    theme::primary_button
+                } else {
+                    theme::secondary_button
+                })
+                .on_press(Message::SettingApplyWanConfig),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         ]
         .spacing(12),
-        // Action Footer
-        row![
-            Space::new().width(Length::Fill),
-            button(
-                row![
-                    icons::icon(icons::CHECK, 14.0, Color::WHITE),
-                    text("保存配置").size(13).font(theme::FONT_SEMIBOLD),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 22])
-            .style(theme::primary_button)
-            .on_press(Message::SettingSave),
-        ]
-        .padding([6, 0]),
         rule::horizontal(1).style(theme::rule_style),
         // Section 4: Local Security Audit Log
         view_audit_log_section(app, p),

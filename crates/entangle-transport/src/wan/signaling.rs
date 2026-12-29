@@ -3,14 +3,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use entangle_identity::DeviceId;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
@@ -68,7 +67,7 @@ pub struct WanAgent {
     pending_offers: Arc<Mutex<HashMap<String, PendingOfferAnswer>>>,
     peer_presence: Arc<RwLock<HashMap<DeviceId, bool>>>,
     incoming_web_tx: mpsc::Sender<IncomingWebSession>,
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl WanAgent {
@@ -91,7 +90,7 @@ impl WanAgent {
             Arc::new(Mutex::new(HashMap::new()));
         let peer_presence: Arc<RwLock<HashMap<DeviceId, bool>>> =
             Arc::new(RwLock::new(HashMap::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let agent = Arc::new(Self {
             device_id: device_id.clone(),
@@ -102,17 +101,27 @@ impl WanAgent {
             pending_offers: pending_offers.clone(),
             peer_presence: peer_presence.clone(),
             incoming_web_tx,
-            shutdown: shutdown.clone(),
+            shutdown_tx,
         });
 
         let task_agent = agent.clone();
         tokio::spawn(async move {
             let mut backoff_secs = 1u64;
-            while !shutdown.load(Ordering::Relaxed) {
+            while !*shutdown_rx.borrow() {
                 *status.write() = WanSignalingStatus::Connecting;
-                match tokio_tungstenite::connect_async(ws_url.as_str()).await {
+                let connect_res = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    res = tokio_tungstenite::connect_async(ws_url.as_str()) => res,
+                };
+                match connect_res {
                     Ok((ws_stream, _)) => {
                         backoff_secs = 1;
+                        if *shutdown_rx.borrow() {
+                            let (mut ws_sink, _ws_read) = ws_stream.split();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
+                            break;
+                        }
                         *status.write() = WanSignalingStatus::Connected;
                         tracing::info!(%device_id, "connected to Cloudflare WAN signaling server");
 
@@ -120,11 +129,12 @@ impl WanAgent {
                         let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
 
                         loop {
-                            if shutdown.load(Ordering::Relaxed) {
-                                let _ = ws_sink.close().await;
-                                break;
-                            }
                             tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
+                                    break;
+                                }
                                 _ = ping_interval.tick() => {
                                     // Text "ping" triggers Cloudflare DO WebSocket Auto-Response without waking hibernation!
                                     if ws_sink.send(WsMessage::Text("ping".into())).await.is_err() {
@@ -159,21 +169,28 @@ impl WanAgent {
                             }
                         }
 
-                        if !shutdown.load(Ordering::Relaxed) {
+                        if !*shutdown_rx.borrow() {
                             *status.write() = WanSignalingStatus::Disconnected("连接中断，正在重连".into());
                         }
                     }
                     Err(e) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                         let msg = format!("连接失败: {e}");
                         tracing::warn!("Cloudflare signaling connect failed: {e}");
                         *status.write() = WanSignalingStatus::Disconnected(msg);
                     }
                 }
 
-                if shutdown.load(Ordering::Relaxed) {
+                if *shutdown_rx.borrow() {
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
                 backoff_secs = (backoff_secs * 2).min(30);
             }
             *status.write() = WanSignalingStatus::Disabled;
@@ -187,9 +204,10 @@ impl WanAgent {
     }
 
     pub fn stop(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.shutdown_tx.send(true);
         *self.status.write() = WanSignalingStatus::Disabled;
         self.peer_presence.write().clear();
+        self.pending_offers.lock().clear();
     }
 
     /// Ask the Cloudflare signaling server for the online/offline status of each target device.
@@ -510,6 +528,12 @@ impl WanAgent {
     pub fn device_id(&self) -> &DeviceId {
         &self.device_id
     }
+}
+
+/// Wait until the shutdown watch channel becomes `true` (or its sender is dropped),
+/// dropping the internal `watch::Ref` before returning so callers stay `Send`.
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
 }
 
 /// Convert `https://...` / `http://...` / `wss://...` / `ws://...` Worker base URL into `/ws?device_id=...`.
