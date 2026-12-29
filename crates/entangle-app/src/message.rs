@@ -213,6 +213,7 @@ pub enum Message {
     SessionChatSubmit(window::Id),
     SessionChatSendQuick(window::Id, String),
     HostChatOpen,
+    HostEventsReady,
     HostChatClose(window::Id),
     HostChatDraftChanged(String),
     HostChatSubmit,

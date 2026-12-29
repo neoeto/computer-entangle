@@ -172,64 +172,76 @@ pub fn view_annotation_bar<'a>(
         );
     }
 
-    let bar = container(
-        row![
-            container(Space::new().width(Length::Fixed(7.0)).height(Length::Fixed(7.0)))
-                .style(theme::status_dot_container(p.accent_red)),
-            text("屏幕批注")
-                .size(11.5)
-                .font(theme::FONT_SEMIBOLD)
-                .color(p.text_primary)
-                .wrapping(Wrapping::None),
-            tool_btn(AnnotationTool::Ellipse, icons::CIRCLE),
-            tool_btn(AnnotationTool::Arrow, icons::ARROW_UP_RIGHT),
-            tool_btn(AnnotationTool::Freehand, icons::PEN_TOOL),
-            rule::vertical(1).style(theme::rule_style),
-            swatches,
-            rule::vertical(1).style(theme::rule_style),
-            button(
-                row![
-                    icons::icon(icons::ERASER, 12.5, p.text_secondary),
-                    text("清除").size(11.5).wrapping(Wrapping::None),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 8])
-            .style(theme::secondary_button)
-            .on_press(Message::SessionClearAnnotations(window_id)),
-            button(
-                row![
-                    icons::icon(icons::CLOSE, 12.0, p.text_primary),
-                    text("退出 (Esc)")
-                        .size(11.5)
-                        .font(theme::FONT_MEDIUM)
-                        .wrapping(Wrapping::None),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 9])
-            .style(theme::toolbar_alert_button(p.accent_red))
-            .on_press(Message::SessionToggleAnnotationMode(window_id)),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center),
+    let divider = || {
+        container(rule::vertical(1).style(theme::rule_style))
+            .height(Length::Fixed(18.0))
+            .padding([0, 2])
+    };
+
+    let bar = mouse_area(
+        container(
+            row![
+                container(Space::new().width(Length::Fixed(7.0)).height(Length::Fixed(7.0)))
+                    .style(theme::status_dot_container(p.accent_red)),
+                text("屏幕批注")
+                    .size(11.5)
+                    .font(theme::FONT_SEMIBOLD)
+                    .color(p.text_primary)
+                    .wrapping(Wrapping::None),
+                tool_btn(AnnotationTool::Ellipse, icons::CIRCLE),
+                tool_btn(AnnotationTool::Arrow, icons::ARROW_UP_RIGHT),
+                tool_btn(AnnotationTool::Freehand, icons::PEN_TOOL),
+                divider(),
+                swatches,
+                divider(),
+                button(
+                    row![
+                        icons::icon(icons::ERASER, 12.5, p.text_secondary),
+                        text("清除").size(11.5).wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .style(theme::secondary_button)
+                .on_press(Message::SessionClearAnnotations(window_id)),
+                button(
+                    row![
+                        icons::icon(icons::CLOSE, 12.0, p.text_primary),
+                        text("退出 (Esc)")
+                            .size(11.5)
+                            .font(theme::FONT_MEDIUM)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::toolbar_alert_button(p.accent_red))
+                .on_press(Message::SessionToggleAnnotationMode(window_id)),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Shrink)
+        .padding([6, 12])
+        .style(theme::floating_pill_container),
     )
-    .padding([6, 12])
-    .style(theme::floating_pill_container);
+    .on_press(Message::SessionSetAnnotationTool(window_id, active_tool));
 
     let hint = container(
-        text("拖动绘制红圈或箭头，3.5 秒后自动渐隐 · 不影响被控端点击")
+        text("直接在画面上拖动绘制，双端同步显示 · 3.5 秒后自动渐隐")
             .size(10.5)
             .color(p.text_secondary),
     )
+    .height(Length::Shrink)
     .padding([3, 10])
     .style(theme::floating_pill_container);
 
     container(
         column![bar, hint]
             .spacing(5)
+            .height(Length::Shrink)
             .align_x(Alignment::Center),
     )
     .width(Length::Fill)

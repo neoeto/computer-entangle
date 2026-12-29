@@ -668,6 +668,13 @@ impl EntangleApp {
             Subscription::run(build_exit_signal_stream),
             // Platform-native trackpad smooth inertial scroll, pinch-to-zoom & navigation gestures
             Subscription::run(crate::native_gestures::build_native_gesture_stream),
+            // Event-driven HostService wakeup so screen annotations, chat & approvals react in <1ms
+            Subscription::run_with(
+                HostEventWatchSubscription {
+                    host: self.host.clone(),
+                },
+                build_host_event_watch_stream,
+            ),
         ];
 
         // Smooth vsync radar sweep animation ONLY while the LAN scanning empty state is visible
@@ -1613,6 +1620,13 @@ impl EntangleApp {
                 }
                 for (wid, req) in reconnect_launches {
                     tasks.push(self.spawn_reconnect_task(wid, req));
+                }
+                Task::batch(tasks)
+            }
+            Message::HostEventsReady => {
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+                while let Ok(ev) = self.host_events_rx.try_recv() {
+                    tasks.push(self.handle_host_event(ev));
                 }
                 Task::batch(tasks)
             }
@@ -5279,6 +5293,30 @@ fn build_cursor_watch_stream(
         rx.changed().await.ok()?;
         let _ = *rx.borrow_and_update();
         Some((Message::CursorShapeChanged, rx))
+    })
+}
+
+struct HostEventWatchSubscription {
+    host: HostServiceHandle,
+}
+
+impl Hash for HostEventWatchSubscription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0x484F_5354u64.hash(state);
+    }
+}
+
+fn build_host_event_watch_stream(
+    sub: &HostEventWatchSubscription,
+) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let rx = sub.host.subscribe();
+    iced::futures::stream::unfold(rx, |mut rx| async move {
+        match rx.recv().await {
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Some((Message::HostEventsReady, rx))
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+        }
     })
 }
 
