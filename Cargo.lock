@@ -1425,6 +1425,7 @@ dependencies = [
  "vt100",
  "webpki-roots 0.26.11",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-sys 0.61.2",
  "winresource",
 ]
