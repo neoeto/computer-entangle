@@ -16,8 +16,11 @@ pub use media::*;
 pub use support::*;
 pub use terminal::*;
 
-/// Current wire protocol version (v4 adds in-session quick chat / link bubbles & screen annotations).
-pub const PROTOCOL_VERSION: u16 = 4;
+/// Current wire protocol version (v5 adds trackpad smooth inertial scrolling, pinch-to-zoom,
+/// smart magnify, and navigation/side-button gesture passthrough).
+pub const PROTOCOL_VERSION: u16 = 5;
+/// Protocol v4 introduced in-session quick chat / link bubbles & screen annotations.
+pub const PROTOCOL_V4: u16 = 4;
 /// Protocol v3 introduced headless file/terminal sessions & remote PTY.
 pub const PROTOCOL_V3: u16 = 3;
 /// Protocol v2 introduced LAN high-refresh negotiation.

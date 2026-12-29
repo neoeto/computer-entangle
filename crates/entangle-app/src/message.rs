@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::annotation::AnnotationTool;
+use crate::native_gestures::{NativeGestureEvent, SideButtonMode};
 use crate::renderer::pipeline::ViewScaleMode;
 use crate::tray::TrayAction;
 use crate::ui::terminal::{TerminalCellPos, TerminalTarget};
@@ -152,6 +153,8 @@ pub enum Message {
 
     // Active Remote Desktop Session controls
     SessionInput(window::Id, InputEvent),
+    SessionNativeGesture(NativeGestureEvent),
+    SessionNativeHookAttached(window::Id, bool),
     SessionToggleToolbarMenu(window::Id, SessionToolbarMenu),
     SessionCloseToolbarMenu(window::Id),
     SessionSelectDisplay(window::Id, u32),
@@ -169,6 +172,8 @@ pub enum Message {
     SessionToggleClipboard(window::Id),
     SessionSetKeyMapMode(window::Id, KeyMapMode),
     SessionSetImePassthrough(window::Id, bool),
+    SessionSetTrackpadGestures(window::Id, bool),
+    SessionSetSideButtonMode(window::Id, SideButtonMode),
     SessionToggleViewOnly(window::Id),
     SessionTogglePrivacyMode(window::Id),
     SessionTakeScreenshot(window::Id),

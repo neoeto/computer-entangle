@@ -611,6 +611,34 @@ class EntangleWebApp {
       sendMouseButton: (displayId, nx, ny, button, pressed) =>
         session.sendControl({ type: "mouse_button", display_id: displayId, nx, ny, button, pressed }),
       sendMouseWheel: (dx, dy) => session.sendControl({ type: "mouse_wheel", dx, dy }),
+      sendSmoothScroll: (displayId, nx, ny, dx, dy, unit, phase) =>
+        session.sendControl({
+          type: "smooth_scroll",
+          display_id: displayId,
+          nx,
+          ny,
+          dx,
+          dy,
+          unit,
+          phase,
+        }),
+      sendPinchGesture: (displayId, nx, ny, delta, phase) =>
+        session.sendControl({
+          type: "pinch_gesture",
+          display_id: displayId,
+          nx,
+          ny,
+          delta,
+          phase,
+        }),
+      sendNavigateGesture: (displayId, nx, ny, direction) =>
+        session.sendControl({
+          type: "navigate_gesture",
+          display_id: displayId,
+          nx,
+          ny,
+          direction,
+        }),
       sendKey: (code, pressed, mode) => session.sendControl({ type: "key", code, pressed, mode }),
       sendTextInput: (text) => session.sendControl({ type: "text_input", text }),
       sendReleaseAll: () => session.sendControl({ type: "release_all" }),

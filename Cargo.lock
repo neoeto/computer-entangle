@@ -1395,6 +1395,7 @@ name = "entangle-app"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "bytemuck",
  "directories",
  "entangle-core",
@@ -1423,6 +1424,7 @@ dependencies = [
  "uuid",
  "vt100",
  "webpki-roots 0.26.11",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
  "winresource",
 ]
@@ -1518,6 +1520,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.24",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

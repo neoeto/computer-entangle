@@ -29,8 +29,9 @@ use entangle_media::{
     create_video_encoder, frame_fingerprint, scale_rgba_cow, supported_video_codecs,
 };
 use entangle_proto::{
-    CanonicalKey, ClipboardPayload, CursorShape, DisplayInfo, InputEvent, KeyMapMode, MouseButton,
-    OsKind, QualityPreset, SessionPermissions, SpecialCombo, VideoCodecKind,
+    CanonicalKey, ClipboardPayload, CursorShape, DisplayInfo, GesturePhase, InputEvent, KeyMapMode,
+    MouseButton, NavigationGesture, OsKind, QualityPreset, ScrollUnit, SessionPermissions,
+    SpecialCombo, VideoCodecKind,
 };
 use entangle_transport::IncomingWebSession;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -307,6 +308,38 @@ enum WebClientControl {
     MouseWheel {
         dx: f32,
         dy: f32,
+    },
+    SmoothScroll {
+        display_id: u32,
+        nx: f32,
+        ny: f32,
+        dx: f32,
+        dy: f32,
+        #[serde(default)]
+        unit: Option<String>,
+        #[serde(default)]
+        phase: Option<String>,
+        #[serde(default)]
+        momentum_phase: Option<String>,
+    },
+    PinchGesture {
+        display_id: u32,
+        nx: f32,
+        ny: f32,
+        delta: f32,
+        #[serde(default)]
+        phase: Option<String>,
+    },
+    SmartMagnify {
+        display_id: u32,
+        nx: f32,
+        ny: f32,
+    },
+    NavigateGesture {
+        display_id: u32,
+        nx: f32,
+        ny: f32,
+        direction: String,
     },
     Key {
         code: String,
@@ -1237,6 +1270,92 @@ where
                     let _ = inj.inject(&InputEvent::MouseWheel { dx, dy }, &d);
                 }
             }
+            WebClientControl::SmoothScroll {
+                display_id,
+                nx,
+                ny,
+                dx,
+                dy,
+                unit,
+                phase,
+                momentum_phase,
+            } => {
+                if let Some(inj) = injector.as_mut() {
+                    let d = displays_shared.read();
+                    let _ = inj.inject(
+                        &InputEvent::SmoothScroll {
+                            display_id,
+                            nx,
+                            ny,
+                            dx,
+                            dy,
+                            unit: parse_scroll_unit(unit.as_deref()),
+                            phase: parse_gesture_phase(phase.as_deref()),
+                            momentum_phase: parse_gesture_phase(momentum_phase.as_deref()),
+                        },
+                        &d,
+                    );
+                }
+            }
+            WebClientControl::PinchGesture {
+                display_id,
+                nx,
+                ny,
+                delta,
+                phase,
+            } => {
+                if let Some(inj) = injector.as_mut() {
+                    let d = displays_shared.read();
+                    let _ = inj.inject(
+                        &InputEvent::PinchGesture {
+                            display_id,
+                            nx,
+                            ny,
+                            delta,
+                            phase: parse_gesture_phase(phase.as_deref()),
+                        },
+                        &d,
+                    );
+                }
+            }
+            WebClientControl::SmartMagnify {
+                display_id,
+                nx,
+                ny,
+            } => {
+                if let Some(inj) = injector.as_mut() {
+                    let d = displays_shared.read();
+                    let _ = inj.inject(
+                        &InputEvent::SmartMagnify {
+                            display_id,
+                            nx,
+                            ny,
+                        },
+                        &d,
+                    );
+                }
+            }
+            WebClientControl::NavigateGesture {
+                display_id,
+                nx,
+                ny,
+                direction,
+            } => {
+                if let Some(inj) = injector.as_mut()
+                    && let Some(dir) = parse_navigation_gesture(&direction)
+                {
+                    let d = displays_shared.read();
+                    let _ = inj.inject(
+                        &InputEvent::NavigateGesture {
+                            display_id,
+                            nx,
+                            ny,
+                            direction: dir,
+                        },
+                        &d,
+                    );
+                }
+            }
             WebClientControl::Key {
                 code,
                 pressed,
@@ -1465,6 +1584,32 @@ fn parse_mouse_button(s: &str) -> Option<MouseButton> {
         "middle" => Some(MouseButton::Middle),
         "back" => Some(MouseButton::Back),
         "forward" => Some(MouseButton::Forward),
+        _ => None,
+    }
+}
+
+fn parse_scroll_unit(s: Option<&str>) -> ScrollUnit {
+    match s {
+        Some("line") => ScrollUnit::Line,
+        _ => ScrollUnit::Pixel,
+    }
+}
+
+fn parse_gesture_phase(s: Option<&str>) -> GesturePhase {
+    match s {
+        Some("may_begin") => GesturePhase::MayBegin,
+        Some("began") => GesturePhase::Began,
+        Some("changed") => GesturePhase::Changed,
+        Some("ended") => GesturePhase::Ended,
+        Some("cancelled") => GesturePhase::Cancelled,
+        _ => GesturePhase::None,
+    }
+}
+
+fn parse_navigation_gesture(s: &str) -> Option<NavigationGesture> {
+    match s {
+        "back" => Some(NavigationGesture::Back),
+        "forward" => Some(NavigationGesture::Forward),
         _ => None,
     }
 }
@@ -1826,5 +1971,41 @@ mod tests {
             .await
             .expect("host_task should exit promptly after Disconnect")
             .unwrap();
+    }
+
+    #[test]
+    fn web_client_control_parses_gesture_and_smooth_scroll_messages() {
+        let smooth: WebClientControl = serde_json::from_str(
+            r#"{"type":"smooth_scroll","display_id":1,"nx":0.4,"ny":0.6,"dx":2.5,"dy":-18.0,"unit":"pixel","phase":"changed"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            smooth,
+            WebClientControl::SmoothScroll {
+                display_id: 1,
+                unit: Some(ref u),
+                phase: Some(ref p),
+                ..
+            } if u == "pixel" && p == "changed"
+        ));
+        assert_eq!(parse_scroll_unit(Some("line")), ScrollUnit::Line);
+        assert_eq!(parse_scroll_unit(None), ScrollUnit::Pixel);
+        assert_eq!(parse_gesture_phase(Some("ended")), GesturePhase::Ended);
+
+        let pinch: WebClientControl = serde_json::from_str(
+            r#"{"type":"pinch_gesture","display_id":1,"nx":0.5,"ny":0.5,"delta":0.12,"phase":"changed"}"#,
+        )
+        .unwrap();
+        assert!(matches!(pinch, WebClientControl::PinchGesture { .. }));
+
+        let nav: WebClientControl = serde_json::from_str(
+            r#"{"type":"navigate_gesture","display_id":1,"nx":0.5,"ny":0.5,"direction":"forward"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            nav,
+            WebClientControl::NavigateGesture { ref direction, .. }
+                if parse_navigation_gesture(direction) == Some(NavigationGesture::Forward)
+        ));
     }
 }

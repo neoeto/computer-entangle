@@ -7,7 +7,13 @@ import {
   generateEcdhKeyPair,
   randomBytes,
 } from "../src/crypto";
-import { isSupportedW3cKeyCode, mapClientCoordsToNormalized, mapMouseButton } from "../src/input";
+import {
+  classifyWheelEvent,
+  computeTouchPinchDelta,
+  isSupportedW3cKeyCode,
+  mapClientCoordsToNormalized,
+  mapMouseButton,
+} from "../src/input";
 import { buildLanDirectWsUrl } from "../src/session";
 import { cycleWebThemeMode, isWebThemeMode, resolveWebTheme, themeModeLabel } from "../src/theme";
 import { VideoChunkAssembler, parseH264CodecFromAnnexB } from "../src/video";
@@ -109,9 +115,27 @@ describe("web-client input mapping", () => {
     expect(mapClientCoordsToNormalized(0, 999, rect)).toEqual({ nx: 0, ny: 1 });
     expect(mapMouseButton(0)).toBe("left");
     expect(mapMouseButton(2)).toBe("right");
+    expect(mapMouseButton(3)).toBe("back");
+    expect(mapMouseButton(4)).toBe("forward");
     expect(isSupportedW3cKeyCode("KeyA")).toBe(true);
     expect(isSupportedW3cKeyCode("MetaLeft")).toBe(true);
     expect(isSupportedW3cKeyCode("UnknownKey")).toBe(false);
+  });
+
+  it("classifies pixel smooth scroll, line scroll, ctrl+wheel pinch, and touch pinch", () => {
+    const smooth = classifyWheelEvent({ ctrlKey: false, deltaMode: 0, deltaX: 4.5, deltaY: -12.5 });
+    expect(smooth).toEqual({ kind: "scroll", dx: 4.5, dy: 12.5, unit: "pixel", pinchDelta: 0 });
+
+    const notched = classifyWheelEvent({ ctrlKey: false, deltaMode: 1, deltaX: 0, deltaY: 3 });
+    expect(notched).toEqual({ kind: "scroll", dx: 0, dy: -3, unit: "line", pinchDelta: 0 });
+
+    const pinchIn = classifyWheelEvent({ ctrlKey: true, deltaMode: 0, deltaX: 0, deltaY: -10 });
+    expect(pinchIn.kind).toBe("pinch");
+    expect(pinchIn.pinchDelta).toBeCloseTo(0.1, 5);
+
+    expect(computeTouchPinchDelta(100, 120)).toBeCloseTo(0.2, 5);
+    expect(computeTouchPinchDelta(100, 80)).toBeCloseTo(-0.2, 5);
+    expect(computeTouchPinchDelta(0, 100)).toBe(0);
   });
 
   it("builds LAN direct WebSocket URLs matching page protocol", () => {

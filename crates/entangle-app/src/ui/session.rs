@@ -13,6 +13,7 @@ use iced::{Alignment, Color, Element, Length, Padding, mouse, window};
 
 use crate::app::SessionWindowState;
 use crate::message::{Message, SessionToolbarMenu};
+use crate::native_gestures::SideButtonMode;
 use crate::renderer::VideoCanvasProgram;
 use crate::renderer::ime::ImeCanvas;
 use crate::renderer::pipeline::ViewScaleMode;
@@ -225,6 +226,9 @@ pub fn view_session<'a>(
         sharpen_enabled: state.sharpen_enabled,
         remote_cursor: state.handle.remote_cursor(),
         view_only: effective_view_only || menu_open,
+        trackpad_gestures: state.trackpad_gestures,
+        side_button_mode: state.side_button_mode,
+        native_canvas_slot: state.native_canvas_slot.clone(),
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -1624,6 +1628,73 @@ fn view_input_popover<'a>(
                     "物理键码",
                     !state.ime_passthrough,
                     Message::SessionSetImePassthrough(window_id, false),
+                ),
+            ]
+            .spacing(6),
+        ]
+        .spacing(6),
+    );
+
+    // 3b. Trackpad Gestures & Side Buttons
+    let native_side_btn = state.side_button_mode == SideButtonMode::NativePassthrough;
+    col = col.push(
+        column![
+            section_label(
+                icons::MOUSE_POINTER,
+                "触控板手势",
+                if state.trackpad_gestures {
+                    "平滑惯性滚动 · 双指捏合缩放 · 轻扫"
+                } else {
+                    "仅平滑滚动（已停用捏合与轻扫）"
+                },
+                p,
+            ),
+            row![
+                segmented_choice(
+                    "手势开启",
+                    state.trackpad_gestures,
+                    Message::SessionSetTrackpadGestures(window_id, true),
+                ),
+                segmented_choice(
+                    "仅滚动",
+                    !state.trackpad_gestures,
+                    Message::SessionSetTrackpadGestures(window_id, false),
+                ),
+            ]
+            .spacing(6),
+        ]
+        .spacing(6),
+    );
+    col = col.push(
+        column![
+            section_label(
+                icons::ARROW_LEFT_RIGHT,
+                "鼠标侧键",
+                if native_side_btn {
+                    "原生 Button 4/5 透传"
+                } else if state.handle.host_os == OsKind::MacOs {
+                    "映射为 Cmd+[/]（兼容访达/Safari）"
+                } else {
+                    "映射为前进/后退导航"
+                },
+                p,
+            ),
+            row![
+                segmented_choice(
+                    "原生透传",
+                    native_side_btn,
+                    Message::SessionSetSideButtonMode(
+                        window_id,
+                        SideButtonMode::NativePassthrough,
+                    ),
+                ),
+                segmented_choice(
+                    "导航快捷键",
+                    !native_side_btn,
+                    Message::SessionSetSideButtonMode(
+                        window_id,
+                        SideButtonMode::NavigateShortcut,
+                    ),
                 ),
             ]
             .spacing(6),

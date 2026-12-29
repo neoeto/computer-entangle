@@ -5,15 +5,54 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use entangle_media::DecodedFrame;
-use entangle_proto::{CursorShape, InputEvent, MouseButton, NormalizedPoint};
+use entangle_proto::{
+    CursorShape, GesturePhase, InputEvent, MouseButton, NavigationGesture, NormalizedPoint,
+    ScrollUnit,
+};
 use iced::mouse::{self, Cursor, ScrollDelta};
 use iced::widget::shader::{self, Action};
 use iced::{Event, Point, Rectangle, window};
 
 use crate::message::Message;
+use crate::native_gestures::{NativeCanvasSlot, SideButtonMode};
 use crate::renderer::pipeline::{
     AnnotationOverlayFrame, VideoFramePrimitive, ViewScaleMode, compute_video_layout,
 };
+
+/// Map a point in top-left logical window coordinates into `[0.0, 1.0]` normalized video space
+/// inside `bounds`, matching the GPU video quad layout.
+pub fn map_logical_point_to_normalized(
+    window_pos: Point,
+    bounds: Rectangle,
+    frame_dims: Option<(f32, f32)>,
+    scale_mode: ViewScaleMode,
+    pan: (f32, f32),
+    scale_factor: f32,
+) -> Option<(f32, f32)> {
+    if !bounds.contains(window_pos) {
+        return None;
+    }
+    let rel_x = window_pos.x - bounds.x;
+    let rel_y = window_pos.y - bounds.y;
+    let sf = scale_factor.max(0.5);
+    let phys_canvas_w = (bounds.width * sf).round().max(1.0);
+    let phys_canvas_h = (bounds.height * sf).round().max(1.0);
+
+    let (vw, vh) = frame_dims.unwrap_or((phys_canvas_w, phys_canvas_h));
+    let layout = compute_video_layout(phys_canvas_w, phys_canvas_h, vw, vh, scale_mode, pan);
+    if layout.dst_w <= 1.0 || layout.dst_h <= 1.0 {
+        return None;
+    }
+
+    let phys_x = rel_x * sf;
+    let phys_y = rel_y * sf;
+    let local_u = ((phys_x - layout.pad_x) / layout.dst_w).clamp(0.0, 1.0);
+    let local_v = ((phys_y - layout.pad_y) / layout.dst_h).clamp(0.0, 1.0);
+
+    let nx = (layout.uv_rect[0] + local_u * (layout.uv_rect[2] - layout.uv_rect[0])).clamp(0.0, 1.0);
+    let ny = (layout.uv_rect[1] + local_v * (layout.uv_rect[3] - layout.uv_rect[1])).clamp(0.0, 1.0);
+    Some((nx, ny))
+}
 
 /// Interactive GPU video canvas widget capturing pointer events directly in aspect-fitted or 1:1 panned space.
 pub struct VideoCanvasProgram {
@@ -30,6 +69,9 @@ pub struct VideoCanvasProgram {
     pub sharpen_enabled: bool,
     pub remote_cursor: (bool, CursorShape),
     pub view_only: bool,
+    pub trackpad_gestures: bool,
+    pub side_button_mode: SideButtonMode,
+    pub native_canvas_slot: NativeCanvasSlot,
 }
 
 #[derive(Default)]
@@ -42,45 +84,32 @@ pub struct CanvasState {
 }
 
 impl VideoCanvasProgram {
+    fn sync_native_target(&self, bounds: Rectangle) {
+        let mut t = self.native_canvas_slot.lock();
+        t.bounds = bounds;
+        t.capture_enabled = !self.view_only && !self.annotation_mode;
+        t.gestures_enabled = self.trackpad_gestures;
+        t.scale_factor = self.scale_factor;
+    }
+
     fn map_cursor_to_normalized(
         &self,
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Option<(f32, f32)> {
-        let pos = cursor.position_in(bounds)?;
-        let sf = self.scale_factor.max(0.5);
-        let phys_canvas_w = (bounds.width * sf).round().max(1.0);
-        let phys_canvas_h = (bounds.height * sf).round().max(1.0);
-
-        let (vw, vh) = self
+        let window_pos = cursor.position()?;
+        let frame_dims = self
             .frame
             .as_ref()
-            .map(|f| (f.width as f32, f.height as f32))
-            .unwrap_or((phys_canvas_w, phys_canvas_h));
-
-        let layout = compute_video_layout(
-            phys_canvas_w,
-            phys_canvas_h,
-            vw,
-            vh,
+            .map(|f| (f.width as f32, f.height as f32));
+        map_logical_point_to_normalized(
+            window_pos,
+            bounds,
+            frame_dims,
             self.scale_mode,
             self.pan,
-        );
-
-        if layout.dst_w <= 1.0 || layout.dst_h <= 1.0 {
-            return None;
-        }
-
-        let phys_x = pos.x * sf;
-        let phys_y = pos.y * sf;
-        let local_u = ((phys_x - layout.pad_x) / layout.dst_w).clamp(0.0, 1.0);
-        let local_v = ((phys_y - layout.pad_y) / layout.dst_h).clamp(0.0, 1.0);
-
-        let nx = (layout.uv_rect[0] + local_u * (layout.uv_rect[2] - layout.uv_rect[0]))
-            .clamp(0.0, 1.0);
-        let ny = (layout.uv_rect[1] + local_v * (layout.uv_rect[3] - layout.uv_rect[1]))
-            .clamp(0.0, 1.0);
-        Some((nx, ny))
+            self.scale_factor,
+        )
     }
 
     fn cursor_over_video_quad(&self, bounds: Rectangle, cursor: Cursor) -> bool {
@@ -172,8 +201,9 @@ impl shader::Program<Message> for VideoCanvasProgram {
         &self,
         _state: &Self::State,
         _cursor: Cursor,
-        _bounds: Rectangle,
+        bounds: Rectangle,
     ) -> Self::Primitive {
+        self.sync_native_target(bounds);
         VideoFramePrimitive {
             session_key: self.session_key,
             frame: self.frame.clone(),
@@ -191,6 +221,7 @@ impl shader::Program<Message> for VideoCanvasProgram {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Option<Action<Message>> {
+        self.sync_native_target(bounds);
         let Event::Mouse(mouse_event) = event else {
             return None;
         };
@@ -307,6 +338,22 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 }
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
                 let button = map_mouse_button(*btn)?;
+                if self.side_button_mode == SideButtonMode::NavigateShortcut
+                    && let Some(dir) = side_button_to_nav(button)
+                {
+                    return Some(
+                        Action::publish(Message::SessionInput(
+                            self.window_id,
+                            InputEvent::NavigateGesture {
+                                display_id: self.display_id,
+                                nx,
+                                ny,
+                                direction: dir,
+                            },
+                        ))
+                        .and_capture(),
+                    );
+                }
                 Some(
                     Action::publish(Message::SessionInput(
                         self.window_id,
@@ -341,6 +388,11 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 }
                 let (nx, ny) = self.map_cursor_to_normalized(bounds, cursor)?;
                 let button = map_mouse_button(*btn)?;
+                if self.side_button_mode == SideButtonMode::NavigateShortcut
+                    && side_button_to_nav(button).is_some()
+                {
+                    return Some(Action::capture());
+                }
                 Some(
                     Action::publish(Message::SessionInput(
                         self.window_id,
@@ -359,14 +411,34 @@ impl shader::Program<Message> for VideoCanvasProgram {
                 if self.annotation_mode || self.view_only || !cursor.is_over(bounds) {
                     return None;
                 }
-                let (dx, dy) = match delta {
-                    ScrollDelta::Lines { x, y } => (*x * 3.0, *y * 3.0),
-                    ScrollDelta::Pixels { x, y } => (*x / 18.0, *y / 18.0),
+                // When the platform-native macOS/Windows hook is active, it captures full-fidelity
+                // smooth/inertial scroll directly from NSEvent / Win32 and consumes the OS event.
+                if self.native_canvas_slot.lock().native_hook_attached {
+                    return Some(Action::capture());
+                }
+                let (nx, ny) = self
+                    .map_cursor_to_normalized(bounds, cursor)
+                    .unwrap_or((0.5, 0.5));
+                let sf = self.scale_factor.max(0.5);
+                // Protocol sign convention: +dy scrolls up, +dx scrolls right.
+                // winit horizontal delta is positive when content moves right (= scroll left), so negate X.
+                let (dx, dy, unit) = match delta {
+                    ScrollDelta::Lines { x, y } => (-*x, *y, ScrollUnit::Line),
+                    ScrollDelta::Pixels { x, y } => (-*x / sf, *y / sf, ScrollUnit::Pixel),
                 };
                 Some(
                     Action::publish(Message::SessionInput(
                         self.window_id,
-                        InputEvent::MouseWheel { dx, dy },
+                        InputEvent::SmoothScroll {
+                            display_id: self.display_id,
+                            nx,
+                            ny,
+                            dx,
+                            dy,
+                            unit,
+                            phase: GesturePhase::None,
+                            momentum_phase: GesturePhase::None,
+                        },
                     ))
                     .and_capture(),
                 )
@@ -426,6 +498,16 @@ fn map_mouse_button(btn: mouse::Button) -> Option<MouseButton> {
         mouse::Button::Middle => Some(MouseButton::Middle),
         mouse::Button::Back => Some(MouseButton::Back),
         mouse::Button::Forward => Some(MouseButton::Forward),
+        mouse::Button::Other(3) => Some(MouseButton::Back),
+        mouse::Button::Other(4) => Some(MouseButton::Forward),
         mouse::Button::Other(_) => None,
+    }
+}
+
+fn side_button_to_nav(btn: MouseButton) -> Option<NavigationGesture> {
+    match btn {
+        MouseButton::Back => Some(NavigationGesture::Back),
+        MouseButton::Forward => Some(NavigationGesture::Forward),
+        _ => None,
     }
 }

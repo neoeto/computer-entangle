@@ -5,6 +5,7 @@ mod app;
 mod autostart;
 mod keymap;
 mod message;
+mod native_gestures;
 mod renderer;
 mod terminal_keys;
 mod tray;

@@ -1,7 +1,20 @@
-//! Translates Iced physical keyboard events into `entangle_proto::CanonicalKey`.
+//! Translates Iced physical keyboard events into `entangle_proto::CanonicalKey`
+//! and browser navigation keys (`BrowserBack` / `BrowserForward`).
 
-use entangle_proto::CanonicalKey;
+use entangle_proto::{CanonicalKey, NavigationGesture};
 use iced::keyboard::key::{Code, Physical};
+
+/// Detect dedicated hardware/mouse-driver `BrowserBack` / `BrowserForward` keys.
+pub fn physical_to_navigation(physical: Physical) -> Option<NavigationGesture> {
+    let Physical::Code(code) = physical else {
+        return None;
+    };
+    match code {
+        Code::BrowserBack => Some(NavigationGesture::Back),
+        Code::BrowserForward => Some(NavigationGesture::Forward),
+        _ => None,
+    }
+}
 
 pub fn physical_to_canonical(physical: Physical) -> Option<CanonicalKey> {
     let Physical::Code(code) = physical else {

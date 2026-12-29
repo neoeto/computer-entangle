@@ -232,7 +232,7 @@
 - **优先级**：`P2` ｜ **涉及模块**：`entangle-proto`、`entangle-input`、`entangle-app`
 - **开发任务**：
   - [ ] 协议与注入层新增 `InputEvent::MouseDelta { dx, dy }` 与窗口光标锁定，适配 3D 建模（Blender/CAD）与全屏游戏。
-  - [ ] 支持 macOS / Windows 触控板双指捏合缩放、平滑惯性滚动与侧键手势透传。
+  - [x] 支持 macOS / Windows 触控板双指捏合缩放、平滑惯性滚动与侧键手势透传。
 
 ### 5.5 双向语音 / 麦克风转发、屏幕批注与一控多观
 - **优先级**：`P2` ｜ **涉及模块**：`entangle-proto`、`entangle-media`、`entangle-core`、`entangle-app`

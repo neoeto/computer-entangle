@@ -20,8 +20,9 @@ use entangle_media::{
 use entangle_proto::{
     AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ConsoleSessionStatus, ControlMessage,
     CursorShape, DisplayInfo, FileControlRequest, FileControlResponse, HostCapabilities,
-    InputEvent, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2, PROTOCOL_V3,
-    PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage, SessionMode,
+    InputEvent, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, MouseButton, NavigationGesture,
+    OsKind, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_V4, PROTOCOL_VERSION, QualityPreset,
+    ResolutionAdaptMode, ScrollUnit, SessionChatMessage, SessionMode,
     SessionPermissions, VideoCodecKind, read_framed, write_framed,
 };
 use entangle_transport::{
@@ -168,6 +169,7 @@ pub struct ClientSessionHandle {
     supports_high_refresh: bool,
     supports_terminal: Arc<AtomicBool>,
     supports_support_tools: bool,
+    supports_gestures: bool,
     granted_permissions: Arc<RwLock<SessionPermissions>>,
     virtual_display: Arc<RwLock<VirtualDisplayStatus>>,
     virtual_display_notice: Arc<RwLock<Option<String>>>,
@@ -244,7 +246,8 @@ impl ClientSessionHandle {
         let supports_high_refresh = version >= PROTOCOL_V2
             && matches!(req.locator, EndpointLocator::LanDirect { .. });
         let supports_v3 = version >= PROTOCOL_V3;
-        let supports_v4 = version >= PROTOCOL_VERSION;
+        let supports_v4 = version >= PROTOCOL_V4;
+        let supports_v5 = version >= PROTOCOL_VERSION;
         let session_uid = NEXT_SESSION_UID.fetch_add(1, Ordering::Relaxed);
         let peer_cert_pk = session.peer_public_key()?;
         let tls_exporter = session.tls_exporter_secret()?;
@@ -527,6 +530,7 @@ impl ClientSessionHandle {
                 supports_high_refresh: false,
                 supports_terminal: Arc::new(AtomicBool::new(false)),
                 supports_support_tools: false,
+                supports_gestures: supports_v5,
                 granted_permissions: Arc::new(RwLock::new(SessionPermissions {
                     allow_input: true,
                     allow_file_transfer: false,
@@ -730,6 +734,7 @@ impl ClientSessionHandle {
                 supports_high_refresh: false,
                 supports_terminal,
                 supports_support_tools: supports_v4,
+                supports_gestures: supports_v5,
                 granted_permissions,
                 virtual_display: Arc::default(),
                 virtual_display_notice: Arc::default(),
@@ -1417,6 +1422,7 @@ impl ClientSessionHandle {
             supports_high_refresh,
             supports_terminal,
             supports_support_tools: supports_v4,
+            supports_gestures: supports_v5,
             granted_permissions,
             virtual_display,
             virtual_display_notice,
@@ -1672,6 +1678,10 @@ impl ClientSessionHandle {
         self.supports_high_refresh
     }
 
+    pub fn supports_gestures(&self) -> bool {
+        self.supports_gestures
+    }
+
     pub fn set_viewer_refresh_rate(&self, max_fps: u8) {
         if self.supports_high_refresh
             && self.viewer_refresh.load(Ordering::Relaxed) != max_fps
@@ -1695,7 +1705,13 @@ impl ClientSessionHandle {
         } else if !self.granted_permissions().allow_input {
             return;
         }
-        let _ = self.ctrl_tx.try_send(ControlMessage::Input(event));
+        if self.supports_gestures {
+            let _ = self.ctrl_tx.try_send(ControlMessage::Input(event));
+        } else {
+            for fallback in downgrade_input_for_legacy_peer(event) {
+                let _ = self.ctrl_tx.try_send(ControlMessage::Input(fallback));
+            }
+        }
     }
 
     pub fn select_display(
@@ -1892,12 +1908,61 @@ fn next_fallback_protocol_version(current: u16, hinted: Option<u16>) -> u16 {
     {
         return h;
     }
-    if current > PROTOCOL_V3 {
+    if current > PROTOCOL_V4 {
+        PROTOCOL_V4
+    } else if current > PROTOCOL_V3 {
         PROTOCOL_V3
     } else if current > PROTOCOL_V2 {
         PROTOCOL_V2
     } else {
         LEGACY_PROTOCOL_VERSION
+    }
+}
+
+/// Downgrade protocol v5 gesture / smooth-scroll input events when connected to a legacy (≤v4) host
+/// so postcard deserialization on the peer never encounters an unknown enum discriminant.
+fn downgrade_input_for_legacy_peer(event: InputEvent) -> Vec<InputEvent> {
+    match event {
+        InputEvent::SmoothScroll { dx, dy, unit, .. } => {
+            let (ldx, ldy) = match unit {
+                ScrollUnit::Line => (dx * 3.0, dy * 3.0),
+                ScrollUnit::Pixel => (dx / 18.0, dy / 18.0),
+            };
+            if ldx.abs() > 0.01 || ldy.abs() > 0.01 {
+                vec![InputEvent::MouseWheel { dx: ldx, dy: ldy }]
+            } else {
+                Vec::new()
+            }
+        }
+        InputEvent::NavigateGesture {
+            display_id,
+            nx,
+            ny,
+            direction,
+        } => {
+            let button = match direction {
+                NavigationGesture::Back => MouseButton::Back,
+                NavigationGesture::Forward => MouseButton::Forward,
+            };
+            vec![
+                InputEvent::MouseButton {
+                    display_id,
+                    nx,
+                    ny,
+                    button,
+                    pressed: true,
+                },
+                InputEvent::MouseButton {
+                    display_id,
+                    nx,
+                    ny,
+                    button,
+                    pressed: false,
+                },
+            ]
+        }
+        InputEvent::PinchGesture { .. } | InputEvent::SmartMagnify { .. } => Vec::new(),
+        other => vec![other],
     }
 }
 
@@ -2031,6 +2096,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             for expected in [
                 PROTOCOL_VERSION,
+                PROTOCOL_V4,
                 PROTOCOL_V3,
                 PROTOCOL_V2,
                 LEGACY_PROTOCOL_VERSION,
@@ -3134,5 +3200,76 @@ mod tests {
             )),
             "expected ApprovalDenied in audit log: {audit:?}"
         );
+    }
+
+    #[test]
+    fn legacy_v4_input_downgrade_preserves_scroll_and_nav_safely() {
+        use entangle_proto::GesturePhase;
+
+        assert_eq!(
+            next_fallback_protocol_version(PROTOCOL_VERSION, None),
+            PROTOCOL_V4
+        );
+        assert_eq!(
+            next_fallback_protocol_version(PROTOCOL_V4, None),
+            PROTOCOL_V3
+        );
+
+        let wheel = downgrade_input_for_legacy_peer(InputEvent::SmoothScroll {
+            display_id: 1,
+            nx: 0.5,
+            ny: 0.5,
+            dx: 0.0,
+            dy: 36.0,
+            unit: ScrollUnit::Pixel,
+            phase: GesturePhase::Changed,
+            momentum_phase: GesturePhase::None,
+        });
+        assert_eq!(wheel, vec![InputEvent::MouseWheel { dx: 0.0, dy: 2.0 }]);
+
+        let zero_phase = downgrade_input_for_legacy_peer(InputEvent::SmoothScroll {
+            display_id: 1,
+            nx: 0.5,
+            ny: 0.5,
+            dx: 0.0,
+            dy: 0.0,
+            unit: ScrollUnit::Pixel,
+            phase: GesturePhase::Ended,
+            momentum_phase: GesturePhase::None,
+        });
+        assert!(zero_phase.is_empty());
+
+        let pinch = downgrade_input_for_legacy_peer(InputEvent::PinchGesture {
+            display_id: 1,
+            nx: 0.5,
+            ny: 0.5,
+            delta: 0.1,
+            phase: GesturePhase::Changed,
+        });
+        assert!(pinch.is_empty());
+
+        let nav = downgrade_input_for_legacy_peer(InputEvent::NavigateGesture {
+            display_id: 1,
+            nx: 0.2,
+            ny: 0.8,
+            direction: NavigationGesture::Back,
+        });
+        assert_eq!(nav.len(), 2);
+        assert!(matches!(
+            nav[0],
+            InputEvent::MouseButton {
+                button: MouseButton::Back,
+                pressed: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            nav[1],
+            InputEvent::MouseButton {
+                button: MouseButton::Back,
+                pressed: false,
+                ..
+            }
+        ));
     }
 }

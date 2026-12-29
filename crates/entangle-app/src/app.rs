@@ -37,11 +37,15 @@ use crate::annotation::overlay::HostAnnotationOverlay;
 use crate::annotation::raster::{PixelOrder, rasterize_strokes};
 use crate::annotation::{AnnotationStore, AnnotationTool};
 use crate::autostart;
-use crate::keymap::physical_to_canonical;
+use crate::keymap::{physical_to_canonical, physical_to_navigation};
 use crate::message::{
     AuditFilter, ConnectIntent, ConnectedSessionPayload, HomeTab, Message, OpenedTerminalPayload,
     PermissionKind, SessionToolbarMenu,
 };
+use crate::native_gestures::{
+    NativeCanvasSlot, NativeCanvasTarget, NativeGestureKind, SideButtonMode,
+};
+use crate::renderer::map_logical_point_to_normalized;
 use crate::renderer::pipeline::{AnnotationOverlayFrame, ViewScaleMode};
 use crate::terminal_keys::encode_terminal_key;
 use crate::tray::{AppTray, TrayAction};
@@ -182,6 +186,9 @@ pub struct SessionWindowState {
     pub clipboard_enabled: bool,
     pub keymap_mode: KeyMapMode,
     pub ime_passthrough: bool,
+    pub trackpad_gestures: bool,
+    pub side_button_mode: SideButtonMode,
+    pub native_canvas_slot: NativeCanvasSlot,
     pub ime_preedit: String,
     pub suppressed_keys: HashSet<CanonicalKey>,
     pub view_only: bool,
@@ -659,6 +666,8 @@ impl EntangleApp {
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
             // Graceful OS signal handler (Ctrl+C / SIGTERM) so mDNS goodbye packets flush cleanly
             Subscription::run(build_exit_signal_stream),
+            // Platform-native trackpad smooth inertial scroll, pinch-to-zoom & navigation gestures
+            Subscription::run(crate::native_gestures::build_native_gesture_stream),
         ];
 
         // Smooth vsync radar sweep animation ONLY while the LAN scanning empty state is visible
@@ -811,6 +820,8 @@ impl EntangleApp {
                     });
                     let default_sf = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
                     let granted = handle.granted_permissions();
+                    let native_canvas_slot =
+                        Arc::new(Mutex::new(NativeCanvasTarget::new(window_id, default_sf)));
                     let state = SessionWindowState {
                         session_key,
                         handle,
@@ -830,6 +841,9 @@ impl EntangleApp {
                             && granted.allow_clipboard,
                         keymap_mode: KeyMapMode::SmartCrossOs,
                         ime_passthrough: true,
+                        trackpad_gestures: true,
+                        side_button_mode: SideButtonMode::NativePassthrough,
+                        native_canvas_slot: native_canvas_slot.clone(),
                         ime_preedit: String::new(),
                         suppressed_keys: HashSet::new(),
                         view_only: !granted.allow_input,
@@ -869,6 +883,7 @@ impl EntangleApp {
                         self.sync_subscribed_displays_for_host(window_id);
                     }
 
+                    let attach_slot = native_canvas_slot;
                     return Task::batch([
                         window::size(window_id).map(move |sz| Message::SessionWindowGeometry {
                             window_id,
@@ -882,6 +897,10 @@ impl EntangleApp {
                                 scale_factor: Some(sf),
                             }
                         }),
+                        window::run(window_id, move |win| {
+                            crate::native_gestures::attach_window(win, attach_slot)
+                        })
+                        .map(move |ok| Message::SessionNativeHookAttached(window_id, ok)),
                     ]);
                 }
                 Task::none()
@@ -1020,6 +1039,7 @@ impl EntangleApp {
                             return self.shutdown_and_exit();
                         }
                         WindowKind::Session(mut s) => {
+                            crate::native_gestures::detach_window(id);
                             if let Some(panel) = &mut s.terminal_drawer {
                                 panel.close_all();
                             }
@@ -1194,6 +1214,22 @@ impl EntangleApp {
                         text,
                         ..
                     }) => {
+                        if let Some(nav_dir) = physical_to_navigation(physical_key) {
+                            if !sess.view_only
+                                && sess.handle.granted_permissions().allow_input
+                                && sess.open_toolbar_menu.is_none()
+                                && !sess.annotation_mode
+                                && sess.trackpad_gestures
+                            {
+                                sess.handle.send_input(InputEvent::NavigateGesture {
+                                    display_id: sess.active_display_id,
+                                    nx: 0.5,
+                                    ny: 0.5,
+                                    direction: nav_dir,
+                                });
+                            }
+                            return Task::none();
+                        }
                         if let Some(key) = physical_to_canonical(physical_key) {
                             // Local hotkey: Ctrl/Cmd + Alt + 1..9 switches remote display rapidly
                             if modifiers.alt() && (modifiers.control() || modifiers.logo())
@@ -1876,6 +1912,79 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::SessionNativeHookAttached(win_id, attached) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get(&win_id) {
+                    s.native_canvas_slot.lock().native_hook_attached = attached;
+                }
+                Task::none()
+            }
+            Message::SessionNativeGesture(ev) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get(&ev.window_id)
+                    && !s.view_only
+                    && s.handle.granted_permissions().allow_input
+                    && s.open_toolbar_menu.is_none()
+                    && !s.annotation_mode
+                {
+                    let bounds = s.native_canvas_slot.lock().bounds;
+                    let frame_dims = s
+                        .handle
+                        .latest_frame_for_display(s.active_display_id)
+                        .map(|f| (f.width as f32, f.height as f32));
+                    let (nx, ny) = map_logical_point_to_normalized(
+                        ev.logical_pos,
+                        bounds,
+                        frame_dims,
+                        s.scale_mode,
+                        s.pan,
+                        s.scale_factor,
+                    )
+                    .unwrap_or((0.5, 0.5));
+                    let display_id = s.active_display_id;
+                    let input_ev = match ev.kind {
+                        NativeGestureKind::SmoothScroll {
+                            dx,
+                            dy,
+                            unit,
+                            phase,
+                            momentum_phase,
+                        } => Some(InputEvent::SmoothScroll {
+                            display_id,
+                            nx,
+                            ny,
+                            dx,
+                            dy,
+                            unit,
+                            phase,
+                            momentum_phase,
+                        }),
+                        NativeGestureKind::Pinch { delta, phase } if s.trackpad_gestures => {
+                            Some(InputEvent::PinchGesture {
+                                display_id,
+                                nx,
+                                ny,
+                                delta,
+                                phase,
+                            })
+                        }
+                        NativeGestureKind::SmartMagnify if s.trackpad_gestures => {
+                            Some(InputEvent::SmartMagnify { display_id, nx, ny })
+                        }
+                        NativeGestureKind::Navigate(direction) if s.trackpad_gestures => {
+                            Some(InputEvent::NavigateGesture {
+                                display_id,
+                                nx,
+                                ny,
+                                direction,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(input_ev) = input_ev {
+                        s.handle.send_input(input_ev);
+                    }
+                }
+                Task::none()
+            }
             Message::SessionToggleToolbarMenu(win_id, menu) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     if s.open_toolbar_menu == Some(menu) {
@@ -2066,6 +2175,19 @@ impl EntangleApp {
                     s.suppressed_keys.clear();
                     // Release any held keys cleanly when switching input mode
                     s.handle.send_input(InputEvent::ReleaseAll);
+                }
+                Task::none()
+            }
+            Message::SessionSetTrackpadGestures(win_id, enabled) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.trackpad_gestures = enabled;
+                    s.native_canvas_slot.lock().gestures_enabled = enabled;
+                }
+                Task::none()
+            }
+            Message::SessionSetSideButtonMode(win_id, mode) => {
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
+                    s.side_button_mode = mode;
                 }
                 Task::none()
             }

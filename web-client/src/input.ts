@@ -75,6 +75,57 @@ export function isSupportedW3cKeyCode(code: string): boolean {
   return SUPPORTED_W3C_CODES.has(code);
 }
 
+export type ScrollUnitStr = "pixel" | "line";
+export type GesturePhaseStr = "none" | "may_begin" | "began" | "changed" | "ended" | "cancelled";
+
+export interface WheelClassification {
+  kind: "pinch" | "scroll";
+  dx: number;
+  dy: number;
+  unit: ScrollUnitStr;
+  pinchDelta: number;
+}
+
+/**
+ * Classify a browser `WheelEvent` into either a trackpad pinch-to-zoom (`ctrlKey === true`)
+ * or a smooth pixel / discrete line scroll preserving exact sub-pixel deltas.
+ */
+export function classifyWheelEvent(e: {
+  ctrlKey: boolean;
+  deltaMode: number;
+  deltaX: number;
+  deltaY: number;
+}): WheelClassification {
+  if (e.ctrlKey) {
+    // Chrome, Edge, Firefox, and Safari emit synthetic Ctrl+Wheel for trackpad 2-finger pinch.
+    const pinchDelta = Math.max(-0.5, Math.min(0.5, -e.deltaY * 0.01));
+    return { kind: "pinch", dx: 0, dy: 0, unit: "pixel", pinchDelta };
+  }
+  const unit: ScrollUnitStr = e.deltaMode === 1 ? "line" : "pixel";
+  if (unit === "line") {
+    return {
+      kind: "scroll",
+      dx: Math.max(-12, Math.min(12, e.deltaX)),
+      dy: Math.max(-12, Math.min(12, -e.deltaY)),
+      unit,
+      pinchDelta: 0,
+    };
+  }
+  return {
+    kind: "scroll",
+    dx: Math.max(-400, Math.min(400, e.deltaX)),
+    dy: Math.max(-400, Math.min(400, -e.deltaY)),
+    unit,
+    pinchDelta: 0,
+  };
+}
+
+/** Compute incremental magnification delta between consecutive two-finger touch distances. */
+export function computeTouchPinchDelta(prevDist: number, currDist: number): number {
+  if (prevDist <= 1 || currDist <= 1) return 0;
+  return Math.max(-1.0, Math.min(1.0, currDist / prevDist - 1.0));
+}
+
 export interface InputCallbacks {
   isViewOnly: () => boolean;
   isModalOpen: () => boolean;
@@ -89,6 +140,28 @@ export interface InputCallbacks {
     pressed: boolean,
   ) => void;
   sendMouseWheel: (dx: number, dy: number) => void;
+  sendSmoothScroll?: (
+    displayId: number,
+    nx: number,
+    ny: number,
+    dx: number,
+    dy: number,
+    unit: ScrollUnitStr,
+    phase?: GesturePhaseStr,
+  ) => void;
+  sendPinchGesture?: (
+    displayId: number,
+    nx: number,
+    ny: number,
+    delta: number,
+    phase: GesturePhaseStr,
+  ) => void;
+  sendNavigateGesture?: (
+    displayId: number,
+    nx: number,
+    ny: number,
+    direction: "back" | "forward",
+  ) => void;
   sendKey: (code: string, pressed: boolean, mode: "smart" | "raw") => void;
   sendTextInput: (text: string) => void;
   sendReleaseAll: () => void;
@@ -106,7 +179,14 @@ export function attachCanvasInput(
   let lastMoveSent = 0;
   let isComposing = false;
   let longPressTimer: number | null = null;
-  let lastTouchY: number | null = null;
+  let lastTouchMid: { x: number; y: number } | null = null;
+  let lastTouchDist: number | null = null;
+  let touchPinchActive = false;
+  let wheelPinchActive = false;
+  let wheelPinchEndTimer: number | null = null;
+  let lastPinchCoords = { nx: 0.5, ny: 0.5 };
+  let safariGestureActive = false;
+  let safariPrevScale = 1.0;
 
   const focusSurface = () => {
     if (!cb.isModalOpen()) {
@@ -152,11 +232,109 @@ export function attachCanvasInput(
   const onWheel = (e: WheelEvent) => {
     if (cb.isViewOnly() || cb.isModalOpen()) return;
     e.preventDefault();
-    const scale = e.deltaMode === 1 ? 1.0 : 1 / 40;
-    const dx = Math.max(-10, Math.min(10, e.deltaX * scale));
-    const dy = Math.max(-10, Math.min(10, -e.deltaY * scale));
-    if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
-      cb.sendMouseWheel(dx, dy);
+    const coords = mapClientCoordsToNormalized(e.clientX, e.clientY, canvas.getBoundingClientRect()) ?? {
+      nx: 0.5,
+      ny: 0.5,
+    };
+    const classified = classifyWheelEvent(e);
+    if (classified.kind === "pinch") {
+      if (safariGestureActive || !cb.sendPinchGesture) return;
+      lastPinchCoords = coords;
+      if (Math.abs(classified.pinchDelta) > 1e-4) {
+        const phase: GesturePhaseStr = wheelPinchActive ? "changed" : "began";
+        wheelPinchActive = true;
+        cb.sendPinchGesture(cb.getActiveDisplayId(), coords.nx, coords.ny, classified.pinchDelta, phase);
+        if (wheelPinchEndTimer) clearTimeout(wheelPinchEndTimer);
+        wheelPinchEndTimer = window.setTimeout(() => {
+          wheelPinchEndTimer = null;
+          if (wheelPinchActive) {
+            wheelPinchActive = false;
+            cb.sendPinchGesture?.(
+              cb.getActiveDisplayId(),
+              lastPinchCoords.nx,
+              lastPinchCoords.ny,
+              0,
+              "ended",
+            );
+          }
+        }, 120);
+      }
+      return;
+    }
+
+    if (Math.abs(classified.dx) > 0.01 || Math.abs(classified.dy) > 0.01) {
+      if (cb.sendSmoothScroll) {
+        cb.sendSmoothScroll(
+          cb.getActiveDisplayId(),
+          coords.nx,
+          coords.ny,
+          classified.dx,
+          classified.dy,
+          classified.unit,
+          "none",
+        );
+      } else {
+        const scale = classified.unit === "line" ? 1.0 : 1 / 40;
+        cb.sendMouseWheel(classified.dx * scale, classified.dy * scale);
+      }
+    }
+  };
+
+  // Safari macOS / iPadOS native trackpad & touch gesture events
+  type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
+  const onSafariGestureStart = (ev: Event) => {
+    if (cb.isViewOnly() || cb.isModalOpen() || !cb.sendPinchGesture) return;
+    ev.preventDefault();
+    const g = ev as SafariGestureEvent;
+    safariGestureActive = true;
+    safariPrevScale = typeof g.scale === "number" && g.scale > 0 ? g.scale : 1.0;
+    const coords =
+      typeof g.clientX === "number" && typeof g.clientY === "number"
+        ? mapClientCoordsToNormalized(g.clientX, g.clientY, canvas.getBoundingClientRect()) ?? {
+            nx: 0.5,
+            ny: 0.5,
+          }
+        : lastPinchCoords;
+    lastPinchCoords = coords;
+    cb.sendPinchGesture(cb.getActiveDisplayId(), coords.nx, coords.ny, 0, "began");
+  };
+
+  const onSafariGestureChange = (ev: Event) => {
+    if (!safariGestureActive || cb.isViewOnly() || cb.isModalOpen() || !cb.sendPinchGesture) return;
+    ev.preventDefault();
+    const g = ev as SafariGestureEvent;
+    const scale = typeof g.scale === "number" && g.scale > 0 ? g.scale : safariPrevScale;
+    const delta = Math.max(-1.0, Math.min(1.0, scale / safariPrevScale - 1.0));
+    safariPrevScale = scale;
+    if (Math.abs(delta) > 1e-4) {
+      cb.sendPinchGesture(
+        cb.getActiveDisplayId(),
+        lastPinchCoords.nx,
+        lastPinchCoords.ny,
+        delta,
+        "changed",
+      );
+    }
+  };
+
+  const onSafariGestureEnd = (ev: Event) => {
+    if (!safariGestureActive) return;
+    ev.preventDefault();
+    safariGestureActive = false;
+    safariPrevScale = 1.0;
+    cb.sendPinchGesture?.(
+      cb.getActiveDisplayId(),
+      lastPinchCoords.nx,
+      lastPinchCoords.ny,
+      0,
+      "ended",
+    );
+  };
+
+  const onAuxClick = (e: MouseEvent) => {
+    // Prevent browser Back/Forward navigation when clicking mouse side buttons (3/4) on the canvas.
+    if (e.button === 3 || e.button === 4) {
+      e.preventDefault();
     }
   };
 
@@ -167,6 +345,17 @@ export function attachCanvasInput(
   const onKeyDown = (e: KeyboardEvent) => {
     if (cb.isViewOnly() || cb.isModalOpen()) return;
     if (isComposing || e.isComposing || e.keyCode === 229) return;
+    if (e.code === "BrowserBack" || e.code === "BrowserForward") {
+      e.preventDefault();
+      e.stopPropagation();
+      cb.sendNavigateGesture?.(
+        cb.getActiveDisplayId(),
+        0.5,
+        0.5,
+        e.code === "BrowserBack" ? "back" : "forward",
+      );
+      return;
+    }
     if (!isSupportedW3cKeyCode(e.code)) return;
 
     // Prevent browser default shortcuts (Tab, Space, Backspace, Ctrl/Cmd+S/R/W/F/A/C/V)
@@ -178,6 +367,11 @@ export function attachCanvasInput(
   const onKeyUp = (e: KeyboardEvent) => {
     if (cb.isViewOnly() || cb.isModalOpen()) return;
     if (isComposing || e.isComposing) return;
+    if (e.code === "BrowserBack" || e.code === "BrowserForward") {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!isSupportedW3cKeyCode(e.code)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -198,10 +392,18 @@ export function attachCanvasInput(
 
   const onBlur = () => {
     isComposing = false;
+    if (wheelPinchEndTimer) {
+      clearTimeout(wheelPinchEndTimer);
+      wheelPinchEndTimer = null;
+    }
+    wheelPinchActive = false;
+    safariGestureActive = false;
+    touchPinchActive = false;
     cb.sendReleaseAll();
   };
 
-  // Touch support for tablets / iPad: tap = left click, long-press = right click, 2-finger = scroll
+  // Touch support for tablets / iPad: tap = left click, long-press = right click,
+  // 2-finger pan = smooth scroll, 2-finger spread/pinch = pinch-to-zoom.
   const onTouchStart = (e: TouchEvent) => {
     if (cb.isViewOnly() || cb.isModalOpen()) return;
     if (e.touches.length === 1) {
@@ -219,7 +421,11 @@ export function attachCanvasInput(
         clearTimeout(longPressTimer);
         longPressTimer = null;
       }
-      lastTouchY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      lastTouchMid = { x: (t0.clientX + t1.clientX) / 2, y: (t0.clientY + t1.clientY) / 2 };
+      lastTouchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      touchPinchActive = false;
     }
   };
 
@@ -229,13 +435,42 @@ export function attachCanvasInput(
       clearTimeout(longPressTimer);
       longPressTimer = null;
     }
-    if (e.touches.length === 2 && lastTouchY !== null) {
+    if (e.touches.length === 2 && lastTouchMid !== null && lastTouchDist !== null) {
       e.preventDefault();
-      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      const dy = (midY - lastTouchY) / 20;
-      lastTouchY = midY;
-      if (Math.abs(dy) > 0.05) {
-        cb.sendMouseWheel(0, dy);
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const coords = mapClientCoordsToNormalized(midX, midY, canvas.getBoundingClientRect()) ?? {
+        nx: 0.5,
+        ny: 0.5,
+      };
+      const pinchDelta = computeTouchPinchDelta(lastTouchDist, dist);
+      const moveX = midX - lastTouchMid.x;
+      const moveY = midY - lastTouchMid.y;
+      lastTouchMid = { x: midX, y: midY };
+      lastTouchDist = dist;
+
+      if (!safariGestureActive && cb.sendPinchGesture && Math.abs(pinchDelta) > 0.015) {
+        const phase: GesturePhaseStr = touchPinchActive ? "changed" : "began";
+        touchPinchActive = true;
+        lastPinchCoords = coords;
+        cb.sendPinchGesture(cb.getActiveDisplayId(), coords.nx, coords.ny, pinchDelta, phase);
+      } else if (!touchPinchActive && (Math.abs(moveX) > 0.5 || Math.abs(moveY) > 0.5)) {
+        if (cb.sendSmoothScroll) {
+          cb.sendSmoothScroll(
+            cb.getActiveDisplayId(),
+            coords.nx,
+            coords.ny,
+            -moveX,
+            moveY,
+            "pixel",
+            "changed",
+          );
+        } else {
+          cb.sendMouseWheel(-moveX / 20, moveY / 20);
+        }
       }
     }
   };
@@ -255,14 +490,29 @@ export function attachCanvasInput(
       }
     }
     if (e.touches.length < 2) {
-      lastTouchY = null;
+      if (touchPinchActive) {
+        touchPinchActive = false;
+        cb.sendPinchGesture?.(
+          cb.getActiveDisplayId(),
+          lastPinchCoords.nx,
+          lastPinchCoords.ny,
+          0,
+          "ended",
+        );
+      }
+      lastTouchMid = null;
+      lastTouchDist = null;
     }
   };
 
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointerup", onPointerUp);
+  canvas.addEventListener("auxclick", onAuxClick);
   canvas.addEventListener("wheel", onWheel, { passive: false });
+  canvas.addEventListener("gesturestart", onSafariGestureStart, { passive: false });
+  canvas.addEventListener("gesturechange", onSafariGestureChange, { passive: false });
+  canvas.addEventListener("gestureend", onSafariGestureEnd, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
   canvas.addEventListener("touchstart", onTouchStart, { passive: true });
   canvas.addEventListener("touchmove", onTouchMove, { passive: false });
@@ -275,10 +525,15 @@ export function attachCanvasInput(
 
   return () => {
     if (longPressTimer) clearTimeout(longPressTimer);
+    if (wheelPinchEndTimer) clearTimeout(wheelPinchEndTimer);
     canvas.removeEventListener("pointermove", onPointerMove);
     canvas.removeEventListener("pointerdown", onPointerDown);
     canvas.removeEventListener("pointerup", onPointerUp);
+    canvas.removeEventListener("auxclick", onAuxClick);
     canvas.removeEventListener("wheel", onWheel);
+    canvas.removeEventListener("gesturestart", onSafariGestureStart);
+    canvas.removeEventListener("gesturechange", onSafariGestureChange);
+    canvas.removeEventListener("gestureend", onSafariGestureEnd);
     canvas.removeEventListener("contextmenu", onContextMenu);
     canvas.removeEventListener("touchstart", onTouchStart);
     canvas.removeEventListener("touchmove", onTouchMove);

@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use entangle_proto::{
-    CanonicalKey, DisplayInfo, InputEvent, MouseButton, OsKind, SpecialCombo,
+    CanonicalKey, DisplayInfo, GesturePhase, InputEvent, MouseButton, NavigationGesture, OsKind,
+    ScrollUnit, SpecialCombo,
 };
 
 use crate::InputError;
+use crate::gestures::GestureInjectorState;
 use crate::keymap::{map_normalized_to_display_coords, to_enigo_key, translate_key};
 
 /// Host-side input injector tracking pressed keys/buttons so nothing gets stuck on disconnect.
@@ -15,6 +17,7 @@ pub struct NativeInputInjector {
     host_os: OsKind,
     pressed_keys: HashSet<CanonicalKey>,
     pressed_buttons: HashSet<MouseButton>,
+    gestures: GestureInjectorState,
 }
 
 impl NativeInputInjector {
@@ -27,14 +30,25 @@ impl NativeInputInjector {
             host_os: OsKind::current(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            gestures: GestureInjectorState::default(),
         })
     }
 
+    fn physical_ctrl_held(&self) -> bool {
+        self.pressed_keys.contains(&CanonicalKey::ControlLeft)
+            || self.pressed_keys.contains(&CanonicalKey::ControlRight)
+    }
+
     pub fn inject(&mut self, event: &InputEvent, displays: &[DisplayInfo]) -> Result<(), InputError> {
+        if !matches!(event, InputEvent::PinchGesture { .. }) {
+            self.gestures.expire_pinch_if_idle(self.physical_ctrl_held());
+        }
+
         match event {
             InputEvent::MouseMove { display_id, nx, ny } => {
                 if let Some(d) = find_display(displays, *display_id) {
                     let (x, y) = map_normalized_to_display_coords(d, self.host_os, *nx, *ny);
+                    self.gestures.record_cursor(*display_id, *nx, *ny);
                     self.enigo
                         .move_mouse(x, y, Coordinate::Abs)
                         .map_err(|e| InputError::Inject(e.to_string()))?;
@@ -49,6 +63,7 @@ impl NativeInputInjector {
             } => {
                 if let Some(d) = find_display(displays, *display_id) {
                     let (x, y) = map_normalized_to_display_coords(d, self.host_os, *nx, *ny);
+                    self.gestures.record_cursor(*display_id, *nx, *ny);
                     let _ = self.enigo.move_mouse(x, y, Coordinate::Abs);
                 }
                 let btn = to_enigo_button(*button);
@@ -64,22 +79,85 @@ impl NativeInputInjector {
                     .map_err(|e| InputError::Inject(e.to_string()))?;
             }
             InputEvent::MouseWheel { dx, dy } => {
-                if dy.abs() > 0.01 {
-                    // Enigo positive scroll scrolls down on macOS/Windows; invert from UI convention.
-                    let steps = (-dy).round() as i32;
-                    if steps != 0 {
-                        self.enigo
-                            .scroll(steps, Axis::Vertical)
-                            .map_err(|e| InputError::Inject(e.to_string()))?;
+                // Legacy v1-v4 clients pre-multiplied standard wheel notches by 3.0.
+                self.gestures.inject_smooth_scroll(
+                    *dx / 3.0,
+                    *dy / 3.0,
+                    ScrollUnit::Line,
+                    GesturePhase::None,
+                    GesturePhase::None,
+                    None,
+                )?;
+            }
+            InputEvent::SmoothScroll {
+                display_id,
+                nx,
+                ny,
+                dx,
+                dy,
+                unit,
+                phase,
+                momentum_phase,
+            } => {
+                let host_pt = find_display(displays, *display_id).map(|d| {
+                    let (x, y) = map_normalized_to_display_coords(d, self.host_os, *nx, *ny);
+                    if self.gestures.should_reposition(*display_id, *nx, *ny) {
+                        let _ = self.enigo.move_mouse(x, y, Coordinate::Abs);
                     }
+                    (x as f64, y as f64)
+                });
+                self.gestures.inject_smooth_scroll(
+                    *dx,
+                    *dy,
+                    *unit,
+                    *phase,
+                    *momentum_phase,
+                    host_pt,
+                )?;
+            }
+            InputEvent::PinchGesture {
+                display_id,
+                nx,
+                ny,
+                delta,
+                phase,
+            } => {
+                let host_pt = find_display(displays, *display_id).map(|d| {
+                    let (x, y) = map_normalized_to_display_coords(d, self.host_os, *nx, *ny);
+                    if self.gestures.should_reposition(*display_id, *nx, *ny) {
+                        let _ = self.enigo.move_mouse(x, y, Coordinate::Abs);
+                    }
+                    (x as f64, y as f64)
+                });
+                self.gestures
+                    .inject_pinch(*delta, *phase, host_pt, self.physical_ctrl_held())?;
+            }
+            InputEvent::SmartMagnify {
+                display_id,
+                nx,
+                ny,
+            } => {
+                let host_pt = find_display(displays, *display_id).map(|d| {
+                    let (x, y) = map_normalized_to_display_coords(d, self.host_os, *nx, *ny);
+                    self.gestures.record_cursor(*display_id, *nx, *ny);
+                    let _ = self.enigo.move_mouse(x, y, Coordinate::Abs);
+                    (x as f64, y as f64)
+                });
+                self.gestures.inject_smart_magnify(host_pt)?;
+            }
+            InputEvent::NavigateGesture {
+                display_id,
+                nx,
+                ny,
+                direction,
+            } => {
+                if let Some(d) = find_display(displays, *display_id) {
+                    let (x, y) = map_normalized_to_display_coords(d, self.host_os, *nx, *ny);
+                    self.gestures.record_cursor(*display_id, *nx, *ny);
+                    let _ = self.enigo.move_mouse(x, y, Coordinate::Abs);
                 }
-                if dx.abs() > 0.01 {
-                    let steps = dx.round() as i32;
-                    if steps != 0 {
-                        self.enigo
-                            .scroll(steps, Axis::Horizontal)
-                            .map_err(|e| InputError::Inject(e.to_string()))?;
-                    }
+                if !self.gestures.inject_navigate_native(*direction)? {
+                    self.inject_navigate_shortcut(*direction)?;
                 }
             }
             InputEvent::Key { key, pressed, mode } => {
@@ -119,6 +197,22 @@ impl NativeInputInjector {
         Ok(())
     }
 
+    fn inject_navigate_shortcut(&mut self, direction: NavigationGesture) -> Result<(), InputError> {
+        let seq: [Key; 2] = match (self.host_os, direction) {
+            (OsKind::MacOs, NavigationGesture::Back) => [Key::Meta, Key::Unicode('[')],
+            (OsKind::MacOs, NavigationGesture::Forward) => [Key::Meta, Key::Unicode(']')],
+            (_, NavigationGesture::Back) => [Key::Alt, Key::LeftArrow],
+            (_, NavigationGesture::Forward) => [Key::Alt, Key::RightArrow],
+        };
+        for k in &seq {
+            let _ = self.enigo.key(*k, Direction::Press);
+        }
+        for k in seq.iter().rev() {
+            let _ = self.enigo.key(*k, Direction::Release);
+        }
+        Ok(())
+    }
+
     fn inject_special_combo(&mut self, combo: SpecialCombo) -> Result<(), InputError> {
         let seq: Vec<Key> = match (combo, self.host_os) {
             (SpecialCombo::CtrlAltDelete, _) => vec![Key::LControl, Key::Alt, Key::Delete],
@@ -143,6 +237,7 @@ impl NativeInputInjector {
 
     /// Release every currently held key and mouse button (called on focus loss or disconnect).
     pub fn release_all(&mut self) {
+        self.gestures.release_all(self.physical_ctrl_held());
         for key in self.pressed_keys.drain() {
             let _ = self.enigo.key(to_enigo_key(key), Direction::Release);
         }

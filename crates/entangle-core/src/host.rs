@@ -26,7 +26,8 @@ use entangle_media::{
 use entangle_proto::{
     AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo,
     HostCapabilities, LEGACY_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES, OsKind, PROTOCOL_V2,
-    PROTOCOL_V3, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode, SessionChatMessage,
+    PROTOCOL_V3, PROTOCOL_V4, PROTOCOL_VERSION, QualityPreset, ResolutionAdaptMode,
+    SessionChatMessage,
     SessionMode, SessionPermissions, VideoCodecKind, VideoFrameHeader, read_framed, write_framed,
 };
 use entangle_transport::{QuicTransport, TransportSession};
@@ -559,7 +560,7 @@ async fn handle_incoming_session(
 
     if !matches!(
         protocol_version,
-        PROTOCOL_VERSION | PROTOCOL_V3 | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
+        PROTOCOL_VERSION | PROTOCOL_V4 | PROTOCOL_V3 | PROTOCOL_V2 | LEGACY_PROTOCOL_VERSION
     ) {
         send_auth_rejection(
             &mut ctrl_send,
@@ -570,7 +571,7 @@ async fn handle_incoming_session(
     }
     let supports_high_refresh = protocol_version >= PROTOCOL_V2;
     let supports_v3 = protocol_version >= PROTOCOL_V3;
-    let supports_v4 = protocol_version >= PROTOCOL_VERSION;
+    let supports_v4 = protocol_version >= PROTOCOL_V4;
 
     // Bind protocol identity strictly to the mTLS certificate public key!
     if public_key != peer_cert_pk || DeviceId::from_public_key(&peer_cert_pk).as_str() != device_id
