@@ -1,4 +1,4 @@
-use entangle_identity::{AuditEventKind, AuditLogEntry, ThemeMode};
+use entangle_identity::{AuditEventKind, AuditLogEntry, ThemeMode, format_unix_local};
 use entangle_proto::VideoCodecKind;
 use entangle_transport::WanSignalingStatus;
 use iced::widget::{
@@ -513,7 +513,7 @@ fn view_audit_log_section<'a>(
         let mut rows = Column::new().spacing(6);
         for entry in filtered.iter().take(120) {
             let (badge_text, badge_color, detail) = format_audit_entry(entry, p);
-            let ts = format_unix_utc(entry.timestamp_unix_secs);
+            let ts = format_unix_local(entry.timestamp_unix_secs);
             rows = rows.push(
                 container(
                     row![
@@ -709,26 +709,6 @@ fn format_bytes_compact(bytes: u64) -> String {
     } else {
         format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
-}
-
-fn format_unix_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    let s = rem % 60;
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(mo <= 2);
-    format!("{year:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
 fn section_header<'a>(
