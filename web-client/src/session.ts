@@ -10,6 +10,7 @@
  * 6. Stream decoded WebCodecs video frames, forward input/clipboard, track RTT telemetry
  */
 
+import type { AnnotationStroke } from "./annotation";
 import {
   FRAME_CLIENT_HELLO,
   FRAME_ENCRYPTED,
@@ -651,6 +652,27 @@ export class EntangleWebSession {
 
   sendClipboardText(text: string): void {
     this.sendControl({ type: "clipboard_text", text });
+  }
+
+  sendAnnotationUpsert(stroke: AnnotationStroke): void {
+    this.sendControl({
+      type: "annotation_upsert",
+      id: stroke.id,
+      display_id: stroke.display_id,
+      shape: stroke.shape,
+      color_rgba: stroke.color_rgba,
+      stroke_width: stroke.stroke_width,
+      in_progress: stroke.in_progress,
+      hold_ms: stroke.hold_ms,
+      fade_ms: stroke.fade_ms,
+    });
+  }
+
+  sendAnnotationClear(displayId: number | null): void {
+    this.sendControl({
+      type: "annotation_clear",
+      display_id: displayId,
+    });
   }
 
   sendSpecialCombo(combo: "ctrl_alt_del" | "lock_screen" | "spotlight_or_start" | "task_switch"): void {

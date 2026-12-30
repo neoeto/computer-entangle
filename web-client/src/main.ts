@@ -1,5 +1,18 @@
 import "./styles.css";
-import { attachCanvasInput, detectBrowserOs } from "./input";
+import {
+  ANNOTATION_COLOR_PRESETS,
+  AnnotationStore,
+  DEFAULT_ANNOTATION_FADE_MS,
+  DEFAULT_ANNOTATION_HOLD_MS,
+  DEFAULT_ANNOTATION_STROKE_WIDTH,
+  appendFreehandPoint,
+  cloneAnnotationStroke,
+  renderAnnotationsToCanvas,
+  type AnnotationStroke,
+  type AnnotationTool,
+  type RgbaColor,
+} from "./annotation";
+import { attachCanvasInput, detectBrowserOs, mapClientCoordsToNormalized } from "./input";
 import {
   EntangleWebSession,
   checkDeviceOnline,
@@ -78,6 +91,7 @@ class EntangleWebApp {
 
   // Active session state
   private detachInput: (() => void) | null = null;
+  private detachAnnotation: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private hostName = "";
   private hostOs = "";
@@ -94,6 +108,19 @@ class EntangleWebApp {
   private remoteClipboardText = "";
   private toastText = "";
   private toastTimer: number | null = null;
+
+  // Screen annotation state
+  private annotationMode = false;
+  private annotationTool: AnnotationTool = "ellipse";
+  private annotationColor: RgbaColor = [...ANNOTATION_COLOR_PRESETS[0].rgba] as RgbaColor;
+  private annotationStore = new AnnotationStore();
+  private nextAnnotationId = 1;
+  private activeDragStroke: AnnotationStroke | null = null;
+  private activeDragPointerId: number | null = null;
+  private lastAnnotationSendMs = 0;
+  private annotationRafId: number | null = null;
+  private remoteCanvas: HTMLCanvasElement | null = null;
+  private annotationCanvas: HTMLCanvasElement | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -475,6 +502,10 @@ class EntangleWebApp {
         this.quality = "auto";
         this.viewOnly = false;
         this.activeModal = "none";
+        this.annotationMode = false;
+        this.annotationStore.clearAll();
+        this.activeDragStroke = null;
+        this.activeDragPointerId = null;
 
         saveRecentDevice({
           deviceId: info.hostDeviceId,
@@ -579,6 +610,7 @@ class EntangleWebApp {
           <button class="tb-btn" id="btn-scale" title="切换窗口适配 / 1:1 原画">适配窗口</button>
           <button class="tb-btn active" id="btn-keymap" title="macOS 与 Windows 自动互换 Cmd/Ctrl">智能 Cmd↔Ctrl</button>
           <button class="tb-btn" id="btn-viewonly" title="仅观看，拦截本地键鼠发送">仅观看</button>
+          <button class="tb-btn" id="btn-annotate" title="在远端屏幕上绘制红圈、箭头或画笔标注（双端同步、自动渐隐）">标注</button>
           <button class="tb-btn" id="btn-shortcuts" title="发送远端系统组合键">快捷组合键</button>
           <button class="tb-btn" id="btn-clipboard" title="收发双向文本剪贴板">剪贴板</button>
           <button class="tb-btn" id="btn-screenshot" title="保存当前远端原画截图">截屏</button>
@@ -595,6 +627,7 @@ class EntangleWebApp {
         </header>
 
         <main class="stage fit" id="video-stage"></main>
+        <div id="annotation-bar-root"></div>
         <input class="ime-proxy" id="ime-proxy" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
         <div id="modal-root"></div>
         <div id="toast-root"></div>
@@ -605,13 +638,19 @@ class EntangleWebApp {
     const imeInput = this.root.querySelector<HTMLInputElement>("#ime-proxy")!;
     const toolbar = this.root.querySelector<HTMLElement>("#viewer-toolbar")!;
     const revealZone = this.root.querySelector<HTMLElement>("#toolbar-reveal")!;
+    const annotationCanvas = document.createElement("canvas");
+    annotationCanvas.className = "annotation-canvas";
+    this.remoteCanvas = canvas;
+    this.annotationCanvas = annotationCanvas;
     stage.appendChild(canvas);
+    stage.appendChild(annotationCanvas);
 
     this.refreshDisplaySelector();
 
     this.detachInput = attachCanvasInput(canvas, imeInput, {
       isViewOnly: () => this.viewOnly,
       isModalOpen: () => this.activeModal !== "none",
+      isAnnotating: () => this.annotationMode,
       getKeyMapMode: () => this.keyMapMode,
       getActiveDisplayId: () => this.activeDisplayId,
       sendMouseMove: (displayId, nx, ny) =>
@@ -652,13 +691,18 @@ class EntangleWebApp {
       sendReleaseAll: () => session.sendControl({ type: "release_all" }),
     });
 
-    // ResizeObserver updates host target viewport dims cleanly
+    // ResizeObserver updates host target viewport dims cleanly and keeps annotation overlay aligned
     let resizeDebounce: number | null = null;
     this.resizeObserver = new ResizeObserver(() => {
+      this.syncAnnotationOverlayGeometry();
+      this.renderAnnotationFrame();
       if (resizeDebounce) clearTimeout(resizeDebounce);
       resizeDebounce = window.setTimeout(() => this.sendCurrentViewport(session), 250);
     });
     this.resizeObserver.observe(stage);
+    this.resizeObserver.observe(canvas);
+
+    this.detachAnnotation = this.attachAnnotationHandlers(annotationCanvas, canvas, session);
 
     // Auto-hide toolbar hover logic
     const setTbVisible = (vis: boolean) => {
@@ -673,8 +717,10 @@ class EntangleWebApp {
     // Wire controls
     const dispSel = this.root.querySelector<HTMLSelectElement>("#display-select")!;
     dispSel.addEventListener("change", () => {
+      this.finishActiveAnnotationStroke(session, null);
       this.activeDisplayId = Number(dispSel.value);
       session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
+      this.renderAnnotationFrame();
       this.showToast(`已切换至显示器 #${this.activeDisplayId}`);
     });
 
@@ -704,6 +750,10 @@ class EntangleWebApp {
       stage.classList.toggle("fit", this.scaleMode === "fit");
       btnScale.textContent = this.scaleMode === "fit" ? "适配窗口" : "1:1 原画";
       btnScale.classList.toggle("active", this.scaleMode === "actual");
+      requestAnimationFrame(() => {
+        this.syncAnnotationOverlayGeometry();
+        this.renderAnnotationFrame();
+      });
     });
 
     const btnKeymap = this.root.querySelector<HTMLButtonElement>("#btn-keymap")!;
@@ -724,12 +774,22 @@ class EntangleWebApp {
       this.showToast(this.viewOnly ? "已切换为只读观摩模式" : "已恢复键鼠控制");
     });
 
+    this.root.querySelector("#btn-annotate")?.addEventListener("click", () => {
+      this.setAnnotationMode(!this.annotationMode, session);
+    });
+
     this.root.querySelector("#btn-shortcuts")?.addEventListener("click", () => {
+      if (this.annotationMode) {
+        this.setAnnotationMode(false, session);
+      }
       this.activeModal = this.activeModal === "shortcuts" ? "none" : "shortcuts";
       this.renderSessionModal(session);
     });
 
     this.root.querySelector("#btn-clipboard")?.addEventListener("click", () => {
+      if (this.annotationMode) {
+        this.setAnnotationMode(false, session);
+      }
       this.activeModal = this.activeModal === "clipboard" ? "none" : "clipboard";
       this.renderSessionModal(session);
     });
@@ -872,6 +932,327 @@ class EntangleWebApp {
     });
   }
 
+  private setAnnotationMode(enabled: boolean, session: EntangleWebSession): void {
+    if (this.annotationMode === enabled) return;
+    this.annotationMode = enabled;
+
+    const shell = this.root.querySelector<HTMLElement>("#viewer-shell");
+    const btn = this.root.querySelector<HTMLButtonElement>("#btn-annotate");
+    const imeInput = this.root.querySelector<HTMLInputElement>("#ime-proxy");
+
+    shell?.classList.toggle("annotating", enabled);
+    btn?.classList.toggle("annot-active", enabled);
+    if (btn) {
+      btn.textContent = enabled ? "标注中" : "标注";
+    }
+    this.annotationCanvas?.classList.toggle("active", enabled);
+
+    if (enabled) {
+      if (this.activeModal !== "none") {
+        this.activeModal = "none";
+        this.renderSessionModal(session);
+      }
+      session.sendControl({ type: "release_all" });
+      this.syncAnnotationOverlayGeometry();
+      this.renderAnnotationBar(session);
+      this.showToast("已进入屏幕标注模式（拖动绘制，双端同步，按 Esc 退出）");
+    } else {
+      this.finishActiveAnnotationStroke(session, null);
+      this.renderAnnotationBar(session);
+      imeInput?.focus({ preventScroll: true });
+    }
+  }
+
+  private renderAnnotationBar(session: EntangleWebSession): void {
+    const barRoot = this.root.querySelector<HTMLElement>("#annotation-bar-root");
+    if (!barRoot) return;
+    if (!this.annotationMode) {
+      barRoot.innerHTML = "";
+      return;
+    }
+
+    const isColorActive = (rgba: readonly [number, number, number, number]) =>
+      rgba[0] === this.annotationColor[0] &&
+      rgba[1] === this.annotationColor[1] &&
+      rgba[2] === this.annotationColor[2];
+
+    const swatchesHtml = ANNOTATION_COLOR_PRESETS.map(
+      (preset, idx) => `
+        <button
+          type="button"
+          class="annotation-swatch ${isColorActive(preset.rgba) ? "active" : ""}"
+          data-annot-color="${idx}"
+          title="${escapeHtml(preset.label)}"
+          aria-label="${escapeHtml(preset.label)}"
+        >
+          <span class="annotation-swatch-dot" style="background: ${preset.hex};"></span>
+        </button>
+      `,
+    ).join("");
+
+    barRoot.innerHTML = `
+      <div class="annotation-bar-wrap">
+        <div class="annotation-bar">
+          <span class="annotation-title">
+            <span class="annotation-live-dot"></span>
+            <span>屏幕批注</span>
+          </span>
+          <button
+            type="button"
+            class="tb-btn ${this.annotationTool === "ellipse" ? "active" : ""}"
+            data-annot-tool="ellipse"
+            title="红圈 / 椭圆标注"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <circle cx="12" cy="12" r="9"></circle>
+            </svg>
+            <span>红圈</span>
+          </button>
+          <button
+            type="button"
+            class="tb-btn ${this.annotationTool === "arrow" ? "active" : ""}"
+            data-annot-tool="arrow"
+            title="方向箭头标注"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 17L17 7"></path>
+              <path d="M7 7h10v10"></path>
+            </svg>
+            <span>箭头</span>
+          </button>
+          <button
+            type="button"
+            class="tb-btn ${this.annotationTool === "freehand" ? "active" : ""}"
+            data-annot-tool="freehand"
+            title="自由画笔标注"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20h9"></path>
+              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+            </svg>
+            <span>画笔</span>
+          </button>
+          <span class="toolbar-divider"></span>
+          <div class="annotation-swatches">${swatchesHtml}</div>
+          <span class="toolbar-divider"></span>
+          <button type="button" class="tb-btn" id="btn-annot-clear" title="清除当前屏幕所有标注">清除</button>
+          <button type="button" class="tb-btn danger" id="btn-annot-exit" title="退出标注模式 (Esc)">退出 (Esc)</button>
+        </div>
+        <div class="annotation-hint">直接在画面上拖动绘制，双端同步显示 · 3.5 秒后自动渐隐</div>
+      </div>
+    `;
+
+    barRoot.querySelectorAll<HTMLButtonElement>("[data-annot-tool]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tool = btn.dataset.annotTool as AnnotationTool | undefined;
+        if (!tool) return;
+        this.annotationTool = tool;
+        this.renderAnnotationBar(session);
+      });
+    });
+
+    barRoot.querySelectorAll<HTMLButtonElement>("[data-annot-color]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.annotColor);
+        const preset = ANNOTATION_COLOR_PRESETS[idx];
+        if (!preset) return;
+        this.annotationColor = [...preset.rgba] as RgbaColor;
+        this.renderAnnotationBar(session);
+      });
+    });
+
+    barRoot.querySelector("#btn-annot-clear")?.addEventListener("click", () => {
+      this.activeDragStroke = null;
+      this.activeDragPointerId = null;
+      this.annotationStore.clear(this.activeDisplayId);
+      session.sendAnnotationClear(this.activeDisplayId);
+      this.renderAnnotationFrame();
+    });
+
+    barRoot.querySelector("#btn-annot-exit")?.addEventListener("click", () => {
+      this.setAnnotationMode(false, session);
+    });
+  }
+
+  private attachAnnotationHandlers(
+    overlay: HTMLCanvasElement,
+    videoCanvas: HTMLCanvasElement,
+    session: EntangleWebSession,
+  ): () => void {
+    const getPoint = (clientX: number, clientY: number) => {
+      const coords = mapClientCoordsToNormalized(
+        clientX,
+        clientY,
+        videoCanvas.getBoundingClientRect(),
+      );
+      return coords ? { x: coords.nx, y: coords.ny } : null;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!this.annotationMode || this.activeModal !== "none") return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      this.syncAnnotationOverlayGeometry();
+      const pt = getPoint(e.clientX, e.clientY);
+      if (!pt) return;
+
+      const id = this.nextAnnotationId;
+      this.nextAnnotationId = this.nextAnnotationId >= Number.MAX_SAFE_INTEGER ? 1 : this.nextAnnotationId + 1;
+
+      const shape =
+        this.annotationTool === "ellipse"
+          ? { kind: "ellipse" as const, start: pt, end: pt }
+          : this.annotationTool === "arrow"
+            ? { kind: "arrow" as const, start: pt, end: pt }
+            : { kind: "freehand" as const, points: [pt] };
+
+      const stroke: AnnotationStroke = {
+        id,
+        display_id: this.activeDisplayId,
+        shape,
+        color_rgba: [...this.annotationColor] as RgbaColor,
+        stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+        in_progress: true,
+        hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
+        fade_ms: DEFAULT_ANNOTATION_FADE_MS,
+      };
+
+      this.activeDragStroke = stroke;
+      this.activeDragPointerId = e.pointerId;
+      this.lastAnnotationSendMs = performance.now();
+      overlay.setPointerCapture?.(e.pointerId);
+
+      this.annotationStore.upsert(stroke, this.lastAnnotationSendMs);
+      session.sendAnnotationUpsert(cloneAnnotationStroke(stroke));
+      this.ensureAnnotationLoop();
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!this.annotationMode || !this.activeDragStroke || e.pointerId !== this.activeDragPointerId) {
+        return;
+      }
+      e.preventDefault();
+      const pt = getPoint(e.clientX, e.clientY);
+      if (!pt) return;
+
+      let changed = false;
+      if (this.activeDragStroke.shape.kind === "ellipse" || this.activeDragStroke.shape.kind === "arrow") {
+        this.activeDragStroke.shape.end = pt;
+        changed = true;
+      } else {
+        changed = appendFreehandPoint(this.activeDragStroke.shape.points, pt);
+      }
+
+      if (!changed) return;
+
+      const now = performance.now();
+      this.annotationStore.upsert(this.activeDragStroke, now);
+      this.ensureAnnotationLoop();
+
+      // Throttle live drag sync to ~30Hz while keeping local rendering at 60fps
+      if (now - this.lastAnnotationSendMs >= 32) {
+        this.lastAnnotationSendMs = now;
+        session.sendAnnotationUpsert(cloneAnnotationStroke(this.activeDragStroke));
+      }
+    };
+
+    const onPointerUpOrCancel = (e: PointerEvent) => {
+      if (!this.activeDragStroke || e.pointerId !== this.activeDragPointerId) return;
+      e.preventDefault();
+      const pt = getPoint(e.clientX, e.clientY);
+      this.finishActiveAnnotationStroke(session, pt);
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (this.annotationMode && this.activeModal === "none" && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.setAnnotationMode(false, session);
+      }
+    };
+
+    overlay.addEventListener("pointerdown", onPointerDown);
+    overlay.addEventListener("pointermove", onPointerMove);
+    overlay.addEventListener("pointerup", onPointerUpOrCancel);
+    overlay.addEventListener("pointercancel", onPointerUpOrCancel);
+    overlay.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("keydown", onKeyDown, true);
+
+    return () => {
+      overlay.removeEventListener("pointerdown", onPointerDown);
+      overlay.removeEventListener("pointermove", onPointerMove);
+      overlay.removeEventListener("pointerup", onPointerUpOrCancel);
+      overlay.removeEventListener("pointercancel", onPointerUpOrCancel);
+      overlay.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }
+
+  private finishActiveAnnotationStroke(
+    session: EntangleWebSession,
+    endPoint: { x: number; y: number } | null,
+  ): void {
+    const stroke = this.activeDragStroke;
+    this.activeDragStroke = null;
+    this.activeDragPointerId = null;
+    if (!stroke) return;
+
+    if (endPoint) {
+      if (stroke.shape.kind === "ellipse" || stroke.shape.kind === "arrow") {
+        stroke.shape.end = endPoint;
+      } else {
+        appendFreehandPoint(stroke.shape.points, endPoint);
+      }
+    }
+    stroke.in_progress = false;
+    const now = performance.now();
+    this.annotationStore.upsert(stroke, now);
+    session.sendAnnotationUpsert(cloneAnnotationStroke(stroke));
+    this.ensureAnnotationLoop();
+  }
+
+  private syncAnnotationOverlayGeometry(): void {
+    const video = this.remoteCanvas;
+    const overlay = this.annotationCanvas;
+    if (!video || !overlay) return;
+    const w = video.clientWidth;
+    const h = video.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    overlay.style.left = `${video.offsetLeft}px`;
+    overlay.style.top = `${video.offsetTop}px`;
+    overlay.style.width = `${w}px`;
+    overlay.style.height = `${h}px`;
+  }
+
+  private renderAnnotationFrame(nowMs = performance.now()): boolean {
+    const video = this.remoteCanvas;
+    const overlay = this.annotationCanvas;
+    if (!video || !overlay) return false;
+    this.syncAnnotationOverlayGeometry();
+    const stillActive = this.annotationStore.pruneExpired(nowMs);
+    const active = this.annotationStore.activeForDisplay(this.activeDisplayId, nowMs);
+    renderAnnotationsToCanvas(overlay, active, video.clientWidth, video.clientHeight);
+    return stillActive;
+  }
+
+  private ensureAnnotationLoop(): void {
+    if (this.annotationRafId !== null) return;
+    const tick = () => {
+      this.annotationRafId = null;
+      const stillActive = this.renderAnnotationFrame(performance.now());
+      if (stillActive) {
+        this.annotationRafId = requestAnimationFrame(tick);
+      }
+    };
+    this.annotationRafId = requestAnimationFrame(tick);
+  }
+
   private sendCurrentViewport(session: EntangleWebSession): void {
     const stage = this.root.querySelector<HTMLElement>("#video-stage");
     if (!stage) return;
@@ -895,8 +1276,20 @@ class EntangleWebApp {
   private teardownSessionView(): void {
     this.detachInput?.();
     this.detachInput = null;
+    this.detachAnnotation?.();
+    this.detachAnnotation = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    if (this.annotationRafId !== null) {
+      cancelAnimationFrame(this.annotationRafId);
+      this.annotationRafId = null;
+    }
+    this.annotationMode = false;
+    this.activeDragStroke = null;
+    this.activeDragPointerId = null;
+    this.annotationStore.clearAll();
+    this.remoteCanvas = null;
+    this.annotationCanvas = null;
   }
 }
 

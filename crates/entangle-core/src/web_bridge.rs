@@ -29,9 +29,11 @@ use entangle_media::{
     create_video_encoder, frame_fingerprint, scale_rgba_cow, supported_video_codecs,
 };
 use entangle_proto::{
-    CanonicalKey, ClipboardPayload, CursorShape, DisplayInfo, GesturePhase, InputEvent, KeyMapMode,
-    MouseButton, NavigationGesture, OsKind, QualityPreset, ScrollUnit, SessionPermissions,
-    SpecialCombo, VideoCodecKind,
+    AnnotationCommand, AnnotationShape, AnnotationStroke, CanonicalKey, ClipboardPayload,
+    CursorShape, DEFAULT_ANNOTATION_FADE_MS, DEFAULT_ANNOTATION_HOLD_MS,
+    DEFAULT_ANNOTATION_STROKE_WIDTH, DisplayInfo, GesturePhase, InputEvent, KeyMapMode,
+    MouseButton, NavigationGesture, NormalizedPoint, OsKind, QualityPreset, ScrollUnit,
+    SessionPermissions, SpecialCombo, VideoCodecKind,
 };
 use entangle_transport::IncomingWebSession;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -363,6 +365,24 @@ enum WebClientControl {
     ClipboardText {
         text: String,
     },
+    AnnotationUpsert {
+        id: u64,
+        display_id: u32,
+        shape: WebAnnotationShape,
+        color_rgba: [u8; 4],
+        #[serde(default = "default_annotation_stroke_width")]
+        stroke_width: f32,
+        #[serde(default)]
+        in_progress: bool,
+        #[serde(default = "default_annotation_hold_ms")]
+        hold_ms: u32,
+        #[serde(default = "default_annotation_fade_ms")]
+        fade_ms: u32,
+    },
+    AnnotationClear {
+        #[serde(default)]
+        display_id: Option<u32>,
+    },
     Ping {
         seq: u64,
         sent_at_ms: u64,
@@ -373,8 +393,46 @@ enum WebClientControl {
     },
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WebAnnotationShape {
+    Ellipse {
+        start: NormalizedPoint,
+        end: NormalizedPoint,
+    },
+    Arrow {
+        start: NormalizedPoint,
+        end: NormalizedPoint,
+    },
+    Freehand {
+        points: Vec<NormalizedPoint>,
+    },
+}
+
+impl From<WebAnnotationShape> for AnnotationShape {
+    fn from(value: WebAnnotationShape) -> Self {
+        match value {
+            WebAnnotationShape::Ellipse { start, end } => AnnotationShape::Ellipse { start, end },
+            WebAnnotationShape::Arrow { start, end } => AnnotationShape::Arrow { start, end },
+            WebAnnotationShape::Freehand { points } => AnnotationShape::Freehand { points },
+        }
+    }
+}
+
 fn default_scale_factor() -> f32 {
     1.0
+}
+
+fn default_annotation_stroke_width() -> f32 {
+    DEFAULT_ANNOTATION_STROKE_WIDTH
+}
+
+fn default_annotation_hold_ms() -> u32 {
+    DEFAULT_ANNOTATION_HOLD_MS
+}
+
+fn default_annotation_fade_ms() -> u32 {
+    DEFAULT_ANNOTATION_FADE_MS
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1446,6 +1504,47 @@ where
                     let _ = b.apply_remote(hash, &payload);
                 }
             }
+            WebClientControl::AnnotationUpsert {
+                id,
+                display_id,
+                shape,
+                color_rgba,
+                stroke_width,
+                in_progress,
+                hold_ms,
+                fade_ms,
+            } => {
+                if state.config.read().allow_screen_annotation {
+                    let cmd = AnnotationCommand::Upsert(AnnotationStroke {
+                        id,
+                        display_id,
+                        shape: shape.into(),
+                        color_rgba,
+                        stroke_width,
+                        in_progress,
+                        hold_ms,
+                        fade_ms,
+                    });
+                    if let Some(clean) = cmd.sanitized() {
+                        let current_displays = displays_shared.read().clone();
+                        let _ = events_tx.send(HostEvent::ScreenAnnotationReceived {
+                            session_id,
+                            command: clean,
+                            displays: current_displays,
+                        });
+                    }
+                }
+            }
+            WebClientControl::AnnotationClear { display_id } => {
+                if state.config.read().allow_screen_annotation {
+                    let current_displays = displays_shared.read().clone();
+                    let _ = events_tx.send(HostEvent::ScreenAnnotationReceived {
+                        session_id,
+                        command: AnnotationCommand::Clear { display_id },
+                        displays: current_displays,
+                    });
+                }
+            }
             WebClientControl::Ping { seq, sent_at_ms } => {
                 if let Ok(plain) = encode_control_plain(&WebHostControl::Pong { seq, sent_at_ms }) {
                     let _ = ctrl_out_tx.try_send(plain);
@@ -1858,8 +1957,9 @@ mod tests {
             next_id: AtomicU32::new(1),
             next_chat_id: std::sync::atomic::AtomicU64::new(1),
         });
-        let (events_tx, _) = broadcast::channel(16);
+        let (events_tx, mut events_rx) = broadcast::channel(32);
         let capturer: Arc<dyn ScreenCapturer> = Arc::new(MockScreenCapturer::new(320, 240));
+        let state_for_check = state.clone();
 
         // Spin up local TCP WebSocket pair representing the Cloudflare RelayRoomDO tunnel
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1995,6 +2095,74 @@ mod tests {
 
         assert!(got_auth && got_video && got_pong);
 
+        // 5. Verify encrypted Web screen annotation upsert + clear forward HostEvent::ScreenAnnotationReceived
+        let mut annot_plain = vec![INNER_CONTROL];
+        annot_plain.extend_from_slice(
+            br#"{"type":"annotation_upsert","id":99,"display_id":1,"shape":{"kind":"ellipse","start":{"x":0.2,"y":0.3},"end":{"x":0.7,"y":0.8}},"color_rgba":[239,68,68,255],"in_progress":false}"#,
+        );
+        let enc_annot = c_crypto.seal_frame(&annot_plain).unwrap();
+        client_ws
+            .send(WsMessage::Binary(Bytes::from(enc_annot)))
+            .await
+            .unwrap();
+
+        let got_upsert = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(HostEvent::ScreenAnnotationReceived { command, displays, .. }) =
+                    events_rx.recv().await
+                {
+                    assert_eq!(displays.len(), 2);
+                    break command;
+                }
+            }
+        })
+        .await
+        .expect("host should receive web screen annotation upsert");
+        assert!(matches!(
+            got_upsert,
+            AnnotationCommand::Upsert(ref s)
+                if s.id == 99 && s.display_id == 1 && !s.in_progress
+        ));
+
+        let mut clear_plain = vec![INNER_CONTROL];
+        clear_plain
+            .extend_from_slice(br#"{"type":"annotation_clear","display_id":1}"#);
+        let enc_clear = c_crypto.seal_frame(&clear_plain).unwrap();
+        client_ws
+            .send(WsMessage::Binary(Bytes::from(enc_clear)))
+            .await
+            .unwrap();
+
+        let got_clear = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(HostEvent::ScreenAnnotationReceived { command, .. }) =
+                    events_rx.recv().await
+                {
+                    break command;
+                }
+            }
+        })
+        .await
+        .expect("host should receive web screen annotation clear");
+        assert_eq!(got_clear, AnnotationCommand::Clear { display_id: Some(1) });
+
+        // 6. Disabling allow_screen_annotation blocks forwarding on Host
+        state_for_check.config.write().allow_screen_annotation = false;
+        let enc_blocked = c_crypto.seal_frame(&annot_plain).unwrap();
+        client_ws
+            .send(WsMessage::Binary(Bytes::from(enc_blocked)))
+            .await
+            .unwrap();
+        let blocked_res = tokio::time::timeout(Duration::from_millis(180), async {
+            loop {
+                if let Ok(HostEvent::ScreenAnnotationReceived { .. }) = events_rx.recv().await {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(blocked_res.is_err(), "disabled allow_screen_annotation must block forwarding");
+
         // Clean disconnect
         let mut disc = vec![INNER_CONTROL];
         disc.extend_from_slice(
@@ -2059,6 +2227,44 @@ mod tests {
         assert!(matches!(
             auto_fps,
             WebClientControl::SetMaxFps { max_fps: None }
+        ));
+
+        let annot_arrow: WebClientControl = serde_json::from_str(
+            r#"{"type":"annotation_upsert","id":5,"display_id":2,"shape":{"kind":"arrow","start":{"x":0.1,"y":0.2},"end":{"x":0.8,"y":0.9}},"color_rgba":[56,189,248,255],"in_progress":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            annot_arrow,
+            WebClientControl::AnnotationUpsert {
+                id: 5,
+                display_id: 2,
+                shape: WebAnnotationShape::Arrow { .. },
+                in_progress: true,
+                hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
+                fade_ms: DEFAULT_ANNOTATION_FADE_MS,
+                ..
+            }
+        ));
+
+        let annot_freehand: WebClientControl = serde_json::from_str(
+            r#"{"type":"annotation_upsert","id":6,"display_id":1,"shape":{"kind":"freehand","points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]},"color_rgba":[34,197,94,255]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            annot_freehand,
+            WebClientControl::AnnotationUpsert {
+                id: 6,
+                shape: WebAnnotationShape::Freehand { ref points },
+                in_progress: false,
+                ..
+            } if points.len() == 2
+        ));
+
+        let annot_clear_all: WebClientControl =
+            serde_json::from_str(r#"{"type":"annotation_clear"}"#).unwrap();
+        assert!(matches!(
+            annot_clear_all,
+            WebClientControl::AnnotationClear { display_id: None }
         ));
     }
 }

@@ -129,6 +129,7 @@ export function computeTouchPinchDelta(prevDist: number, currDist: number): numb
 export interface InputCallbacks {
   isViewOnly: () => boolean;
   isModalOpen: () => boolean;
+  isAnnotating?: () => boolean;
   getKeyMapMode: () => "smart" | "raw";
   getActiveDisplayId: () => number;
   sendMouseMove: (displayId: number, nx: number, ny: number) => void;
@@ -188,14 +189,16 @@ export function attachCanvasInput(
   let safariGestureActive = false;
   let safariPrevScale = 1.0;
 
+  const isInputBlocked = () => cb.isViewOnly() || cb.isModalOpen() || Boolean(cb.isAnnotating?.());
+
   const focusSurface = () => {
-    if (!cb.isModalOpen()) {
+    if (!cb.isModalOpen() && !cb.isAnnotating?.()) {
       imeInput.focus({ preventScroll: true });
     }
   };
 
   const onPointerMove = (e: PointerEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     const now = performance.now();
     if (now - lastMoveSent < 8 && e.buttons === 0) return; // ~120Hz throttle when hovering
     lastMoveSent = now;
@@ -207,7 +210,7 @@ export function attachCanvasInput(
 
   const onPointerDown = (e: PointerEvent) => {
     focusSurface();
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (e.pointerType === "touch") return; // handled by touch handlers for long-press/scroll
     e.preventDefault();
     const btn = mapMouseButton(e.button);
@@ -219,7 +222,7 @@ export function attachCanvasInput(
   };
 
   const onPointerUp = (e: PointerEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (e.pointerType === "touch") return;
     e.preventDefault();
     const btn = mapMouseButton(e.button);
@@ -230,7 +233,7 @@ export function attachCanvasInput(
   };
 
   const onWheel = (e: WheelEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     e.preventDefault();
     const coords = mapClientCoordsToNormalized(e.clientX, e.clientY, canvas.getBoundingClientRect()) ?? {
       nx: 0.5,
@@ -283,7 +286,7 @@ export function attachCanvasInput(
   // Safari macOS / iPadOS native trackpad & touch gesture events
   type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
   const onSafariGestureStart = (ev: Event) => {
-    if (cb.isViewOnly() || cb.isModalOpen() || !cb.sendPinchGesture) return;
+    if (isInputBlocked() || !cb.sendPinchGesture) return;
     ev.preventDefault();
     const g = ev as SafariGestureEvent;
     safariGestureActive = true;
@@ -300,7 +303,7 @@ export function attachCanvasInput(
   };
 
   const onSafariGestureChange = (ev: Event) => {
-    if (!safariGestureActive || cb.isViewOnly() || cb.isModalOpen() || !cb.sendPinchGesture) return;
+    if (!safariGestureActive || isInputBlocked() || !cb.sendPinchGesture) return;
     ev.preventDefault();
     const g = ev as SafariGestureEvent;
     const scale = typeof g.scale === "number" && g.scale > 0 ? g.scale : safariPrevScale;
@@ -343,7 +346,7 @@ export function attachCanvasInput(
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (isComposing || e.isComposing || e.keyCode === 229) return;
     if (e.code === "BrowserBack" || e.code === "BrowserForward") {
       e.preventDefault();
@@ -365,7 +368,7 @@ export function attachCanvasInput(
   };
 
   const onKeyUp = (e: KeyboardEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (isComposing || e.isComposing) return;
     if (e.code === "BrowserBack" || e.code === "BrowserForward") {
       e.preventDefault();
@@ -384,7 +387,7 @@ export function attachCanvasInput(
 
   const onCompositionEnd = (e: CompositionEvent) => {
     isComposing = false;
-    if (!cb.isViewOnly() && !cb.isModalOpen() && e.data) {
+    if (!isInputBlocked() && e.data) {
       cb.sendTextInput(e.data);
     }
     imeInput.value = "";
@@ -405,7 +408,7 @@ export function attachCanvasInput(
   // Touch support for tablets / iPad: tap = left click, long-press = right click,
   // 2-finger pan = smooth scroll, 2-finger spread/pinch = pinch-to-zoom.
   const onTouchStart = (e: TouchEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (e.touches.length === 1) {
       const t = e.touches[0];
       const coords = mapClientCoordsToNormalized(t.clientX, t.clientY, canvas.getBoundingClientRect());
@@ -430,7 +433,7 @@ export function attachCanvasInput(
   };
 
   const onTouchMove = (e: TouchEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (longPressTimer) {
       clearTimeout(longPressTimer);
       longPressTimer = null;
@@ -476,7 +479,7 @@ export function attachCanvasInput(
   };
 
   const onTouchEnd = (e: TouchEvent) => {
-    if (cb.isViewOnly() || cb.isModalOpen()) return;
+    if (isInputBlocked()) return;
     if (longPressTimer) {
       clearTimeout(longPressTimer);
       longPressTimer = null;

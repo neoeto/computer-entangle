@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  ANNOTATION_COLOR_PRESETS,
+  AnnotationStore,
+  DEFAULT_ANNOTATION_FADE_MS,
+  DEFAULT_ANNOTATION_HOLD_MS,
+  DEFAULT_ANNOTATION_STROKE_WIDTH,
+  MAX_ANNOTATION_POINTS,
+  appendFreehandPoint,
+  cloneAnnotationStroke,
+  type AnnotationStroke,
+} from "../src/annotation";
+import {
   INNER_VIDEO_CHUNK,
   WebSessionCipher,
   computeTranscript,
@@ -165,5 +176,85 @@ describe("web-client theme switching", () => {
     expect(isWebThemeMode("light")).toBe(true);
     expect(isWebThemeMode("invalid")).toBe(false);
     expect(themeModeLabel("light")).toBe("浅色");
+  });
+});
+
+describe("web-client screen annotations", () => {
+  const makeStroke = (
+    id: number,
+    displayId: number,
+    inProgress: boolean,
+  ): AnnotationStroke => ({
+    id,
+    display_id: displayId,
+    shape: {
+      kind: "ellipse",
+      start: { x: 0.2, y: 0.2 },
+      end: { x: 0.6, y: 0.6 },
+    },
+    color_rgba: [...ANNOTATION_COLOR_PRESETS[0].rgba],
+    stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+    in_progress: inProgress,
+    hold_ms: 3_000,
+    fade_ms: 1_000,
+  });
+
+  it("tracks hold + quadratic ease-out fade lifecycle and display-scoped clearing", () => {
+    const store = new AnnotationStore();
+    store.upsert(makeStroke(1, 10, true), 1_000);
+    // While dragging: stays full opacity during drag
+    expect(store.activeForDisplay(10, 6_000)[0]?.opacity).toBe(1);
+    // Stale in-progress stroke expires automatically after 15s + fade_ms
+    expect(store.activeForDisplay(10, 18_000)).toHaveLength(0);
+
+    // Complete stroke at t = 2_000
+    store.upsert(makeStroke(1, 10, false), 2_000);
+    expect(store.activeForDisplay(10, 4_900)[0]?.opacity).toBe(1);
+    // Halfway through 1_000ms fade: remaining = 0.5, quadratic ease-out = 0.25
+    expect(store.activeForDisplay(10, 5_500)[0]?.opacity).toBeCloseTo(0.25, 2);
+    // Expired after hold + fade
+    expect(store.pruneExpired(6_100)).toBe(false);
+    expect(store.isEmpty()).toBe(true);
+
+    // Clear respects display isolation
+    store.upsert(makeStroke(2, 1, false), 10_000);
+    store.upsert(makeStroke(3, 2, false), 10_000);
+    store.clear(1);
+    expect(store.activeForDisplay(1, 10_100)).toHaveLength(0);
+    expect(store.activeForDisplay(2, 10_100)).toHaveLength(1);
+  });
+
+  it("filters close freehand points, clamps bounds, and respects MAX_ANNOTATION_POINTS", () => {
+    const pts = [{ x: 0.5, y: 0.5 }];
+    // Too close: ignored
+    expect(appendFreehandPoint(pts, { x: 0.501, y: 0.501 })).toBe(false);
+    expect(pts).toHaveLength(1);
+
+    // Out-of-bounds point is clamped to [0, 1]
+    expect(appendFreehandPoint(pts, { x: 1.5, y: -0.2 })).toBe(true);
+    expect(pts[1]).toEqual({ x: 1, y: 0 });
+
+    // Respects MAX_ANNOTATION_POINTS cap
+    for (let i = 0; i < MAX_ANNOTATION_POINTS + 20; i++) {
+      appendFreehandPoint(pts, { x: (i % 2 === 0 ? 0.1 : 0.9), y: (i % 10) / 10 });
+    }
+    expect(pts).toHaveLength(MAX_ANNOTATION_POINTS);
+
+    // Deep clone isolates points array from later mutations
+    const original: AnnotationStroke = {
+      id: 7,
+      display_id: 1,
+      shape: { kind: "freehand", points: [{ x: 0.1, y: 0.2 }] },
+      color_rgba: [...ANNOTATION_COLOR_PRESETS[2].rgba],
+      stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+      in_progress: true,
+      hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
+      fade_ms: DEFAULT_ANNOTATION_FADE_MS,
+    };
+    const cloned = cloneAnnotationStroke(original);
+    if (original.shape.kind === "freehand") {
+      original.shape.points.push({ x: 0.9, y: 0.9 });
+    }
+    expect(cloned.shape.kind === "freehand" && cloned.shape.points).toHaveLength(1);
   });
 });
