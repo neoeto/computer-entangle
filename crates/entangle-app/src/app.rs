@@ -29,6 +29,7 @@ use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
     format_mac_address, local_lan_ipv4_addrs, parse_mac_address, send_wake_on_lan,
 };
+use iced::widget;
 use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -44,6 +45,10 @@ use crate::message::{
 };
 use crate::native_gestures::{
     NativeCanvasSlot, NativeCanvasTarget, NativeGestureKind, SideButtonMode,
+};
+use crate::path_complete::{
+    PathBarSide, PathDropdownState, TabCompletionOutcome, append_trailing_sep,
+    compute_tab_completion, split_path_for_completion,
 };
 use crate::renderer::map_logical_point_to_normalized;
 use crate::renderer::pipeline::{AnnotationOverlayFrame, ViewScaleMode};
@@ -346,12 +351,18 @@ pub struct FilesWindowState {
     pub handle: ClientSessionHandle,
     pub local_dir: PathBuf,
     pub local_path_input: String,
+    pub local_path_input_id: widget::Id,
+    pub local_path_dropdown: PathDropdownState,
     pub local_roots: Vec<FileEntry>,
     pub local_entries: Vec<FileEntry>,
     pub local_error: Option<String>,
     pub selected_local: BTreeSet<PathBuf>,
     pub remote_dir: String,
     pub remote_path_input: String,
+    pub remote_path_input_id: widget::Id,
+    pub remote_path_dropdown: PathDropdownState,
+    pub keep_remote_dropdown_on_load: bool,
+    pub active_path_bar: Option<PathBarSide>,
     pub remote_roots: Vec<FileEntry>,
     pub remote_entries: Vec<FileEntry>,
     pub remote_error: Option<String>,
@@ -975,12 +986,18 @@ impl EntangleApp {
                         handle: handle.clone(),
                         local_dir,
                         local_path_input,
+                        local_path_input_id: widget::Id::unique(),
+                        local_path_dropdown: PathDropdownState::default(),
                         local_roots,
                         local_entries,
                         local_error: None,
                         selected_local: BTreeSet::new(),
                         remote_dir: String::new(),
                         remote_path_input: String::new(),
+                        remote_path_input_id: widget::Id::unique(),
+                        remote_path_dropdown: PathDropdownState::default(),
+                        keep_remote_dropdown_on_load: false,
+                        active_path_bar: None,
                         remote_roots: Vec::new(),
                         remote_entries: Vec::new(),
                         remote_error: None,
@@ -1142,7 +1159,8 @@ impl EntangleApp {
                     return self.shutdown_and_exit();
                 }
 
-                // Files window events: drag-and-drop uploads & Esc / Cmd+W / Ctrl+W close shortcuts
+                // Files window events: drag-and-drop uploads, path-bar Tab/Arrow/Esc completion,
+                // & Cmd+W / Ctrl+W close shortcuts
                 if matches!(self.windows.get(&window_id), Some(WindowKind::Files(_))) {
                     match event {
                         Event::Window(window::Event::FileDropped(local_path)) => {
@@ -1159,13 +1177,74 @@ impl EntangleApp {
                                 {
                                     return window::close(window_id);
                                 }
+                                if key == CanonicalKey::Tab
+                                    && !modifiers.control()
+                                    && !modifiers.logo()
+                                    && !modifiers.alt()
+                                {
+                                    let (active_bar, dialog_open, local_id, remote_id) =
+                                        match self.windows.get(&window_id) {
+                                            Some(WindowKind::Files(f)) => (
+                                                f.active_path_bar,
+                                                f.dialog.is_some(),
+                                                f.local_path_input_id.clone(),
+                                                f.remote_path_input_id.clone(),
+                                            ),
+                                            _ => return Task::none(),
+                                        };
+                                    if dialog_open {
+                                        return Task::none();
+                                    }
+                                    if let Some(side) = active_bar {
+                                        return self.handle_files_path_tab(window_id, side);
+                                    }
+                                    return Task::batch([
+                                        widget::operation::is_focused(local_id).map(move |focused| {
+                                            Message::FilesPathFocusProbed {
+                                                window_id,
+                                                is_remote: false,
+                                                focused,
+                                            }
+                                        }),
+                                        widget::operation::is_focused(remote_id).map(
+                                            move |focused| Message::FilesPathFocusProbed {
+                                                window_id,
+                                                is_remote: true,
+                                                focused,
+                                            },
+                                        ),
+                                    ]);
+                                }
+                                if key == CanonicalKey::ArrowDown || key == CanonicalKey::ArrowUp {
+                                    let delta = if key == CanonicalKey::ArrowDown { 1 } else { -1 };
+                                    if let Some(WindowKind::Files(f)) =
+                                        self.windows.get_mut(&window_id)
+                                        && f.dialog.is_none()
+                                    {
+                                        if f.local_path_dropdown.open {
+                                            f.local_path_dropdown.move_highlight(delta);
+                                            return Task::none();
+                                        }
+                                        if f.remote_path_dropdown.open {
+                                            f.remote_path_dropdown.move_highlight(delta);
+                                            return Task::none();
+                                        }
+                                    }
+                                }
                                 if key == CanonicalKey::Escape {
                                     if let Some(WindowKind::Files(f)) =
                                         self.windows.get_mut(&window_id)
-                                        && f.dialog.is_some()
                                     {
-                                        f.dialog = None;
-                                        return Task::none();
+                                        if f.local_path_dropdown.open || f.remote_path_dropdown.open
+                                        {
+                                            f.local_path_dropdown.close();
+                                            f.remote_path_dropdown.close();
+                                            return Task::none();
+                                        }
+                                        if f.dialog.is_some() {
+                                            f.dialog = None;
+                                            return Task::none();
+                                        }
                                     }
                                     return window::close(window_id);
                                 }
@@ -2884,9 +2963,13 @@ impl EntangleApp {
             }
             Message::FilesLocalNavigate(win_id, path) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    f.local_path_dropdown.close();
+                    f.remote_path_dropdown.close();
                     match list_dir(&path) {
                         Ok(entries) => {
-                            f.local_path_input = path.to_string_lossy().into_owned();
+                            let path_str = path.to_string_lossy().into_owned();
+                            f.local_path_input = path_str.clone();
+                            f.local_path_dropdown.cached_dir = Some((path_str, entries.clone()));
                             f.local_dir = path;
                             f.local_entries = entries;
                             f.selected_local.clear();
@@ -2903,25 +2986,37 @@ impl EntangleApp {
             Message::FilesLocalPathInputChanged(win_id, val) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
                     f.local_path_input = val;
+                    f.active_path_bar = Some(PathBarSide::Local);
+                    f.remote_path_dropdown.close();
+                    refresh_local_path_dropdown(f, false);
                 }
                 Task::none()
             }
             Message::FilesLocalPathSubmit(win_id) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
-                    let raw = f
-                        .local_path_input
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .trim();
+                    let chosen_from_dropdown = f
+                        .local_path_dropdown
+                        .keyboard_selected_suggestion()
+                        .map(|s| s.nav_path.clone());
+                    f.local_path_dropdown.close();
+                    let raw = chosen_from_dropdown.unwrap_or_else(|| {
+                        f.local_path_input
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .trim()
+                            .to_string()
+                    });
                     if raw.is_empty() {
                         f.local_path_input = f.local_dir.to_string_lossy().into_owned();
                         return Task::none();
                     }
-                    let target = expand_local_path(raw);
+                    let target = expand_local_path(&raw);
                     match list_dir(&target) {
                         Ok(entries) => {
-                            f.local_path_input = target.to_string_lossy().into_owned();
+                            let path_str = target.to_string_lossy().into_owned();
+                            f.local_path_input = path_str.clone();
+                            f.local_path_dropdown.cached_dir = Some((path_str, entries.clone()));
                             f.local_dir = target;
                             f.local_entries = entries;
                             f.selected_local.clear();
@@ -2939,9 +3034,12 @@ impl EntangleApp {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id)
                     && let Some(parent) = f.local_dir.parent().map(|p| p.to_path_buf())
                 {
+                    f.local_path_dropdown.close();
                     match list_dir(&parent) {
                         Ok(entries) => {
-                            f.local_path_input = parent.to_string_lossy().into_owned();
+                            let path_str = parent.to_string_lossy().into_owned();
+                            f.local_path_input = path_str.clone();
+                            f.local_path_dropdown.cached_dir = Some((path_str, entries.clone()));
                             f.local_dir = parent;
                             f.local_entries = entries;
                             f.selected_local.clear();
@@ -2957,9 +3055,12 @@ impl EntangleApp {
             }
             Message::FilesLocalRefresh(win_id) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
-                    f.local_path_input = f.local_dir.to_string_lossy().into_owned();
+                    f.local_path_dropdown.close();
+                    let path_str = f.local_dir.to_string_lossy().into_owned();
+                    f.local_path_input = path_str.clone();
                     match list_dir(&f.local_dir) {
                         Ok(entries) => {
+                            f.local_path_dropdown.cached_dir = Some((path_str, entries.clone()));
                             f.local_entries = entries;
                             f.selected_local.retain(|p| {
                                 f.local_entries
@@ -2995,22 +3096,38 @@ impl EntangleApp {
                 }
                 Task::none()
             }
-            Message::FilesRemoteNavigate(win_id, path) => self.load_remote_dir(win_id, path),
+            Message::FilesRemoteNavigate(win_id, path) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    f.local_path_dropdown.close();
+                    f.remote_path_dropdown.close();
+                    f.keep_remote_dropdown_on_load = false;
+                }
+                self.load_remote_dir(win_id, path)
+            }
             Message::FilesRemotePathInputChanged(win_id, val) => {
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
                     f.remote_path_input = val;
+                    f.active_path_bar = Some(PathBarSide::Remote);
+                    f.local_path_dropdown.close();
                 }
-                Task::none()
+                self.refresh_remote_path_dropdown(win_id, false, false)
             }
             Message::FilesRemotePathSubmit(win_id) => {
                 let target = if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
-                    let raw = f
-                        .remote_path_input
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .trim()
-                        .to_string();
+                    let chosen_from_dropdown = f
+                        .remote_path_dropdown
+                        .keyboard_selected_suggestion()
+                        .map(|s| s.nav_path.clone());
+                    f.remote_path_dropdown.close();
+                    f.keep_remote_dropdown_on_load = false;
+                    let raw = chosen_from_dropdown.unwrap_or_else(|| {
+                        f.remote_path_input
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .trim()
+                            .to_string()
+                    });
                     if raw.is_empty() {
                         f.remote_path_input = f.remote_dir.clone();
                         None
@@ -3027,8 +3144,12 @@ impl EntangleApp {
                 }
             }
             Message::FilesRemoteUp(win_id) => {
-                let parent = self.windows.get(&win_id).and_then(|w| match w {
-                    WindowKind::Files(f) => parent_remote_path(&f.remote_dir),
+                let parent = self.windows.get_mut(&win_id).and_then(|w| match w {
+                    WindowKind::Files(f) => {
+                        f.remote_path_dropdown.close();
+                        f.keep_remote_dropdown_on_load = false;
+                        parent_remote_path(&f.remote_dir)
+                    }
                     _ => None,
                 });
                 if let Some(p) = parent {
@@ -3038,8 +3159,13 @@ impl EntangleApp {
                 }
             }
             Message::FilesRemoteRefresh(win_id) => {
-                let current = self.windows.get(&win_id).and_then(|w| match w {
-                    WindowKind::Files(f) if !f.remote_dir.is_empty() => Some(f.remote_dir.clone()),
+                let current = self.windows.get_mut(&win_id).and_then(|w| match w {
+                    WindowKind::Files(f) if !f.remote_dir.is_empty() => {
+                        f.remote_path_dropdown.close();
+                        f.remote_path_dropdown.cached_dir = None;
+                        f.keep_remote_dropdown_on_load = false;
+                        Some(f.remote_dir.clone())
+                    }
                     _ => None,
                 });
                 if let Some(p) = current {
@@ -3048,24 +3174,261 @@ impl EntangleApp {
                     Task::none()
                 }
             }
+            Message::FilesTogglePathDropdown {
+                window_id,
+                is_remote,
+            } => {
+                if !is_remote {
+                    let focus_id = if let Some(WindowKind::Files(f)) =
+                        self.windows.get_mut(&window_id)
+                    {
+                        f.remote_path_dropdown.close();
+                        if f.local_path_dropdown.open {
+                            f.local_path_dropdown.close();
+                            None
+                        } else {
+                            f.active_path_bar = Some(PathBarSide::Local);
+                            let exact_dir = expand_local_path(f.local_path_input.trim()).is_dir();
+                            refresh_local_path_dropdown(f, exact_dir);
+                            Some(f.local_path_input_id.clone())
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(id) = focus_id {
+                        return Task::batch([
+                            widget::operation::focus(id.clone()),
+                            widget::operation::move_cursor_to_end(id),
+                        ]);
+                    }
+                    return Task::none();
+                }
+
+                let (should_open, browse_exact, focus_id) =
+                    if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                        f.local_path_dropdown.close();
+                        if f.remote_path_dropdown.open {
+                            f.remote_path_dropdown.close();
+                            (false, false, None)
+                        } else {
+                            f.active_path_bar = Some(PathBarSide::Remote);
+                            let trimmed = f.remote_path_input.trim().trim_end_matches(['/', '\\']);
+                            let cur_dir = f.remote_dir.trim_end_matches(['/', '\\']);
+                            let exact = !trimmed.is_empty() && trimmed == cur_dir;
+                            (true, exact, Some(f.remote_path_input_id.clone()))
+                        }
+                    } else {
+                        (false, false, None)
+                    };
+                if should_open {
+                    let fetch = self.refresh_remote_path_dropdown(window_id, browse_exact, false);
+                    if let Some(id) = focus_id {
+                        return Task::batch([
+                            fetch,
+                            widget::operation::focus(id.clone()),
+                            widget::operation::move_cursor_to_end(id),
+                        ]);
+                    }
+                    return fetch;
+                }
+                Task::none()
+            }
+            Message::FilesClosePathDropdown(win_id) => {
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
+                    f.local_path_dropdown.close();
+                    f.remote_path_dropdown.close();
+                    f.keep_remote_dropdown_on_load = false;
+                }
+                Task::none()
+            }
+            Message::FilesSelectPathSuggestion {
+                window_id,
+                is_remote,
+                nav_path,
+                input_path,
+            } => {
+                if !is_remote {
+                    let focus_id = if let Some(WindowKind::Files(f)) =
+                        self.windows.get_mut(&window_id)
+                    {
+                        f.active_path_bar = Some(PathBarSide::Local);
+                        f.remote_path_dropdown.close();
+                        let target = expand_local_path(&nav_path);
+                        match list_dir(&target) {
+                            Ok(entries) => {
+                                let sep = if cfg!(windows) { '\\' } else { '/' };
+                                let next_input = append_trailing_sep(&input_path, sep);
+                                let target_str = target.to_string_lossy().into_owned();
+                                f.local_dir = target;
+                                f.local_path_input = next_input;
+                                f.local_path_dropdown.cached_dir =
+                                    Some((target_str, entries.clone()));
+                                f.local_entries = entries;
+                                f.selected_local.clear();
+                                f.local_error = None;
+                                refresh_local_path_dropdown(f, false);
+                                if f.local_path_dropdown.suggestions.is_empty() {
+                                    f.local_path_dropdown.close();
+                                }
+                            }
+                            Err(e) => {
+                                f.local_path_dropdown.close();
+                                f.local_error =
+                                    Some(format!("无法打开路径 \"{}\": {e}", target.display()));
+                            }
+                        }
+                        Some(f.local_path_input_id.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(id) = focus_id {
+                        return Task::batch([
+                            widget::operation::focus(id.clone()),
+                            widget::operation::move_cursor_to_end(id),
+                        ]);
+                    }
+                    return Task::none();
+                }
+
+                let focus_id =
+                    if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                        f.active_path_bar = Some(PathBarSide::Remote);
+                        f.local_path_dropdown.close();
+                        f.remote_path_input = input_path;
+                        f.remote_path_dropdown.open = true;
+                        f.remote_path_dropdown.loading = true;
+                        f.remote_path_dropdown.suggestions.clear();
+                        f.remote_path_dropdown.highlighted = None;
+                        f.remote_path_dropdown.keyboard_selected = false;
+                        f.keep_remote_dropdown_on_load = true;
+                        Some(f.remote_path_input_id.clone())
+                    } else {
+                        None
+                    };
+                let load_task = self.load_remote_dir(window_id, nav_path);
+                if let Some(id) = focus_id {
+                    return Task::batch([
+                        load_task,
+                        widget::operation::focus(id.clone()),
+                        widget::operation::move_cursor_to_end(id),
+                    ]);
+                }
+                load_task
+            }
+            Message::FilesPathFocusProbed {
+                window_id,
+                is_remote,
+                focused,
+            } => {
+                if !focused {
+                    return Task::none();
+                }
+                let side = if is_remote {
+                    PathBarSide::Remote
+                } else {
+                    PathBarSide::Local
+                };
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    f.active_path_bar = Some(side);
+                }
+                self.handle_files_path_tab(window_id, side)
+            }
+            Message::FilesRemoteCompletionLoaded {
+                window_id,
+                request_seq,
+                query_dir,
+                result,
+                auto_tab,
+            } => {
+                let mut should_run_tab = false;
+                if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    if f.remote_path_dropdown.request_seq != request_seq {
+                        return Task::none();
+                    }
+                    f.remote_path_dropdown.loading = false;
+                    match result {
+                        Ok(entries) => {
+                            f.remote_path_dropdown.cached_dir =
+                                Some((query_dir.clone(), entries.clone()));
+                            let is_win = f.handle.host_os == OsKind::Windows;
+                            let trimmed = f.remote_path_input.trim().trim_end_matches(['/', '\\']);
+                            let browse_exact = !trimmed.is_empty()
+                                && trimmed == query_dir.trim_end_matches(['/', '\\'])
+                                && !f.remote_path_input.ends_with(['/', '\\']);
+                            if let Some(split) = split_path_for_completion(
+                                &f.remote_path_input,
+                                is_win,
+                                browse_exact,
+                            ) {
+                                f.remote_path_dropdown.update_from_entries(&split, &entries);
+                                should_run_tab = auto_tab;
+                            }
+                        }
+                        Err(_) => {
+                            f.remote_path_dropdown.suggestions.clear();
+                            f.remote_path_dropdown.highlighted = None;
+                        }
+                    }
+                }
+                if should_run_tab {
+                    return self.handle_files_path_tab(window_id, PathBarSide::Remote);
+                }
+                Task::none()
+            }
             Message::FilesRemoteLoaded {
                 window_id,
                 path,
                 result,
             } => {
+                let mut focus_end_id: Option<widget::Id> = None;
                 if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                    let keep_dropdown = f.keep_remote_dropdown_on_load;
+                    f.keep_remote_dropdown_on_load = false;
                     match result {
                         Ok(entries) => {
-                            f.remote_path_input = path.clone();
-                            f.remote_dir = path;
-                            f.remote_entries = entries;
+                            f.remote_path_dropdown.cached_dir =
+                                Some((path.clone(), entries.clone()));
+                            f.remote_dir = path.clone();
+                            f.remote_entries = entries.clone();
                             f.selected_remote.clear();
                             f.remote_error = None;
+                            if keep_dropdown {
+                                let sep = if f.handle.host_os == OsKind::Windows
+                                    || path.contains('\\')
+                                {
+                                    '\\'
+                                } else {
+                                    '/'
+                                };
+                                f.remote_path_input = append_trailing_sep(&path, sep);
+                                if let Some(split) = split_path_for_completion(
+                                    &f.remote_path_input,
+                                    f.handle.host_os == OsKind::Windows,
+                                    false,
+                                ) {
+                                    f.remote_path_dropdown.open = true;
+                                    f.remote_path_dropdown.update_from_entries(&split, &entries);
+                                    if f.remote_path_dropdown.suggestions.is_empty() {
+                                        f.remote_path_dropdown.close();
+                                    }
+                                }
+                                focus_end_id = Some(f.remote_path_input_id.clone());
+                            } else {
+                                f.remote_path_input = path;
+                                f.remote_path_dropdown.close();
+                            }
                         }
                         Err(e) => {
+                            f.remote_path_dropdown.close();
                             f.remote_error = Some(e);
                         }
                     }
+                }
+                if let Some(id) = focus_end_id {
+                    return Task::batch([
+                        widget::operation::focus(id.clone()),
+                        widget::operation::move_cursor_to_end(id),
+                    ]);
                 }
                 Task::none()
             }
@@ -5357,6 +5720,197 @@ impl EntangleApp {
         )
     }
 
+    fn refresh_remote_path_dropdown(
+        &mut self,
+        window_id: window::Id,
+        browse_children_if_exact: bool,
+        auto_tab: bool,
+    ) -> Task<Message> {
+        let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) else {
+            return Task::none();
+        };
+        let is_win = f.handle.host_os == OsKind::Windows;
+        let Some(split) = split_path_for_completion(
+            &f.remote_path_input,
+            is_win,
+            browse_children_if_exact,
+        ) else {
+            f.remote_path_dropdown.close();
+            return Task::none();
+        };
+
+        // Fast path 1: current remote_dir already loaded
+        if !f.remote_dir.is_empty() && same_dir_key(&f.remote_dir, &split.query_dir, is_win) {
+            f.remote_path_dropdown.open = true;
+            let entries = f.remote_entries.clone();
+            f.remote_path_dropdown.update_from_entries(&split, &entries);
+            return Task::none();
+        }
+
+        // Fast path 2: cached parent directory matches
+        if let Some((cached_dir, cached_entries)) = f.remote_path_dropdown.cached_dir.clone()
+            && same_dir_key(&cached_dir, &split.query_dir, is_win)
+        {
+            f.remote_path_dropdown.open = true;
+            f.remote_path_dropdown
+                .update_from_entries(&split, &cached_entries);
+            return Task::none();
+        }
+
+        // Async remote ListDir lookup
+        f.remote_path_dropdown.open = true;
+        f.remote_path_dropdown.loading = true;
+        f.remote_path_dropdown.query_dir = split.query_dir.clone();
+        f.remote_path_dropdown.display_parent = split.display_parent.clone();
+        f.remote_path_dropdown.prefix = split.prefix.clone();
+        f.remote_path_dropdown.sep = split.sep;
+        f.remote_path_dropdown.suggestions.clear();
+        f.remote_path_dropdown.highlighted = None;
+        f.remote_path_dropdown.keyboard_selected = false;
+        f.remote_path_dropdown.request_seq =
+            f.remote_path_dropdown.request_seq.wrapping_add(1).max(1);
+
+        let request_seq = f.remote_path_dropdown.request_seq;
+        let query_dir = split.query_dir;
+        let target = query_dir.clone();
+        let handle = f.handle.clone();
+        Task::perform(
+            async move {
+                match handle
+                    .file_control(FileControlRequest::ListDir { path: target })
+                    .await
+                {
+                    Ok(FileControlResponse::DirEntries { entries, .. }) => Ok(entries),
+                    Ok(FileControlResponse::Error(e)) => Err(e),
+                    Ok(_) => Err("远端返回了意外的目录响应".into()),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            move |result| Message::FilesRemoteCompletionLoaded {
+                window_id,
+                request_seq,
+                query_dir,
+                result,
+                auto_tab,
+            },
+        )
+    }
+
+    fn handle_files_path_tab(&mut self, window_id: window::Id, side: PathBarSide) -> Task<Message> {
+        match side {
+            PathBarSide::Local => {
+                let focus_id =
+                    if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                        f.remote_path_dropdown.close();
+                        if !f.local_path_dropdown.open {
+                            let exact_dir = expand_local_path(f.local_path_input.trim()).is_dir();
+                            refresh_local_path_dropdown(f, exact_dir);
+                        }
+                        let outcome = compute_tab_completion(
+                            &f.local_path_dropdown.suggestions,
+                            &f.local_path_dropdown.display_parent,
+                            &f.local_path_dropdown.prefix,
+                            f.local_path_dropdown.highlighted,
+                            f.local_path_dropdown.keyboard_selected,
+                        );
+                        match outcome {
+                            TabCompletionOutcome::CompletedDir { input_path, .. }
+                            | TabCompletionOutcome::ExtendedPrefix { input_path } => {
+                                f.local_path_input = input_path;
+                                refresh_local_path_dropdown(f, false);
+                            }
+                            TabCompletionOutcome::NoMatch => {}
+                        }
+                        Some(f.local_path_input_id.clone())
+                    } else {
+                        None
+                    };
+                if let Some(id) = focus_id {
+                    return Task::batch([
+                        widget::operation::focus(id.clone()),
+                        widget::operation::move_cursor_to_end(id),
+                    ]);
+                }
+                Task::none()
+            }
+            PathBarSide::Remote => {
+                let (needs_fetch, browse_exact, focus_id) =
+                    if let Some(WindowKind::Files(f)) = self.windows.get_mut(&window_id) {
+                        f.local_path_dropdown.close();
+                        let is_win = f.handle.host_os == OsKind::Windows;
+                        let trimmed = f.remote_path_input.trim().trim_end_matches(['/', '\\']);
+                        let cur_dir = f.remote_dir.trim_end_matches(['/', '\\']);
+                        let exact = !f.remote_path_dropdown.open
+                            && !trimmed.is_empty()
+                            && trimmed == cur_dir;
+                        let split = split_path_for_completion(&f.remote_path_input, is_win, exact);
+                        let ready = split.as_ref().is_some_and(|sp| {
+                            !f.remote_path_dropdown.loading
+                                && f.remote_path_dropdown.open
+                                && same_dir_key(
+                                    &f.remote_path_dropdown.query_dir,
+                                    &sp.query_dir,
+                                    is_win,
+                                )
+                        });
+                        (!ready, exact, Some(f.remote_path_input_id.clone()))
+                    } else {
+                        return Task::none();
+                    };
+
+                if needs_fetch {
+                    let fetch = self.refresh_remote_path_dropdown(window_id, browse_exact, true);
+                    let still_loading = matches!(
+                        self.windows.get(&window_id),
+                        Some(WindowKind::Files(f)) if f.remote_path_dropdown.loading
+                    );
+                    if still_loading {
+                        if let Some(id) = focus_id {
+                            return Task::batch([
+                                fetch,
+                                widget::operation::focus(id.clone()),
+                                widget::operation::move_cursor_to_end(id),
+                            ]);
+                        }
+                        return fetch;
+                    }
+                }
+
+                let updated_input = if let Some(WindowKind::Files(f)) =
+                    self.windows.get_mut(&window_id)
+                {
+                    let outcome = compute_tab_completion(
+                        &f.remote_path_dropdown.suggestions,
+                        &f.remote_path_dropdown.display_parent,
+                        &f.remote_path_dropdown.prefix,
+                        f.remote_path_dropdown.highlighted,
+                        f.remote_path_dropdown.keyboard_selected,
+                    );
+                    match outcome {
+                        TabCompletionOutcome::CompletedDir { input_path, .. }
+                        | TabCompletionOutcome::ExtendedPrefix { input_path } => {
+                            f.remote_path_input = input_path;
+                            true
+                        }
+                        TabCompletionOutcome::NoMatch => false,
+                    }
+                } else {
+                    false
+                };
+
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+                if updated_input {
+                    tasks.push(self.refresh_remote_path_dropdown(window_id, false, false));
+                }
+                if let Some(id) = focus_id {
+                    tasks.push(widget::operation::focus(id.clone()));
+                    tasks.push(widget::operation::move_cursor_to_end(id));
+                }
+                Task::batch(tasks)
+            }
+        }
+    }
+
     fn apply_transfer_progress(&mut self, win_id: window::Id, prog: TransferProgress) {
         if let Some(WindowKind::Files(f)) = self.windows.get_mut(&win_id) {
             if let Some(existing) = f
@@ -5781,6 +6335,75 @@ fn parent_remote_path(dir: &str) -> Option<String> {
         return Some(parent.to_string());
     }
     None
+}
+
+fn same_dir_key(a: &str, b: &str, case_insensitive: bool) -> bool {
+    let norm = |s: &str| {
+        let t = s.trim();
+        if t == "/" || t == "\\" {
+            t.to_string()
+        } else {
+            let stripped = t.trim_end_matches(['/', '\\']);
+            if stripped.ends_with(':') {
+                format!("{stripped}\\")
+            } else {
+                stripped.to_string()
+            }
+        }
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    if case_insensitive {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
+    }
+}
+
+fn refresh_local_path_dropdown(f: &mut FilesWindowState, browse_children_if_exact: bool) {
+    let Some(split) =
+        split_path_for_completion(&f.local_path_input, cfg!(windows), browse_children_if_exact)
+    else {
+        f.local_path_dropdown.close();
+        return;
+    };
+
+    let target = expand_local_path(&split.query_dir);
+    let target_str = target.to_string_lossy().into_owned();
+
+    let entries = if same_dir_key(
+        &f.local_dir.to_string_lossy(),
+        &target_str,
+        cfg!(windows),
+    ) {
+        Some(f.local_entries.clone())
+    } else if let Some((cached_dir, cached_entries)) = &f.local_path_dropdown.cached_dir
+        && same_dir_key(cached_dir, &target_str, cfg!(windows))
+    {
+        Some(cached_entries.clone())
+    } else {
+        match list_dir(&target) {
+            Ok(list) => {
+                f.local_path_dropdown.cached_dir = Some((target_str, list.clone()));
+                Some(list)
+            }
+            Err(_) => None,
+        }
+    };
+
+    f.local_path_dropdown.open = true;
+    if let Some(entries) = entries {
+        f.local_path_dropdown.update_from_entries(&split, &entries);
+    } else {
+        f.local_path_dropdown.query_dir = split.query_dir;
+        f.local_path_dropdown.display_parent = split.display_parent;
+        f.local_path_dropdown.prefix = split.prefix;
+        f.local_path_dropdown.sep = split.sep;
+        f.local_path_dropdown.loading = false;
+        f.local_path_dropdown.suggestions.clear();
+        f.local_path_dropdown.highlighted = None;
+        f.local_path_dropdown.keyboard_selected = false;
+    }
 }
 
 fn expand_local_path(raw: &str) -> PathBuf {

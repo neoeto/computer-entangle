@@ -243,6 +243,29 @@ pub enum Message {
     FilesRemotePathSubmit(window::Id),
     FilesRemoteUp(window::Id),
     FilesRemoteRefresh(window::Id),
+    FilesTogglePathDropdown {
+        window_id: window::Id,
+        is_remote: bool,
+    },
+    FilesClosePathDropdown(window::Id),
+    FilesSelectPathSuggestion {
+        window_id: window::Id,
+        is_remote: bool,
+        nav_path: String,
+        input_path: String,
+    },
+    FilesPathFocusProbed {
+        window_id: window::Id,
+        is_remote: bool,
+        focused: bool,
+    },
+    FilesRemoteCompletionLoaded {
+        window_id: window::Id,
+        request_seq: u64,
+        query_dir: String,
+        result: Result<Vec<FileEntry>, String>,
+        auto_tab: bool,
+    },
     FilesRemoteLoaded {
         window_id: window::Id,
         path: String,

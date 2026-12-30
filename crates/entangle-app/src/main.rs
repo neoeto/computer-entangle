@@ -6,6 +6,7 @@ mod autostart;
 mod keymap;
 mod message;
 mod native_gestures;
+mod path_complete;
 mod renderer;
 mod terminal_keys;
 mod tray;

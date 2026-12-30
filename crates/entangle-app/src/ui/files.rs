@@ -6,12 +6,13 @@ use iced::widget::text::{Shaping, Wrapping};
 use iced::widget::tooltip::Position;
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, mouse_area, progress_bar, row, rule,
-    scrollable, text, text_input, tooltip,
+    scrollable, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, mouse, window};
+use iced::{Alignment, Color, Element, Length, Padding, mouse, window};
 
 use crate::app::{FileActionDialog, FilesWindowState};
 use crate::message::Message;
+use crate::path_complete::PathDropdownState;
 use crate::ui::icons;
 use crate::ui::theme::{self, UiPalette};
 
@@ -389,14 +390,46 @@ fn view_local_pane<'a>(
         }
     }
 
+    let local_dd_open = state.local_path_dropdown.open;
     let path_bar = row![
-        text_input("输入本地路径后按回车跳转 (支持 ~/)", &state.local_path_input)
+        text_input("输入本地路径 (Tab 补全 · 支持 ~/)", &state.local_path_input)
+            .id(state.local_path_input_id.clone())
             .on_input(move |v| Message::FilesLocalPathInputChanged(window_id, v))
             .on_submit(Message::FilesLocalPathSubmit(window_id))
             .size(12)
             .padding([6, 10])
             .style(theme::text_input_style)
             .width(Length::Fill),
+        tooltip(
+            button(icons::icon(
+                if local_dd_open {
+                    icons::CHEVRON_UP
+                } else {
+                    icons::CHEVRON_DOWN
+                },
+                13.0,
+                if local_dd_open {
+                    p.accent_sky
+                } else {
+                    p.text_secondary
+                },
+            ))
+            .padding([6, 8])
+            .style(theme::toolbar_button(local_dd_open))
+            .on_press(Message::FilesTogglePathDropdown {
+                window_id,
+                is_remote: false,
+            }),
+            container(
+                text("展开/收起下一级文件夹列表（输入时也可按 Tab 自动补全）")
+                    .size(11.5)
+                    .color(p.text_primary),
+            )
+            .padding([5, 9])
+            .style(theme::tooltip_container),
+            Position::Bottom,
+        )
+        .gap(6),
         button(
             text("前往")
                 .size(11.5)
@@ -410,7 +443,50 @@ fn view_local_pane<'a>(
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let mut content = column![
+    let mut below_col = column![action_bar].spacing(8).height(Length::Fill);
+
+    if let Some(dialog) = &state.dialog
+        && !dialog.is_remote()
+    {
+        below_col = below_col.push(view_inline_dialog(window_id, dialog, p));
+    }
+
+    below_col = below_col
+        .push(table_header(
+            all_selected,
+            Message::FilesToggleSelectAllLocal(window_id),
+            p,
+        ))
+        .push(rule::horizontal(1).style(theme::rule_style))
+        .push(
+            scrollable(list)
+                .direction(theme::slim_scrollbar())
+                .style(theme::scrollable_style)
+                .height(Length::Fill),
+        );
+
+    let below_area: Element<'a, Message> = if local_dd_open {
+        let backdrop = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::FilesClosePathDropdown(window_id))
+        .on_right_press(Message::FilesClosePathDropdown(window_id))
+        .interaction(mouse::Interaction::Idle);
+        stack![
+            below_col,
+            backdrop,
+            view_path_dropdown(window_id, false, &state.local_path_dropdown, p),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        below_col.into()
+    };
+
+    let content = column![
         row![
             icons::icon(icons::HARD_DRIVE, 16.0, p.accent_sky),
             text("本地文件")
@@ -459,29 +535,9 @@ fn view_local_pane<'a>(
             .style(theme::scrollable_style)
             .width(Length::Fill),
         path_bar,
-        action_bar,
+        below_area,
     ]
     .spacing(8);
-
-    if let Some(dialog) = &state.dialog
-        && !dialog.is_remote()
-    {
-        content = content.push(view_inline_dialog(window_id, dialog, p));
-    }
-
-    content = content
-        .push(table_header(
-            all_selected,
-            Message::FilesToggleSelectAllLocal(window_id),
-            p,
-        ))
-        .push(rule::horizontal(1).style(theme::rule_style))
-        .push(
-            scrollable(list)
-                .direction(theme::slim_scrollbar())
-                .style(theme::scrollable_style)
-                .height(Length::Fill),
-        );
 
     container(content)
         .padding(14)
@@ -713,16 +769,48 @@ fn view_remote_pane<'a>(
     let remote_placeholder = if state.remote_dir.is_empty() {
         "正在读取远端目录..."
     } else {
-        "输入远端路径后按回车跳转 (支持 ~/)"
+        "输入远端路径 (Tab 补全 · 支持 ~/)"
     };
+    let remote_dd_open = state.remote_path_dropdown.open;
     let path_bar = row![
         text_input(remote_placeholder, &state.remote_path_input)
+            .id(state.remote_path_input_id.clone())
             .on_input(move |v| Message::FilesRemotePathInputChanged(window_id, v))
             .on_submit(Message::FilesRemotePathSubmit(window_id))
             .size(12)
             .padding([6, 10])
             .style(theme::text_input_style)
             .width(Length::Fill),
+        tooltip(
+            button(icons::icon(
+                if remote_dd_open {
+                    icons::CHEVRON_UP
+                } else {
+                    icons::CHEVRON_DOWN
+                },
+                13.0,
+                if remote_dd_open {
+                    p.accent_cyan
+                } else {
+                    p.text_secondary
+                },
+            ))
+            .padding([6, 8])
+            .style(theme::toolbar_button(remote_dd_open))
+            .on_press(Message::FilesTogglePathDropdown {
+                window_id,
+                is_remote: true,
+            }),
+            container(
+                text("展开/收起远端下一级文件夹列表（输入时也可按 Tab 自动补全）")
+                    .size(11.5)
+                    .color(p.text_primary),
+            )
+            .padding([5, 9])
+            .style(theme::tooltip_container),
+            Position::Bottom,
+        )
+        .gap(6),
         button(
             text("前往")
                 .size(11.5)
@@ -736,7 +824,50 @@ fn view_remote_pane<'a>(
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let mut content = column![
+    let mut below_col = column![action_bar].spacing(8).height(Length::Fill);
+
+    if let Some(dialog) = &state.dialog
+        && dialog.is_remote()
+    {
+        below_col = below_col.push(view_inline_dialog(window_id, dialog, p));
+    }
+
+    below_col = below_col
+        .push(table_header(
+            all_selected,
+            Message::FilesToggleSelectAllRemote(window_id),
+            p,
+        ))
+        .push(rule::horizontal(1).style(theme::rule_style))
+        .push(
+            scrollable(list)
+                .direction(theme::slim_scrollbar())
+                .style(theme::scrollable_style)
+                .height(Length::Fill),
+        );
+
+    let below_area: Element<'a, Message> = if remote_dd_open {
+        let backdrop = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::FilesClosePathDropdown(window_id))
+        .on_right_press(Message::FilesClosePathDropdown(window_id))
+        .interaction(mouse::Interaction::Idle);
+        stack![
+            below_col,
+            backdrop,
+            view_path_dropdown(window_id, true, &state.remote_path_dropdown, p),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        below_col.into()
+    };
+
+    let content = column![
         row![
             icons::icon(icons::GLOBE, 16.0, p.accent_cyan),
             container(
@@ -789,35 +920,156 @@ fn view_remote_pane<'a>(
             .style(theme::scrollable_style)
             .width(Length::Fill),
         path_bar,
-        action_bar,
+        below_area,
     ]
     .spacing(8);
-
-    if let Some(dialog) = &state.dialog
-        && dialog.is_remote()
-    {
-        content = content.push(view_inline_dialog(window_id, dialog, p));
-    }
-
-    content = content
-        .push(table_header(
-            all_selected,
-            Message::FilesToggleSelectAllRemote(window_id),
-            p,
-        ))
-        .push(rule::horizontal(1).style(theme::rule_style))
-        .push(
-            scrollable(list)
-                .direction(theme::slim_scrollbar())
-                .style(theme::scrollable_style)
-                .height(Length::Fill),
-        );
 
     container(content)
         .padding(14)
         .width(Length::FillPortion(1))
         .height(Length::Fill)
         .style(theme::card_container)
+        .into()
+}
+
+/// Floating subdirectory autocomplete dropdown anchored directly below the address bar.
+fn view_path_dropdown<'a>(
+    window_id: window::Id,
+    is_remote: bool,
+    dropdown: &'a PathDropdownState,
+    p: &'static UiPalette,
+) -> Element<'a, Message> {
+    let body: Element<'a, Message> = if dropdown.loading {
+        container(
+            text("正在读取远端下级文件夹...")
+                .size(11.5)
+                .color(p.text_secondary),
+        )
+        .width(Length::Fill)
+        .padding([14, 10])
+        .center_x(Length::Fill)
+        .into()
+    } else if dropdown.suggestions.is_empty() {
+        container(
+            text("无匹配的下一级文件夹")
+                .size(11.5)
+                .color(p.text_muted),
+        )
+        .width(Length::Fill)
+        .padding([14, 10])
+        .center_x(Length::Fill)
+        .into()
+    } else {
+        let mut items = Column::new().spacing(2).width(Length::Fill);
+        for (idx, item) in dropdown.suggestions.iter().enumerate() {
+            let is_highlighted = dropdown.highlighted == Some(idx);
+            let nav_path = item.nav_path.clone();
+            let input_path = item.input_path.clone();
+
+            let mut row_content = row![
+                icons::icon(icons::FOLDER, 14.0, p.accent_amber),
+                container(
+                    text(&item.name)
+                        .size(12)
+                        .font(if is_highlighted {
+                            theme::FONT_SEMIBOLD
+                        } else {
+                            theme::FONT_MEDIUM
+                        })
+                        .color(p.text_primary)
+                        .wrapping(Wrapping::None)
+                        .shaping(Shaping::Advanced),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center);
+
+            if is_highlighted {
+                row_content = row_content.push(
+                    text(if dropdown.keyboard_selected {
+                        "Tab / Enter"
+                    } else {
+                        "Tab"
+                    })
+                    .size(10)
+                    .font(theme::FONT_MONO)
+                    .color(p.text_muted)
+                    .wrapping(Wrapping::None),
+                );
+            }
+
+            items = items.push(
+                button(row_content)
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(move |t, s| {
+                        if is_highlighted {
+                            theme::toolbar_button(true)(t, s)
+                        } else {
+                            theme::ghost_button(t, s)
+                        }
+                    })
+                    .on_press(Message::FilesSelectPathSuggestion {
+                        window_id,
+                        is_remote,
+                        nav_path,
+                        input_path,
+                    }),
+            );
+        }
+
+        scrollable(items)
+            .direction(theme::slim_scrollbar())
+            .style(theme::scrollable_style)
+            .height(Length::Shrink)
+            .into()
+    };
+
+    let footer = row![
+        text("Tab 补全 · ↑↓ 选择 · 点击直达 · Esc 关闭")
+            .size(10)
+            .color(p.text_muted)
+            .wrapping(Wrapping::None),
+        Space::new().width(Length::Fill),
+        text(format!("{} 项", dropdown.suggestions.len()))
+            .size(10)
+            .font(theme::FONT_MONO)
+            .color(p.text_muted)
+            .wrapping(Wrapping::None),
+    ]
+    .align_y(Alignment::Center);
+
+    let card = container(
+        column![
+            container(body).max_height(216.0).width(Length::Fill),
+            rule::horizontal(1).style(theme::rule_style),
+            footer,
+        ]
+        .spacing(6),
+    )
+    .width(Length::Fill)
+    .padding([6, 8])
+    .style(theme::toolbar_popover_container);
+
+    // Swallow clicks inside the dropdown body so clicking padding/scrollbar never dismisses it
+    let guarded = mouse_area(card)
+        .on_press(Message::NoOp)
+        .on_right_press(Message::NoOp)
+        .interaction(mouse::Interaction::Idle);
+
+    container(guarded)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 48.0,
+            bottom: 8.0,
+            left: 0.0,
+        })
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Start)
         .into()
 }
 
