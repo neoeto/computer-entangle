@@ -10,6 +10,7 @@ pub mod auth_guard;
 pub mod client;
 pub mod host;
 pub mod lan_web;
+pub mod linux_wayland;
 pub mod permissions;
 pub mod system_broker;
 #[cfg(target_os = "macos")]

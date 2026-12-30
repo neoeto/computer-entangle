@@ -495,7 +495,184 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::HashMap;
+
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::{self, ConnectionExt as _};
+    use x11rb::rust_connection::RustConnection;
+
+    use super::{DisplayModeCandidate, select_best_display_mode};
+    use crate::MediaError;
+    use crate::capture::linux_x11::{has_x11_display_env, is_wayland_session, randr_refresh_hz};
+
+    struct SavedCrtcMode {
+        crtc: randr::Crtc,
+        x: i16,
+        y: i16,
+        mode: randr::Mode,
+        rotation: randr::Rotation,
+        outputs: Vec<randr::Output>,
+    }
+
+    pub struct PlatformDisplayModeManager {
+        originals: HashMap<u32, SavedCrtcMode>,
+    }
+
+    impl PlatformDisplayModeManager {
+        pub fn new() -> Self {
+            Self {
+                originals: HashMap::new(),
+            }
+        }
+
+        pub fn match_viewport(
+            &mut self,
+            display_id: u32,
+            target_w: u32,
+            target_h: u32,
+            scale_factor: f32,
+        ) -> Result<bool, MediaError> {
+            if is_wayland_session() || !has_x11_display_env() {
+                return Ok(false);
+            }
+            let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+                return Ok(false);
+            };
+            let root = conn.setup().roots[screen_num].root;
+            let Some(resources) = conn
+                .randr_get_screen_resources_current(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                return Ok(false);
+            };
+
+            let target_output: randr::Output = display_id;
+            let Some(out_info) = conn
+                .randr_get_output_info(target_output, resources.config_timestamp)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                return Ok(false);
+            };
+            if out_info.crtc == 0 {
+                return Ok(false);
+            }
+            let Some(crtc_info) = conn
+                .randr_get_crtc_info(out_info.crtc, resources.config_timestamp)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                return Ok(false);
+            };
+
+            let mut candidates = Vec::new();
+            let mut mode_ids = Vec::new();
+            for &mode_id in &out_info.modes {
+                if let Some(m) = resources.modes.iter().find(|m| m.id == mode_id) {
+                    let idx = candidates.len();
+                    candidates.push(DisplayModeCandidate {
+                        index: idx,
+                        pixel_width: u32::from(m.width),
+                        pixel_height: u32::from(m.height),
+                        logical_width: u32::from(m.width),
+                        logical_height: u32::from(m.height),
+                        refresh_hz: randr_refresh_hz(
+                            m.dot_clock,
+                            m.htotal,
+                            m.vtotal,
+                            u32::from(m.mode_flags),
+                        ),
+                    });
+                    mode_ids.push(mode_id);
+                }
+            }
+
+            let Some(best_idx) =
+                select_best_display_mode(&candidates, target_w, target_h, scale_factor)
+            else {
+                return Ok(false);
+            };
+            let best_mode = mode_ids[best_idx];
+            if best_mode == crtc_info.mode {
+                return Ok(false);
+            }
+
+            self.originals.entry(display_id).or_insert(SavedCrtcMode {
+                crtc: out_info.crtc,
+                x: crtc_info.x,
+                y: crtc_info.y,
+                mode: crtc_info.mode,
+                rotation: crtc_info.rotation,
+                outputs: crtc_info.outputs.clone(),
+            });
+
+            let reply = conn
+                .randr_set_crtc_config(
+                    out_info.crtc,
+                    x11rb::CURRENT_TIME,
+                    resources.config_timestamp,
+                    crtc_info.x,
+                    crtc_info.y,
+                    best_mode,
+                    crtc_info.rotation,
+                    &crtc_info.outputs,
+                )
+                .map_err(|e| MediaError::Capture(format!("XRandR mode switch failed: {e}")))?
+                .reply()
+                .map_err(|e| MediaError::Capture(format!("XRandR mode switch reply failed: {e}")))?;
+
+            let _ = conn.flush();
+            if reply.status == randr::SetConfig::SUCCESS {
+                tracing::info!(
+                    display_id,
+                    target_w,
+                    target_h,
+                    "switched Linux X11 display mode via XRandR"
+                );
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        pub fn restore_all(&mut self) {
+            if self.originals.is_empty() {
+                return;
+            }
+            let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+                self.originals.clear();
+                return;
+            };
+            let root = conn.setup().roots[screen_num].root;
+            let config_ts = conn
+                .randr_get_screen_resources_current(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.config_timestamp)
+                .unwrap_or(x11rb::CURRENT_TIME);
+
+            for (display_id, orig) in self.originals.drain() {
+                let _ = conn.randr_set_crtc_config(
+                    orig.crtc,
+                    x11rb::CURRENT_TIME,
+                    config_ts,
+                    orig.x,
+                    orig.y,
+                    orig.mode,
+                    orig.rotation,
+                    &orig.outputs,
+                );
+                tracing::info!("restored Linux X11 display {display_id} original XRandR mode");
+            }
+            let _ = conn.flush();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use crate::MediaError;
 

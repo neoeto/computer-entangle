@@ -20,9 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use entangle_identity::{AuditEventKind, DeviceId, generate_salt};
-use entangle_input::{
-    ClipboardBridge, NativeCursorTracker, NativeInputInjector, lock_host_screen,
-};
+use entangle_input::{ClipboardBridge, NativeCursorTracker, lock_host_screen};
 use entangle_media::{
     CaptureStream, EncodedPacket, NativeScreenCapturer, NextFrame, ScreenCapturer, VideoEncoder,
     VirtualDisplayGuard, codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims,
@@ -1267,7 +1265,7 @@ where
 
     // Native input injector (strictly gated by `effective_perms.allow_input`)
     let mut injector = if enable_native_input && effective_perms.allow_input {
-        NativeInputInjector::new(controller_os).ok()
+        crate::linux_wayland::create_host_input_injector(controller_os)
     } else {
         None
     };

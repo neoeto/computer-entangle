@@ -2,7 +2,7 @@ use enigo::Key;
 use entangle_proto::{CanonicalKey, DisplayInfo, KeyMapMode, OsKind};
 
 /// Translate a canonical key according to controller/host OS and user's `KeyMapMode`.
-/// In `SmartCrossOs` mode between macOS and Windows, swaps Meta (Cmd) <-> Control
+/// In `SmartCrossOs` mode between macOS and Windows/Linux, swaps Meta (Cmd) <-> Control
 /// so natural copy/paste/undo/save shortcuts work seamlessly across platforms.
 pub fn translate_key(
     key: CanonicalKey,
@@ -13,11 +13,12 @@ pub fn translate_key(
     if mode != KeyMapMode::SmartCrossOs {
         return key;
     }
-    let cross_mac_win = matches!(
+    let cross_mac_non_mac = matches!(
         (controller_os, host_os),
-        (OsKind::MacOs, OsKind::Windows) | (OsKind::Windows, OsKind::MacOs)
+        (OsKind::MacOs, OsKind::Windows | OsKind::Linux)
+            | (OsKind::Windows | OsKind::Linux, OsKind::MacOs)
     );
-    if !cross_mac_win {
+    if !cross_mac_non_mac {
         return key;
     }
 
@@ -206,6 +207,34 @@ mod tests {
                 KeyMapMode::Raw
             ),
             CanonicalKey::MetaLeft
+        );
+        // macOS <-> Linux swaps Cmd and Ctrl; Windows <-> Linux keeps Ctrl as Ctrl
+        assert_eq!(
+            translate_key(
+                CanonicalKey::MetaLeft,
+                OsKind::MacOs,
+                OsKind::Linux,
+                KeyMapMode::SmartCrossOs
+            ),
+            CanonicalKey::ControlLeft
+        );
+        assert_eq!(
+            translate_key(
+                CanonicalKey::ControlLeft,
+                OsKind::Linux,
+                OsKind::MacOs,
+                KeyMapMode::SmartCrossOs
+            ),
+            CanonicalKey::MetaLeft
+        );
+        assert_eq!(
+            translate_key(
+                CanonicalKey::ControlLeft,
+                OsKind::Windows,
+                OsKind::Linux,
+                KeyMapMode::SmartCrossOs
+            ),
+            CanonicalKey::ControlLeft
         );
     }
 

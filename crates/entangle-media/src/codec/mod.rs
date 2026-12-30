@@ -3,6 +3,7 @@
 //! - Windows: Media Foundation MFT hardware H.264/H.265 (NVENC/QSV/AMF, with OpenH264 fallback)
 //! - Universal: Lossless 4:4:4 & RawRgba fallbacks
 
+pub mod linux_hw;
 pub mod lossless;
 #[cfg(target_os = "windows")]
 pub mod media_foundation;
@@ -127,7 +128,24 @@ pub fn create_video_encoder(
                     }
                 }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(target_os = "linux")]
+            {
+                match linux_hw::LinuxHwVideoEncoder::new(
+                    preferred,
+                    width,
+                    height,
+                    bitrate_kbps,
+                    fps,
+                ) {
+                    Ok(hw) => return Ok(Box::new(hw)),
+                    Err(e) => {
+                        tracing::info!(
+                            "Linux hardware encoder unavailable ({e}); falling back to OpenH264"
+                        );
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             let _ = (width, height);
 
             let sw = openh264_codec::OpenH264Encoder::new(bitrate_kbps, fps)?;
@@ -205,7 +223,24 @@ pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
             ]
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        if linux_hw::has_linux_hevc_hw_encoder() {
+            vec![
+                VideoCodecKind::H265,
+                VideoCodecKind::H264,
+                VideoCodecKind::LosslessRgba,
+                VideoCodecKind::RawRgba,
+            ]
+        } else {
+            vec![
+                VideoCodecKind::H264,
+                VideoCodecKind::LosslessRgba,
+                VideoCodecKind::RawRgba,
+            ]
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         vec![
             VideoCodecKind::H264,

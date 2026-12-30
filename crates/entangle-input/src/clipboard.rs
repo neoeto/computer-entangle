@@ -90,10 +90,225 @@ fn compute_local_file_list_signature(paths: &[PathBuf]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Parse freedesktop `text/uri-list` payload (`file://` URIs, percent-encoded) into local paths.
+pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|uri| {
+            let rest = uri
+                .strip_prefix("file://localhost")
+                .or_else(|| uri.strip_prefix("file://"))?;
+            let decoded = percent_decode_utf8(rest)?;
+            if decoded.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(decoded))
+            }
+        })
+        .collect()
+}
+
+/// Format local file paths into a standard freedesktop `text/uri-list` payload.
+pub fn format_uri_list_paths(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for path in paths {
+        let s = path.to_string_lossy();
+        out.push_str("file://");
+        for b in s.as_bytes() {
+            let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+            if keep {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+enum ClipboardBackend {
+    Arboard(Clipboard),
+    #[cfg(target_os = "linux")]
+    WaylandCli,
+}
+
+impl ClipboardBackend {
+    fn open() -> Result<Self, InputError> {
+        #[cfg(target_os = "linux")]
+        {
+            let is_wayland = std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false)
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            if is_wayland && wayland_cli_available() {
+                return Ok(Self::WaylandCli);
+            }
+        }
+        match Clipboard::new() {
+            Ok(cb) => Ok(Self::Arboard(cb)),
+            Err(e) => {
+                #[cfg(target_os = "linux")]
+                if wayland_cli_available() {
+                    return Ok(Self::WaylandCli);
+                }
+                Err(InputError::Clipboard(e.to_string()))
+            }
+        }
+    }
+
+    fn get_file_list(&mut self) -> Result<Vec<PathBuf>, InputError> {
+        match self {
+            Self::Arboard(cb) => cb
+                .get()
+                .file_list()
+                .map_err(|e| InputError::Clipboard(e.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::WaylandCli => {
+                let raw = wayland_paste("text/uri-list")?;
+                let text = String::from_utf8_lossy(&raw);
+                Ok(parse_uri_list_paths(&text))
+            }
+        }
+    }
+
+    fn get_text(&mut self) -> Result<String, InputError> {
+        match self {
+            Self::Arboard(cb) => cb
+                .get_text()
+                .map_err(|e| InputError::Clipboard(e.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::WaylandCli => {
+                let raw = wayland_paste("text/plain;charset=utf-8")
+                    .or_else(|_| wayland_paste("text/plain"))?;
+                String::from_utf8(raw).map_err(|e| InputError::Clipboard(e.to_string()))
+            }
+        }
+    }
+
+    fn get_image_png(&mut self) -> Result<Vec<u8>, InputError> {
+        match self {
+            Self::Arboard(cb) => {
+                let img = cb
+                    .get_image()
+                    .map_err(|e| InputError::Clipboard(e.to_string()))?;
+                encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
+            }
+            #[cfg(target_os = "linux")]
+            Self::WaylandCli => wayland_paste("image/png"),
+        }
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), InputError> {
+        match self {
+            Self::Arboard(cb) => cb
+                .set_text(text.to_string())
+                .map_err(|e| InputError::Clipboard(e.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::WaylandCli => wayland_copy("text/plain;charset=utf-8", text.as_bytes()),
+        }
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<(), InputError> {
+        match self {
+            Self::Arboard(cb) => {
+                let (w, h, rgba) = decode_png_to_rgba(png)?;
+                cb.set_image(ImageData {
+                    width: w as usize,
+                    height: h as usize,
+                    bytes: Cow::Owned(rgba),
+                })
+                .map_err(|e| InputError::Clipboard(e.to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            Self::WaylandCli => wayland_copy("image/png", png),
+        }
+    }
+
+    fn set_file_list(&mut self, paths: &[PathBuf]) -> Result<(), InputError> {
+        match self {
+            Self::Arboard(cb) => cb
+                .set()
+                .file_list(paths)
+                .map_err(|e| InputError::Clipboard(e.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::WaylandCli => {
+                let uri_list = format_uri_list_paths(paths);
+                wayland_copy("text/uri-list", uri_list.as_bytes())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_cli_available() -> bool {
+    std::process::Command::new("wl-paste")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+        && std::process::Command::new("wl-copy")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_paste(mime: &str) -> Result<Vec<u8>, InputError> {
+    let out = std::process::Command::new("wl-paste")
+        .args(["--no-newline", "--type", mime])
+        .output()
+        .map_err(|e| InputError::Clipboard(format!("wl-paste failed: {e}")))?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Ok(out.stdout)
+    } else {
+        Err(InputError::Clipboard(format!("wl-paste empty for {mime}")))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_copy(mime: &str, data: &[u8]) -> Result<(), InputError> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| InputError::Clipboard(format!("wl-copy spawn failed: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(data);
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
 /// Stateful deduplicating clipboard bridge (prevents A -> B -> A infinite echo loops)
-/// supporting text, PNG images, and cross-platform file lists (`NSPasteboard` / `CF_HDROP`).
+/// supporting text, PNG images, and cross-platform file lists (`NSPasteboard` / `CF_HDROP` / `text/uri-list`).
 pub struct ClipboardBridge {
-    clipboard: Clipboard,
+    backend: ClipboardBackend,
     last_seen_hash: Option<[u8; 32]>,
     last_local_file_sig: Option<[u8; 32]>,
     last_applied_file_paths: Option<Vec<PathBuf>>,
@@ -102,9 +317,9 @@ pub struct ClipboardBridge {
 
 impl ClipboardBridge {
     pub fn new() -> Result<Self, InputError> {
-        let clipboard = Clipboard::new().map_err(|e| InputError::Clipboard(e.to_string()))?;
+        let backend = ClipboardBackend::open()?;
         Ok(Self {
-            clipboard,
+            backend,
             last_seen_hash: None,
             last_local_file_sig: None,
             last_applied_file_paths: None,
@@ -133,7 +348,7 @@ impl ClipboardBridge {
     /// filename text on the pasteboard when copying files), then text, then PNG image.
     pub fn poll_local_update(&mut self) -> Option<LocalClipboardUpdate> {
         // 1. Check OS file list first (Finder / Explorer Cmd+C / Ctrl+C on files)
-        if let Ok(raw_paths) = self.clipboard.get().file_list() {
+        if let Ok(raw_paths) = self.backend.get_file_list() {
             let existing: Vec<PathBuf> = raw_paths
                 .into_iter()
                 .filter(|p| p.exists())
@@ -168,7 +383,7 @@ impl ClipboardBridge {
         self.last_applied_file_paths = None;
 
         // 2. Plain text
-        if let Ok(text) = self.clipboard.get_text()
+        if let Ok(text) = self.backend.get_text()
             && !text.is_empty()
         {
             let payload = ClipboardPayload::Text(text);
@@ -184,8 +399,7 @@ impl ClipboardBridge {
         }
 
         // 3. Image (PNG)
-        if let Ok(img) = self.clipboard.get_image()
-            && let Ok(png) = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
+        if let Ok(png) = self.backend.get_image_png()
             && png.len() <= MAX_CLIPBOARD_IMAGE_BYTES
         {
             let payload = ClipboardPayload::ImagePng(png);
@@ -214,21 +428,12 @@ impl ClipboardBridge {
         }
         match payload {
             ClipboardPayload::Text(text) => {
-                self.clipboard
-                    .set_text(text.clone())
-                    .map_err(|e| InputError::Clipboard(e.to_string()))?;
+                self.backend.set_text(text)?;
                 self.last_applied_file_paths = None;
                 self.last_local_file_sig = None;
             }
             ClipboardPayload::ImagePng(png) => {
-                let (w, h, rgba) = decode_png_to_rgba(png)?;
-                self.clipboard
-                    .set_image(ImageData {
-                        width: w as usize,
-                        height: h as usize,
-                        bytes: Cow::Owned(rgba),
-                    })
-                    .map_err(|e| InputError::Clipboard(e.to_string()))?;
+                self.backend.set_image_png(png)?;
                 self.last_applied_file_paths = None;
                 self.last_local_file_sig = None;
             }
@@ -261,10 +466,7 @@ impl ClipboardBridge {
                 "no staged clipboard files exist on disk".into(),
             ));
         }
-        self.clipboard
-            .set()
-            .file_list(&existing)
-            .map_err(|e| InputError::Clipboard(e.to_string()))?;
+        self.backend.set_file_list(&existing)?;
         let canon = canonicalize_paths(&existing);
         self.last_seen_hash = Some(content_hash);
         self.last_applied_file_paths = Some(canon);
@@ -365,5 +567,17 @@ mod tests {
         };
         assert_eq!(clipboard_hash(&offer_a), clipboard_hash(&offer_b));
         assert_ne!(clipboard_hash(&offer_a), clipboard_hash(&offer_c));
+    }
+
+    #[test]
+    fn linux_uri_list_roundtrips_spaces_and_unicode_paths() {
+        let paths = vec![
+            PathBuf::from("/home/alice/My Report.pdf"),
+            PathBuf::from("/tmp/测试文件.txt"),
+        ];
+        let formatted = format_uri_list_paths(&paths);
+        assert!(formatted.contains("file:///home/alice/My%20Report.pdf\r\n"));
+        let parsed = parse_uri_list_paths(&formatted);
+        assert_eq!(parsed, paths);
     }
 }

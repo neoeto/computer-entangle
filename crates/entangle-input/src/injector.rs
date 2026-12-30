@@ -10,6 +10,13 @@ use crate::InputError;
 use crate::gestures::GestureInjectorState;
 use crate::keymap::{map_normalized_to_display_coords, to_enigo_key, translate_key};
 
+/// Cross-platform host input injector abstraction (implemented by native X11/macOS/Windows
+/// `NativeInputInjector` and Linux Wayland Portal/EIS session injectors).
+pub trait InputInjector: Send {
+    fn inject(&mut self, event: &InputEvent, displays: &[DisplayInfo]) -> Result<(), InputError>;
+    fn release_all(&mut self);
+}
+
 /// Host-side input injector tracking pressed keys/buttons so nothing gets stuck on disconnect.
 pub struct NativeInputInjector {
     enigo: Enigo,
@@ -250,6 +257,16 @@ impl NativeInputInjector {
 impl Drop for NativeInputInjector {
     fn drop(&mut self) {
         self.release_all();
+    }
+}
+
+impl InputInjector for NativeInputInjector {
+    fn inject(&mut self, event: &InputEvent, displays: &[DisplayInfo]) -> Result<(), InputError> {
+        NativeInputInjector::inject(self, event, displays)
+    }
+
+    fn release_all(&mut self) {
+        NativeInputInjector::release_all(self)
     }
 }
 

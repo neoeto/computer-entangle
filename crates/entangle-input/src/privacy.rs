@@ -667,7 +667,205 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::{self, ConnectionExt as _};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+
+    use super::TripleEscDetector;
+
+    struct SavedCrtcGamma {
+        crtc: randr::Crtc,
+        red: Vec<u16>,
+        green: Vec<u16>,
+        blue: Vec<u16>,
+    }
+
+    pub struct PlatformPrivacyGuard {
+        saved_gammas: Vec<SavedCrtcGamma>,
+        stop_watcher: Option<Arc<AtomicBool>>,
+        watcher_thread: Option<JoinHandle<()>>,
+    }
+
+    impl PlatformPrivacyGuard {
+        pub fn new() -> Self {
+            Self {
+                saved_gammas: Vec::new(),
+                stop_watcher: None,
+                watcher_thread: None,
+            }
+        }
+
+        fn is_wayland_session() -> bool {
+            std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false)
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        }
+
+        pub fn apply(&mut self, blank_screen: bool, block_local_input: bool) -> Result<(), String> {
+            if !blank_screen && !block_local_input {
+                self.restore();
+                return Ok(());
+            }
+
+            if Self::is_wayland_session() {
+                return Err(
+                    "Wayland 桌面受协议安全模型限制，暂不支持第三方进程黑屏防窥或拦截本地键鼠"
+                        .into(),
+                );
+            }
+
+            if block_local_input {
+                tracing::info!(
+                    "Linux X11 privacy mode enables XRandR screen blanking; local physical input blocking is not enforced without elevated evdev grab"
+                );
+            }
+
+            if blank_screen && self.saved_gammas.is_empty() {
+                self.blank_x11_displays()?;
+                self.start_triple_esc_watcher();
+            } else if !blank_screen && !self.saved_gammas.is_empty() {
+                self.restore();
+            }
+            Ok(())
+        }
+
+        pub fn restore(&mut self) {
+            if let Some(flag) = self.stop_watcher.take() {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(handle) = self.watcher_thread.take() {
+                let _ = handle.join();
+            }
+            if !self.saved_gammas.is_empty() {
+                if let Ok((conn, _)) = RustConnection::connect(None) {
+                    for g in self.saved_gammas.drain(..) {
+                        let _ = conn.randr_set_crtc_gamma(g.crtc, &g.red, &g.green, &g.blue);
+                    }
+                    let _ = conn.flush();
+                } else {
+                    self.saved_gammas.clear();
+                }
+            }
+        }
+
+        fn blank_x11_displays(&mut self) -> Result<(), String> {
+            let (conn, screen_num) = RustConnection::connect(None)
+                .map_err(|e| format!("无法连接 X11 服务器以启用隐私防窥: {e}"))?;
+            let root = conn.setup().roots[screen_num].root;
+            let resources = conn
+                .randr_get_screen_resources_current(root)
+                .map_err(|e| format!("XRandR 查询失败: {e}"))?
+                .reply()
+                .map_err(|e| format!("XRandR 响应失败: {e}"))?;
+
+            let mut saved = Vec::new();
+            for &crtc in &resources.crtcs {
+                let Some(info) = conn
+                    .randr_get_crtc_info(crtc, resources.config_timestamp)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                else {
+                    continue;
+                };
+                if info.width == 0 || info.height == 0 || info.outputs.is_empty() {
+                    continue;
+                }
+                let Some(size_reply) = conn
+                    .randr_get_crtc_gamma_size(crtc)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                else {
+                    continue;
+                };
+                if size_reply.size == 0 {
+                    continue;
+                }
+                let Some(gamma) = conn
+                    .randr_get_crtc_gamma(crtc)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                else {
+                    continue;
+                };
+                let zeros = vec![0u16; gamma.red.len()];
+                if conn
+                    .randr_set_crtc_gamma(crtc, &zeros, &zeros, &zeros)
+                    .is_ok()
+                {
+                    saved.push(SavedCrtcGamma {
+                        crtc,
+                        red: gamma.red,
+                        green: gamma.green,
+                        blue: gamma.blue,
+                    });
+                }
+            }
+            let _ = conn.flush();
+            if saved.is_empty() {
+                return Err("当前 X11 显示输出不支持 XRandR Gamma 防窥黑屏".into());
+            }
+            self.saved_gammas = saved;
+            Ok(())
+        }
+
+        fn start_triple_esc_watcher(&mut self) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let snapshot: Vec<(randr::Crtc, Vec<u16>, Vec<u16>, Vec<u16>)> = self
+                .saved_gammas
+                .iter()
+                .map(|g| (g.crtc, g.red.clone(), g.green.clone(), g.blue.clone()))
+                .collect();
+
+            let handle = std::thread::Builder::new()
+                .name("entangle-x11-privacy-esc".into())
+                .spawn(move || {
+                    let Ok((conn, _)) = RustConnection::connect(None) else {
+                        return;
+                    };
+                    // Standard X11 keycode for Escape is 9 (evdev 1 + 8).
+                    const ESC_KEYCODE: usize = 9;
+                    let mut was_down = false;
+                    let mut det = TripleEscDetector::default();
+
+                    while !stop_bg.load(Ordering::Acquire) {
+                        if let Some(reply) = conn
+                            .query_keymap()
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                        {
+                            let is_down = (reply.keys[ESC_KEYCODE / 8] & (1 << (ESC_KEYCODE % 8))) != 0;
+                            if is_down && !was_down && det.record_esc() {
+                                for (crtc, r, g, b) in &snapshot {
+                                    let _ = conn.randr_set_crtc_gamma(*crtc, r, g, b);
+                                }
+                                let _ = conn.flush();
+                                stop_bg.store(true, Ordering::Release);
+                                break;
+                            }
+                            was_down = is_down;
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                })
+                .ok();
+
+            self.stop_watcher = Some(stop);
+            self.watcher_thread = handle;
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     pub struct PlatformPrivacyGuard;
 

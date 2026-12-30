@@ -74,15 +74,40 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
+    use std::process::Command;
+
     pub fn lock_screen() -> Result<(), String> {
-        let status = std::process::Command::new("loginctl")
-            .arg("lock-session")
-            .status()
-            .map_err(|e| format!("loginctl lock-session failed: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("loginctl lock-session exited with {status}"))
+        let mut errors = Vec::new();
+
+        // 1. systemd-logind (works across GNOME, KDE, Sway, XFCE on modern Linux distros)
+        match Command::new("loginctl").arg("lock-session").status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => errors.push(format!("loginctl exited with {status}")),
+            Err(e) => errors.push(format!("loginctl unavailable: {e}")),
         }
+
+        // 2. Freedesktop ScreenSaver D-Bus interface (works on KDE/GNOME/MATE/Cinnamon)
+        match Command::new("dbus-send")
+            .args([
+                "--type=method_call",
+                "--dest=org.freedesktop.ScreenSaver",
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver.Lock",
+            ])
+            .status()
+        {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => errors.push(format!("dbus-send ScreenSaver exited with {status}")),
+            Err(e) => errors.push(format!("dbus-send unavailable: {e}")),
+        }
+
+        // 3. Generic XDG screensaver utility fallback
+        match Command::new("xdg-screensaver").arg("lock").status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => errors.push(format!("xdg-screensaver exited with {status}")),
+            Err(e) => errors.push(format!("xdg-screensaver unavailable: {e}")),
+        }
+
+        Err(format!("Linux 锁屏失败: {}", errors.join("; ")))
     }
 }

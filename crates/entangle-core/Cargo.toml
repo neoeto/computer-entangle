@@ -41,3 +41,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false }
+pipewire = "0.10"
+libspa = "0.10"

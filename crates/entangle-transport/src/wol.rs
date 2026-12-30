@@ -307,7 +307,67 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Parse Linux `/sys/class/net` style directory to discover the primary physical NIC MAC address.
+/// Filters loopback and common virtual interfaces (`docker*`, `veth*`, `br-*`, `virbr*`, `tailscale*`,
+/// `wg*`, `tun*`, `tap*`), preferring interfaces whose `operstate` is `"up"`.
+#[cfg(any(target_os = "linux", test))]
+fn discover_linux_sysfs_mac(sysfs_net_root: &std::path::Path) -> Option<[u8; 6]> {
+    let entries = std::fs::read_dir(sysfs_net_root).ok()?;
+    let mut candidates: Vec<(bool, bool, String, [u8; 6])> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignored_linux_iface(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(raw_mac) = std::fs::read_to_string(dir.join("address")) else {
+            continue;
+        };
+        let Some(mac) = parse_mac_address(&raw_mac) else {
+            continue;
+        };
+        let is_up = std::fs::read_to_string(dir.join("operstate"))
+            .map(|s| s.trim().eq_ignore_ascii_case("up"))
+            .unwrap_or(false);
+        let is_physical = dir.join("device").exists();
+        candidates.push((is_up, is_physical, name, mac));
+    }
+
+    // Rank: UP first, then physical device, then deterministic interface name order.
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates.first().map(|c| c.3)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_ignored_linux_iface(name: &str) -> bool {
+    name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("veth")
+        || name.starts_with("br-")
+        || name.starts_with("virbr")
+        || name.starts_with("tailscale")
+        || name.starts_with("wg")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("podman")
+        || name.starts_with("cni")
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::path::Path;
+
+    pub fn primary_mac() -> Option<[u8; 6]> {
+        super::discover_linux_sysfs_mac(Path::new("/sys/class/net"))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     pub fn primary_mac() -> Option<[u8; 6]> {
         None
@@ -334,5 +394,34 @@ mod tests {
         for i in 0..16 {
             assert_eq!(&pkt[6 + i * 6..6 + (i + 1) * 6], &mac);
         }
+    }
+
+    #[test]
+    fn linux_sysfs_mac_discovery_prefers_up_physical_nic_over_virtual() {
+        let tmp = std::env::temp_dir().join(format!(
+            "entangle-wol-sysfs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("lo")).unwrap();
+        std::fs::write(tmp.join("lo/address"), "00:00:00:00:00:00\n").unwrap();
+        std::fs::write(tmp.join("lo/operstate"), "unknown\n").unwrap();
+
+        std::fs::create_dir_all(tmp.join("docker0")).unwrap();
+        std::fs::write(tmp.join("docker0/address"), "02:42:ac:11:00:01\n").unwrap();
+        std::fs::write(tmp.join("docker0/operstate"), "up\n").unwrap();
+
+        std::fs::create_dir_all(tmp.join("enp3s0/device")).unwrap();
+        std::fs::write(tmp.join("enp3s0/address"), "a4:bb:6d:12:34:56\n").unwrap();
+        std::fs::write(tmp.join("enp3s0/operstate"), "down\n").unwrap();
+
+        std::fs::create_dir_all(tmp.join("wlp4s0/device")).unwrap();
+        std::fs::write(tmp.join("wlp4s0/address"), "b8:27:eb:aa:bb:cc\n").unwrap();
+        std::fs::write(tmp.join("wlp4s0/operstate"), "up\n").unwrap();
+
+        let mac = discover_linux_sysfs_mac(&tmp).expect("must pick up physical NIC");
+        assert_eq!(mac, [0xB8, 0x27, 0xEB, 0xAA, 0xBB, 0xCC]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

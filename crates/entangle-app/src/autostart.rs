@@ -2,6 +2,7 @@
 //!
 //! - macOS: installs/removes `~/Library/LaunchAgents/io.entangle.computer-entangle.plist`
 //! - Windows: registers/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ComputerEntangle`
+//! - Linux: installs/removes `$XDG_CONFIG_HOME/autostart/computer-entangle.desktop`
 //! - Starts with `--minimized` so unattended hosts come online quietly in the menu bar / system tray.
 
 use std::path::Path;
@@ -17,6 +18,7 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
 }
 
 /// Build the macOS LaunchAgent XML plist content pointing to `exe_path` with `--minimized`.
+#[cfg(any(target_os = "macos", test))]
 pub fn build_macos_launch_agent_plist(exe_path: &Path) -> String {
     let escaped = xml_escape(&exe_path.to_string_lossy());
     format!(
@@ -43,6 +45,7 @@ pub fn build_macos_launch_agent_plist(exe_path: &Path) -> String {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -224,7 +227,73 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Build a freedesktop XDG autostart `.desktop` entry pointing to `exe_path` with `--minimized`.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_linux_desktop_entry(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+        .replace('%', "%%");
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.0\n\
+Name=Computer Entangle\n\
+Comment=Low-latency remote desktop host & controller\n\
+Exec=\"{escaped}\" --minimized\n\
+Terminal=false\n\
+StartupNotify=false\n\
+X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::build_linux_desktop_entry;
+
+    const DESKTOP_FILENAME: &str = "computer-entangle.desktop";
+
+    fn desktop_entry_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
+        Some(base.join("autostart").join(DESKTOP_FILENAME))
+    }
+
+    pub fn is_enabled() -> bool {
+        desktop_entry_path().is_some_and(|p| p.exists())
+    }
+
+    pub fn set_enabled(enabled: bool) -> Result<(), String> {
+        let path = desktop_entry_path().ok_or_else(|| "无法定位 XDG 配置目录".to_string())?;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建 XDG autostart 目录失败: {e}"))?;
+            }
+            let content = build_linux_desktop_entry(&exe);
+            fs::write(&path, content).map_err(|e| format!("写入开机自启 .desktop 失败: {e}"))?;
+        } else if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("移除开机自启 .desktop 失败: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     pub fn is_enabled() -> bool {
         false
@@ -246,5 +315,14 @@ mod tests {
         assert!(plist.contains("io.entangle.computer-entangle"));
         assert!(plist.contains("--minimized"));
         assert!(plist.contains("Computer Entangle &amp; Co.app"));
+    }
+
+    #[test]
+    fn generates_valid_escaped_linux_xdg_autostart_desktop_entry() {
+        let path = Path::new("/opt/Computer Entangle/entangle-app");
+        let entry = build_linux_desktop_entry(path);
+        assert!(entry.contains("[Desktop Entry]"));
+        assert!(entry.contains("Exec=\"/opt/Computer Entangle/entangle-app\" --minimized"));
+        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
     }
 }

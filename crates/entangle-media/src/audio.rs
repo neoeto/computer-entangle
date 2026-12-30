@@ -85,13 +85,26 @@ impl AudioDecoder {
 
 /// Live system-audio loopback capturer emitting encoded `AudioDatagram` packets.
 pub struct SystemAudioCapturer {
+    #[cfg(not(target_os = "linux"))]
     _stream: cpal::Stream,
+    #[cfg(target_os = "linux")]
+    _linux: crate::audio_linux::LinuxAudioLoopback,
 }
 
 impl SystemAudioCapturer {
-    /// Start capturing system audio loopback (WASAPI loopback on Windows, CoreAudio loopback on macOS)
-    /// and send Opus-encoded datagrams into `tx`.
+    /// Start capturing system audio loopback:
+    /// - Windows: WASAPI loopback via `cpal`
+    /// - macOS 14.2+: CoreAudio process tap via `cpal`
+    /// - Linux: PipeWire `STREAM_CAPTURE_SINK` with PulseAudio `@DEFAULT_MONITOR@` fallback
     pub fn start(tx: mpsc::Sender<AudioDatagram>) -> Result<Self, MediaError> {
+        #[cfg(target_os = "linux")]
+        {
+            let _linux = crate::audio_linux::LinuxAudioLoopback::start(tx)?;
+            return Ok(Self { _linux });
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
         #[cfg(target_os = "macos")]
         if !crate::macos_compat::supports_coreaudio_process_tap() {
             let (maj, min, patch) = crate::macos_compat::macos_product_version();
@@ -168,6 +181,7 @@ impl SystemAudioCapturer {
             .map_err(|e| MediaError::Audio(format!("loopback stream play failed: {e}")))?;
 
         Ok(Self { _stream: stream })
+        }
     }
 }
 

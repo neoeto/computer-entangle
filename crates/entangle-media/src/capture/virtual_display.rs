@@ -646,7 +646,146 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Build `Xvfb` command-line arguments for a managed headless Linux virtual display.
+pub fn build_xvfb_args(display_num: u32, width: u32, height: u32) -> Vec<String> {
+    let even_w = width.clamp(640, 4096) & !1;
+    let even_h = height.clamp(400, 2160) & !1;
+    vec![
+        format!(":{display_num}"),
+        "-screen".into(),
+        "0".into(),
+        format!("{even_w}x{even_h}x24"),
+        "-ac".into(),
+        "+extension".into(),
+        "RANDR".into(),
+        "+extension".into(),
+        "MIT-SHM".into(),
+        "+extension".into(),
+        "DAMAGE".into(),
+        "-nolisten".into(),
+        "tcp".into(),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        VirtualDisplayBackend, VirtualDisplayParams, VirtualDisplaySpec, build_xvfb_args,
+        compute_virtual_display_params,
+    };
+    use crate::MediaError;
+
+    fn xvfb_available() -> bool {
+        Command::new("Xvfb")
+            .arg("-help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    pub fn is_supported() -> bool {
+        !crate::capture::linux_x11::is_wayland_session() && xvfb_available()
+    }
+
+    fn pick_free_display_num() -> Option<u32> {
+        (90..=120).find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists())
+    }
+
+    pub struct PlatformVirtualDisplay {
+        child: Option<Child>,
+        display_num: u32,
+        previous_display: Option<String>,
+        params: VirtualDisplayParams,
+    }
+
+    impl PlatformVirtualDisplay {
+        pub fn create_default() -> Result<Self, MediaError> {
+            Self::create_with_spec(VirtualDisplaySpec::default())
+        }
+
+        pub fn create_with_spec(spec: VirtualDisplaySpec) -> Result<Self, MediaError> {
+            if !is_supported() {
+                return Err(MediaError::Capture(
+                    "Linux 虚拟显示器需要安装 Xvfb（且当前不在 Wayland 会话中）".into(),
+                ));
+            }
+            let params = compute_virtual_display_params(spec);
+            let display_num = pick_free_display_num()
+                .ok_or_else(|| MediaError::Capture("无可用 Xvfb 显示编号 (:90-:120)".into()))?;
+            let args = build_xvfb_args(display_num, params.pixel_width, params.pixel_height);
+
+            let child = Command::new("Xvfb")
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| MediaError::Capture(format!("启动 Xvfb 虚拟显示器失败: {e}")))?;
+
+            let sock = format!("/tmp/.X11-unix/X{display_num}");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !Path::new(&sock).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            let previous_display = std::env::var("DISPLAY").ok();
+            // SAFETY: Virtual display lifecycle is owned sequentially by HostService on Linux headless setups.
+            unsafe {
+                std::env::set_var("DISPLAY", format!(":{display_num}"));
+            }
+            tracing::info!(
+                display = format!(":{display_num}"),
+                width = params.pixel_width,
+                height = params.pixel_height,
+                "started Linux Xvfb headless virtual display"
+            );
+
+            Ok(Self {
+                child: Some(child),
+                display_num,
+                previous_display,
+                params,
+            })
+        }
+    }
+
+    impl VirtualDisplayBackend for PlatformVirtualDisplay {
+        fn display_id(&self) -> u32 {
+            1
+        }
+
+        fn params(&self) -> VirtualDisplayParams {
+            self.params
+        }
+
+        fn reconfigure(&mut self, _spec: VirtualDisplaySpec) -> Result<bool, MediaError> {
+            Ok(false)
+        }
+    }
+
+    impl Drop for PlatformVirtualDisplay {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            unsafe {
+                if let Some(prev) = &self.previous_display {
+                    std::env::set_var("DISPLAY", prev);
+                } else {
+                    std::env::remove_var("DISPLAY");
+                }
+            }
+            tracing::info!(display = format!(":{}", self.display_num), "stopped Linux Xvfb virtual display");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::{
         VirtualDisplayBackend, VirtualDisplayParams, VirtualDisplaySpec,
@@ -663,13 +802,13 @@ mod platform {
     impl PlatformVirtualDisplay {
         pub fn create_default() -> Result<Self, MediaError> {
             Err(MediaError::Capture(
-                "built-in virtual display is only supported on macOS".into(),
+                "built-in virtual display is only supported on macOS and Linux (Xvfb)".into(),
             ))
         }
 
         pub fn create_with_spec(_spec: VirtualDisplaySpec) -> Result<Self, MediaError> {
             Err(MediaError::Capture(
-                "built-in virtual display is only supported on macOS".into(),
+                "built-in virtual display is only supported on macOS and Linux (Xvfb)".into(),
             ))
         }
     }
@@ -685,7 +824,7 @@ mod platform {
 
         fn reconfigure(&mut self, _spec: VirtualDisplaySpec) -> Result<bool, MediaError> {
             Err(MediaError::Capture(
-                "built-in virtual display is only supported on macOS".into(),
+                "built-in virtual display is only supported on macOS and Linux (Xvfb)".into(),
             ))
         }
     }
@@ -731,6 +870,16 @@ mod tests {
         let tiny = compute_virtual_display_params(VirtualDisplaySpec::new(100, 100, f32::NAN));
         assert!(!tiny.hidpi);
         assert_eq!((tiny.mode_width, tiny.mode_height), (640, 400));
+    }
+
+    #[test]
+    fn builds_valid_linux_xvfb_arguments() {
+        let args = build_xvfb_args(99, 1921, 1081);
+        assert_eq!(args[0], ":99");
+        assert!(args.contains(&"1920x1080x24".to_string()));
+        assert!(args.contains(&"MIT-SHM".to_string()));
+        assert!(args.contains(&"RANDR".to_string()));
+        assert!(args.contains(&"tcp".to_string()));
     }
 
     #[cfg(target_os = "macos")]

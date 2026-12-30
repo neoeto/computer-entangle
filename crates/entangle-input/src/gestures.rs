@@ -690,7 +690,199 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    use entangle_proto::{GesturePhase, NavigationGesture, ScrollUnit};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+
+    use super::GestureInjectorState;
+    use crate::InputError;
+
+    /// Logical pixels per X11 discrete wheel click (matches Windows `40px` convention).
+    const LINUX_PX_PER_NOTCH: f32 = 40.0;
+    const XTEST_KEY_PRESS: u8 = 2;
+    const XTEST_KEY_RELEASE: u8 = 3;
+    const XTEST_BUTTON_PRESS: u8 = 4;
+    const XTEST_BUTTON_RELEASE: u8 = 5;
+    const XK_CONTROL_L: u32 = 0xffe3;
+    const XK_0: u32 = 0x0030;
+
+    fn x11_conn() -> Option<&'static (RustConnection, usize)> {
+        static CONN: OnceLock<Option<(RustConnection, usize)>> = OnceLock::new();
+        CONN.get_or_init(|| RustConnection::connect(None).ok())
+            .as_ref()
+    }
+
+    fn find_keycode(conn: &RustConnection, target_keysym: u32) -> Option<u8> {
+        let setup = conn.setup();
+        let min_kc = setup.min_keycode;
+        let max_kc = setup.max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
+        }
+        for (idx, chunk) in reply.keysyms.chunks(per).enumerate() {
+            if chunk.contains(&target_keysym) {
+                return Some(min_kc.saturating_add(idx as u8));
+            }
+        }
+        None
+    }
+
+    fn xtest_click_button(button: u8, count: i32) -> Result<(), InputError> {
+        let Some((conn, _)) = x11_conn() else {
+            return Ok(());
+        };
+        let root = x11rb::NONE;
+        for _ in 0..count.abs().min(32) {
+            conn.xtest_fake_input(XTEST_BUTTON_PRESS, button, 0, root, 0, 0, 0)
+                .map_err(|e| InputError::Inject(format!("XTest scroll press failed: {e}")))?;
+            conn.xtest_fake_input(XTEST_BUTTON_RELEASE, button, 0, root, 0, 0, 0)
+                .map_err(|e| InputError::Inject(format!("XTest scroll release failed: {e}")))?;
+        }
+        let _ = conn.flush();
+        Ok(())
+    }
+
+    fn xtest_key(keysym: u32, pressed: bool) -> Result<(), InputError> {
+        let Some((conn, _)) = x11_conn() else {
+            return Ok(());
+        };
+        let Some(keycode) = find_keycode(conn, keysym) else {
+            return Ok(());
+        };
+        let ev_type = if pressed {
+            XTEST_KEY_PRESS
+        } else {
+            XTEST_KEY_RELEASE
+        };
+        conn.xtest_fake_input(ev_type, keycode, 0, x11rb::NONE, 0, 0, 0)
+            .map_err(|e| InputError::Inject(format!("XTest key failed: {e}")))?;
+        let _ = conn.flush();
+        Ok(())
+    }
+
+    pub fn inject_smooth_scroll(
+        state: &mut GestureInjectorState,
+        dx: f32,
+        dy: f32,
+        unit: ScrollUnit,
+        phase: GesturePhase,
+        momentum_phase: GesturePhase,
+        _host_pt: Option<(f64, f64)>,
+    ) -> Result<(), InputError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Ok(());
+        }
+        let reset_before = phase == GesturePhase::Began;
+        let reset_after = matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled)
+            && matches!(
+                momentum_phase,
+                GesturePhase::None | GesturePhase::Ended | GesturePhase::Cancelled
+            );
+        let now = Instant::now();
+
+        let (notches_x, notches_y) = match unit {
+            ScrollUnit::Pixel => state.pixel_scroll.add_and_take(
+                dx / LINUX_PX_PER_NOTCH,
+                dy / LINUX_PX_PER_NOTCH,
+                reset_before,
+                reset_after,
+                now,
+            ),
+            ScrollUnit::Line => {
+                state
+                    .line_scroll
+                    .add_and_take(dx, dy, reset_before, reset_after, now)
+            }
+        };
+
+        // X11 convention: button 4 = up (dy > 0), button 5 = down (dy < 0)
+        if notches_y > 0 {
+            xtest_click_button(4, notches_y)?;
+        } else if notches_y < 0 {
+            xtest_click_button(5, -notches_y)?;
+        }
+        // X11 convention: button 6 = left (dx > 0 natural / left), button 7 = right
+        if notches_x > 0 {
+            xtest_click_button(6, notches_x)?;
+        } else if notches_x < 0 {
+            xtest_click_button(7, -notches_x)?;
+        }
+        Ok(())
+    }
+
+    pub fn inject_pinch(
+        state: &mut GestureInjectorState,
+        delta: f32,
+        phase: GesturePhase,
+        _host_pt: Option<(f64, f64)>,
+        physical_ctrl_held: bool,
+    ) -> Result<(), InputError> {
+        let actions = state
+            .pinch_synth
+            .process(delta, phase, physical_ctrl_held, Instant::now());
+
+        if actions.press_ctrl {
+            xtest_key(XK_CONTROL_L, true)?;
+        }
+        if actions.wheel_delta != 0 {
+            // Convert Win32-scale WHEEL_DELTA (120 per notch) into X11 discrete notches via accumulator
+            let notches = state.line_scroll.add_and_take(
+                0.0,
+                actions.wheel_delta as f32 / 120.0,
+                false,
+                false,
+                Instant::now(),
+            );
+            if notches.1 > 0 {
+                xtest_click_button(4, notches.1)?;
+            } else if notches.1 < 0 {
+                xtest_click_button(5, -notches.1)?;
+            }
+        }
+        if actions.release_ctrl {
+            xtest_key(XK_CONTROL_L, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn inject_smart_magnify(_host_pt: Option<(f64, f64)>) -> Result<(), InputError> {
+        // Ctrl+0 resets zoom in most Linux browsers, terminals, and editors
+        xtest_key(XK_CONTROL_L, true)?;
+        xtest_key(XK_0, true)?;
+        xtest_key(XK_0, false)?;
+        xtest_key(XK_CONTROL_L, false)?;
+        Ok(())
+    }
+
+    pub fn inject_navigate_native(direction: NavigationGesture) -> Result<bool, InputError> {
+        let Some(_) = x11_conn() else {
+            return Ok(false);
+        };
+        // X11 standard side buttons: 8 = Back, 9 = Forward
+        let btn = match direction {
+            NavigationGesture::Back => 8,
+            NavigationGesture::Forward => 9,
+        };
+        xtest_click_button(btn, 1)?;
+        Ok(true)
+    }
+
+    pub fn release_synthetic_ctrl() {
+        let _ = xtest_key(XK_CONTROL_L, false);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use entangle_proto::{GesturePhase, NavigationGesture, ScrollUnit};
 

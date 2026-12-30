@@ -152,6 +152,15 @@ pub(crate) fn capture_single_monitor(display_id: u32, pts_us: u64) -> Result<Cap
 
 impl ScreenCapturer for NativeScreenCapturer {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, MediaError> {
+        #[cfg(target_os = "linux")]
+        if !super::linux_x11::is_wayland_session()
+            && super::linux_x11::has_x11_display_env()
+            && let Ok(displays) = super::linux_x11::list_x11_displays()
+            && !displays.is_empty()
+        {
+            return Ok(displays);
+        }
+
         let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
         let mut out = Vec::with_capacity(monitors.len());
         for (idx, m) in monitors.into_iter().enumerate() {
@@ -185,6 +194,13 @@ impl ScreenCapturer for NativeScreenCapturer {
     }
 
     fn capture_frame(&self, display_id: u32, pts_us: u64) -> Result<CapturedFrame, MediaError> {
+        #[cfg(target_os = "linux")]
+        if !super::linux_x11::is_wayland_session()
+            && super::linux_x11::has_x11_display_env()
+            && let Ok(frame) = super::linux_x11::capture_x11_single_frame(display_id, pts_us)
+        {
+            return Ok(frame);
+        }
         capture_single_monitor(display_id, pts_us)
     }
 
@@ -197,6 +213,18 @@ impl ScreenCapturer for NativeScreenCapturer {
         open_native_stream(display_id, max_fps, false)
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_stream(
+        &self,
+        display_id: u32,
+        max_fps: u8,
+    ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+        if !super::linux_x11::is_wayland_session() && super::linux_x11::has_x11_display_env() {
+            return super::linux_x11::open_x11_stream(display_id, max_fps);
+        }
+        Ok(None)
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn open_desktop_stream(
         &self,
@@ -207,6 +235,13 @@ impl ScreenCapturer for NativeScreenCapturer {
     }
 
     fn display_refresh_rate(&self, display_id: u32) -> Option<f32> {
+        #[cfg(target_os = "linux")]
+        if !super::linux_x11::is_wayland_session()
+            && super::linux_x11::has_x11_display_env()
+            && let Some(hz) = super::linux_x11::display_refresh_rate_x11(display_id)
+        {
+            return Some(hz);
+        }
         Monitor::all()
             .ok()?
             .into_iter()

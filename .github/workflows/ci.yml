@@ -11,12 +11,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            libxkbcommon-dev \
+            xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -26,7 +37,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
+        if: runner.os != 'Linux'
         run: cargo test --workspace
+      - name: Test workspace (Linux Xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --workspace
       - name: Check macOS Intel (x86_64) target
         if: runner.os == 'macOS'
         run: |

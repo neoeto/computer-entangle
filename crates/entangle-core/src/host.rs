@@ -13,15 +13,14 @@ use entangle_identity::{
     generate_six_digit_pin, verify_pin_proof, verify_session_challenge,
 };
 use entangle_input::{
-    ClipboardBridge, LocalClipboardUpdate, NativeCursorTracker, NativeInputInjector,
-    PrivacyModeGuard, lock_host_screen,
+    ClipboardBridge, LocalClipboardUpdate, NativeCursorTracker, PrivacyModeGuard, lock_host_screen,
 };
 use entangle_media::{
-    AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError,
-    NativeScreenCapturer, NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
-    VirtualDisplayGuard, VirtualDisplaySpec, abr::HighRefresh, codec::lossless::LosslessRgbaEncoder,
-    codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims, create_video_encoder,
-    frame_fingerprint, scale_rgba_cow, supported_video_codecs,
+    AbrController, CaptureStream, DisplayModeManager, EncodedPacket, MediaError, NextFrame,
+    ScreenCapturer, SystemAudioCapturer, VideoEncoder, VirtualDisplayGuard, VirtualDisplaySpec,
+    abr::HighRefresh, codec::lossless::LosslessRgbaEncoder, codec::openh264_codec::OpenH264Encoder,
+    compute_viewport_target_dims, create_video_encoder, frame_fingerprint, scale_rgba_cow,
+    supported_video_codecs,
 };
 use entangle_proto::{
     AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo,
@@ -249,8 +248,8 @@ impl HostServiceHandle {
             next_chat_id: AtomicU64::new(1),
         });
 
-        let capturer: Arc<dyn ScreenCapturer> =
-            capturer.unwrap_or_else(|| Arc::new(NativeScreenCapturer::new()));
+        let capturer: Arc<dyn ScreenCapturer> = capturer
+            .unwrap_or_else(|| crate::linux_wayland::default_host_capturer(state.clone()));
 
         let port = transport.local_addr().port();
         let _ = events_tx.send(HostEvent::Listening { port });
@@ -2412,7 +2411,7 @@ async fn handle_incoming_session(
 
     // Native input injector & privacy mode guard (created only when permitted)
     let mut injector = if enable_native_input && effective_perms.allow_input {
-        NativeInputInjector::new(controller_os).ok()
+        crate::linux_wayland::create_host_input_injector(controller_os)
     } else {
         None
     };

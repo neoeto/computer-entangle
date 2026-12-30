@@ -150,6 +150,9 @@ pub struct AppConfig {
     pub theme_mode: ThemeMode,
     #[serde(default)]
     pub wan: WanConfig,
+    /// Persistent `xdg-desktop-portal` RemoteDesktop restore token for unattended Wayland hosts.
+    #[serde(default)]
+    pub wayland_restore_token: Option<String>,
 }
 
 fn default_lan_web_port() -> u16 {
@@ -417,6 +420,7 @@ impl ConfigStore {
                 ],
                 relay_url: String::new(),
             },
+            wayland_restore_token: None,
         };
         self.save(&cfg)?;
         Ok(cfg)
@@ -434,11 +438,28 @@ impl ConfigStore {
     }
 }
 
+fn linux_etc_hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn default_hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .or_else(|_| std::env::var("USER").map(|u| format!("{u}'s Computer")))
-        .unwrap_or_else(|_| "Entangle Device".to_string())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(linux_etc_hostname)
+        .or_else(|| std::env::var("USER").ok().map(|u| format!("{u}'s Computer")))
+        .unwrap_or_else(|| "Entangle Device".to_string())
 }
 
 #[cfg(test)]

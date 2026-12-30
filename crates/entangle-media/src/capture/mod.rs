@@ -3,6 +3,7 @@
 pub mod display_mode;
 #[cfg(any(target_os = "windows", test))]
 mod hdr;
+pub mod linux_x11;
 #[cfg(target_os = "macos")]
 mod macos_legacy;
 pub mod mock;

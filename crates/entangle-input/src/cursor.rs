@@ -246,7 +246,91 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Map standard freedesktop / XCursor / CSS cursor names to `CursorShape`.
+pub fn map_xcursor_name(name: &str) -> CursorShape {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "none" | "blank" | "empty" => CursorShape::Hidden,
+        "xterm" | "text" | "ibeam" | "vertical-text" => CursorShape::IBeam,
+        "hand" | "hand1" | "hand2" | "pointer" | "pointing_hand" | "link" => CursorShape::Pointer,
+        "crosshair" | "cross" | "tcross" | "plus" | "cell" => CursorShape::Crosshair,
+        "sb_h_double_arrow" | "ew-resize" | "col-resize" | "size_hor" | "h_double_arrow"
+        | "left_side" | "right_side" | "e-resize" | "w-resize" => CursorShape::ResizeEw,
+        "sb_v_double_arrow" | "ns-resize" | "row-resize" | "size_ver" | "v_double_arrow"
+        | "top_side" | "bottom_side" | "n-resize" | "s-resize" => CursorShape::ResizeNs,
+        "nwse-resize" | "size_fdiag" | "bd_double_arrow" | "top_left_corner"
+        | "bottom_right_corner" | "nw-resize" | "se-resize" => CursorShape::ResizeNwSe,
+        "nesw-resize" | "size_bdiag" | "fd_double_arrow" | "top_right_corner"
+        | "bottom_left_corner" | "ne-resize" | "sw-resize" => CursorShape::ResizeNeSw,
+        "grab" | "openhand" | "fleur" | "move" | "all-scroll" | "size_all" => CursorShape::Grab,
+        "grabbing" | "closedhand" | "dnd-move" => CursorShape::Grabbing,
+        _ => CursorShape::Arrow,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use entangle_proto::CursorShape;
+    use x11rb::protocol::xfixes::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+
+    use super::map_xcursor_name;
+
+    pub struct PlatformCursorTracker {
+        conn: Option<RustConnection>,
+        xfixes_ready: bool,
+    }
+
+    impl PlatformCursorTracker {
+        pub fn new() -> Self {
+            let Ok((conn, _)) = RustConnection::connect(None) else {
+                return Self {
+                    conn: None,
+                    xfixes_ready: false,
+                };
+            };
+            let xfixes_ready = conn
+                .xfixes_query_version(4, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some();
+            Self {
+                conn: Some(conn),
+                xfixes_ready,
+            }
+        }
+
+        pub fn sample(&mut self) -> (bool, CursorShape) {
+            if !self.xfixes_ready {
+                return (true, CursorShape::Arrow);
+            }
+            let Some(conn) = &self.conn else {
+                return (true, CursorShape::Arrow);
+            };
+            let Some(reply) = conn
+                .xfixes_get_cursor_image_and_name()
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                return (true, CursorShape::Arrow);
+            };
+            if reply.width == 0 || reply.height == 0 {
+                return (false, CursorShape::Hidden);
+            }
+            // Check whether all cursor pixels are completely transparent (hidden cursor).
+            if !reply.cursor_image.is_empty()
+                && reply.cursor_image.iter().all(|&px| (px >> 24) == 0)
+            {
+                return (false, CursorShape::Hidden);
+            }
+            let name = String::from_utf8_lossy(&reply.name);
+            let shape = map_xcursor_name(&name);
+            let visible = shape != CursorShape::Hidden;
+            (visible, shape)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use entangle_proto::CursorShape;
 
@@ -278,5 +362,18 @@ mod tests {
             second.is_none() || second != first,
             "consecutive poll must only emit on state change"
         );
+    }
+
+    #[test]
+    fn xcursor_names_map_to_canonical_cursor_shapes() {
+        assert_eq!(map_xcursor_name("left_ptr"), CursorShape::Arrow);
+        assert_eq!(map_xcursor_name("xterm"), CursorShape::IBeam);
+        assert_eq!(map_xcursor_name("hand2"), CursorShape::Pointer);
+        assert_eq!(map_xcursor_name("sb_h_double_arrow"), CursorShape::ResizeEw);
+        assert_eq!(map_xcursor_name("sb_v_double_arrow"), CursorShape::ResizeNs);
+        assert_eq!(map_xcursor_name("nwse-resize"), CursorShape::ResizeNwSe);
+        assert_eq!(map_xcursor_name("nesw-resize"), CursorShape::ResizeNeSw);
+        assert_eq!(map_xcursor_name("grabbing"), CursorShape::Grabbing);
+        assert_eq!(map_xcursor_name("none"), CursorShape::Hidden);
     }
 }

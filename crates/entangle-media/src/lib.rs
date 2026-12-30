@@ -6,6 +6,7 @@
 
 pub mod abr;
 pub mod audio;
+pub mod audio_linux;
 pub mod capture;
 pub mod codec;
 #[cfg(target_os = "macos")]
