@@ -142,7 +142,7 @@ fn draw_arrow(
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 2.0 {
+    if !len.is_finite() || len < 2.0 {
         // Tiny click: render a crisp red target dot
         let pad = half_w * 2.0 + halo_pad + 3.0;
         let (min_x, max_x, min_y, max_y) = clamp_bbox(x0 - pad, x0 + pad, y0 - pad, y0 + pad, w, h);
@@ -160,9 +160,10 @@ fn draw_arrow(
     let nx = -uy;
     let ny = ux;
 
-    // Arrowhead proportions scale naturally with stroke width and clamp cleanly for short drags
-    let head_len = (half_w * 7.0).clamp(16.0, len * 0.65).max(10.0);
-    let head_half_w = (head_len * 0.56).max(half_w * 2.4);
+    // Arrowhead proportions scale naturally with stroke width and never panic on short drags
+    let max_head_len = (len * 0.65).max(2.0);
+    let head_len = (half_w * 7.0).max(16.0).min(max_head_len);
+    let head_half_w = (head_len * 0.56).min(len * 0.48).max(half_w * 1.4);
 
     // Tip = (x1, y1), base center = tip - u * head_len
     let bx = x1 - ux * head_len;
@@ -498,5 +499,28 @@ mod tests {
             .map(|p| u64::from(p[3]))
             .sum();
         assert!(alpha_sum_faded > 0 && alpha_sum_faded < alpha_sum_full);
+    }
+
+    #[test]
+    fn rasterizes_short_and_zero_length_arrows_without_panicking() {
+        let mut buf = Vec::new();
+        for dx_px in [0.0f32, 1.0, 3.0, 8.0, 13.457, 24.0, 80.0] {
+            let arrow = AnnotationStroke {
+                id: 10,
+                display_id: 1,
+                shape: AnnotationShape::Arrow {
+                    start: NormalizedPoint::new(0.5, 0.5),
+                    end: NormalizedPoint::new(0.5 + dx_px / 1000.0, 0.5),
+                },
+                color_rgba: DEFAULT_ANNOTATION_COLOR_RGBA,
+                stroke_width: 4.5,
+                in_progress: true,
+                hold_ms: 0,
+                fade_ms: 0,
+            };
+            rasterize_strokes(&[(&arrow, 1.0)], 1000, 600, PixelOrder::PremulRgba, &mut buf);
+            let alpha_sum: u64 = buf.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum();
+            assert!(alpha_sum > 0, "expected visible pixels for dx_px={dx_px}");
+        }
     }
 }
