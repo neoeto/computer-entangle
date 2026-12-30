@@ -418,6 +418,22 @@ impl TransportSession {
         self.conn.close(VarInt::from_u32(0), reason.as_bytes());
     }
 
+    /// If the remote peer explicitly closed the QUIC connection with an application-level
+    /// `CONNECTION_CLOSE` frame, return its reason string.
+    pub fn remote_close_reason(&self) -> Option<String> {
+        match self.conn.close_reason()? {
+            quinn::ConnectionError::ApplicationClosed(frame) => {
+                let text = String::from_utf8_lossy(&frame.reason).trim().to_string();
+                Some(if text.is_empty() {
+                    "对端已主动断开连接".to_string()
+                } else {
+                    text
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub async fn closed(&self) {
         let _ = self.conn.closed().await;
     }

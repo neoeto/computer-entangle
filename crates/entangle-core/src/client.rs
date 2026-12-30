@@ -645,6 +645,7 @@ impl ClientSessionHandle {
             // Control reader task (keepalive Pong, Disconnect, feature updates, quick chat, permissions)
             let r_running = running.clone();
             let r_disc = disconnect_kind.clone();
+            let r_session = session.clone();
             let r_term = supports_terminal.clone();
             let r_perms = granted_permissions.clone();
             let r_chat_inbox = chat_inbox.clone();
@@ -692,7 +693,7 @@ impl ClientSessionHandle {
                     }
                 }
                 if !remote_closed {
-                    mark_network_lost(&r_disc);
+                    mark_transport_closed(&r_disc, &r_session);
                 }
                 r_running.store(false, Ordering::Relaxed);
             });
@@ -1155,7 +1156,7 @@ impl ClientSessionHandle {
                 prev.store(true, Ordering::Relaxed);
             }
             if !remote_closed {
-                mark_network_lost(&r_disc);
+                mark_transport_closed(&r_disc, &r_cb_session);
             }
             r_running.store(false, Ordering::Relaxed);
         });
@@ -1610,7 +1611,17 @@ impl ClientSessionHandle {
     }
 
     pub fn disconnect_kind(&self) -> DisconnectKind {
-        self.disconnect_kind.read().clone()
+        let kind = self.disconnect_kind.read().clone();
+        match kind {
+            DisconnectKind::UserClosed | DisconnectKind::RemoteClosed(_) => kind,
+            DisconnectKind::StillConnected | DisconnectKind::NetworkLost => {
+                if let Some(reason) = self.session.remote_close_reason() {
+                    DisconnectKind::RemoteClosed(reason)
+                } else {
+                    kind
+                }
+            }
+        }
     }
 
     pub fn displays(&self) -> Vec<DisplayInfo> {
@@ -1900,6 +1911,20 @@ impl ClientSessionHandle {
 pub(crate) fn mark_network_lost(slot: &RwLock<DisconnectKind>) {
     let mut guard = slot.write();
     if *guard == DisconnectKind::StillConnected {
+        *guard = DisconnectKind::NetworkLost;
+    }
+}
+
+pub(crate) fn mark_transport_closed(slot: &RwLock<DisconnectKind>, session: &TransportSession) {
+    let mut guard = slot.write();
+    if let Some(reason) = session.remote_close_reason() {
+        if matches!(
+            *guard,
+            DisconnectKind::StillConnected | DisconnectKind::NetworkLost
+        ) {
+            *guard = DisconnectKind::RemoteClosed(reason);
+        }
+    } else if *guard == DisconnectKind::StillConnected {
         *guard = DisconnectKind::NetworkLost;
     }
 }
@@ -3300,5 +3325,87 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn host_kick_active_controller_marks_remote_closed_without_network_lost() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.device_name = "KickHost".into();
+        host_cfg.require_manual_approval = false;
+        host_cfg.auto_lock_on_disconnect = false;
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.lan_web_enabled = false;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_t =
+            QuicTransport::bind_addr(host_id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .unwrap();
+        let host_addr = host_t.local_addr();
+
+        let host = HostServiceHandle::start(
+            host_t,
+            host_store,
+            host_cfg,
+            Some(Arc::new(MockScreenCapturer::new(320, 240))),
+            false,
+        );
+        let pin = host.current_pin();
+
+        let ctrl_id = DeviceIdentity::generate();
+        let ctrl_t = QuicTransport::bind_addr(
+            ctrl_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        let client = ClientSessionHandle::connect(
+            &ctrl_t,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: None,
+                },
+                pin_or_password: Some(pin),
+                request_trust: false,
+                device_name: "KickCtrl".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await
+        .expect("controller should connect");
+
+        assert!(client.is_connected());
+
+        // Wait until Host has registered the active controller (when the "立即断开控制" button appears)
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.active_controller().is_none() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("host should register active controller");
+
+        // Host clicks "立即断开控制"
+        host.disconnect_active_controller("本机主动断开");
+
+        let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+            while client.is_connected() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "controller should stop promptly after host kick");
+        assert_eq!(
+            client.disconnect_kind(),
+            DisconnectKind::RemoteClosed("本机主动断开".into()),
+            "host kick must be classified as RemoteClosed so controller never auto-reconnects"
+        );
     }
 }

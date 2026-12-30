@@ -95,18 +95,52 @@ pub(crate) enum ActiveSessionHandle {
     Quic {
         session: TransportSession,
         ctrl_out_tx: mpsc::Sender<ControlMessage>,
+        runtime: tokio::runtime::Handle,
         supports_v4: bool,
     },
-    Web(Arc<AtomicBool>, Arc<tokio::sync::Notify>),
+    Web {
+        running: Arc<AtomicBool>,
+        shutdown_notify: Arc<tokio::sync::Notify>,
+        kick_reason: Arc<parking_lot::Mutex<Option<String>>>,
+    },
 }
 
 impl ActiveSessionHandle {
     pub(crate) fn close(&self, reason: &str) {
         match self {
-            Self::Quic { session, .. } => session.close(reason),
-            Self::Web(running, notify) => {
+            Self::Quic {
+                session,
+                ctrl_out_tx,
+                runtime,
+                ..
+            } => {
+                // Send an explicit ControlMessage::Disconnect first so the controller records
+                // `DisconnectKind::RemoteClosed` and never enters network-loss auto-reconnect,
+                // then guarantee the underlying QUIC connection closes shortly after flush.
+                let queued = ctrl_out_tx
+                    .try_send(ControlMessage::Disconnect {
+                        reason: reason.to_string(),
+                    })
+                    .is_ok();
+                if queued {
+                    let sess = session.clone();
+                    let reason_owned = reason.to_string();
+                    runtime.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        sess.close(&reason_owned);
+                    });
+                } else {
+                    session.close(reason);
+                }
+            }
+            Self::Web {
+                running,
+                shutdown_notify,
+                kick_reason,
+            } => {
+                *kick_reason.lock() = Some(reason.to_string());
                 running.store(false, Ordering::Relaxed);
-                notify.notify_waiters();
+                shutdown_notify.notify_waiters();
             }
         }
     }
@@ -435,7 +469,7 @@ impl HostServiceHandle {
                 Some((_, ActiveSessionHandle::Quic { supports_v4: false, .. })) => {
                     return Err("对端版本较旧，暂不支持会话聊天".into());
                 }
-                Some((_, ActiveSessionHandle::Web(..))) => {
+                Some((_, ActiveSessionHandle::Web { .. })) => {
                     return Err("Web 浏览器会话暂不支持聊天窗口".into());
                 }
                 None => return Err("当前没有活跃的远程控制会话".into()),
@@ -902,6 +936,7 @@ async fn handle_incoming_session(
         ActiveSessionHandle::Quic {
             session: session.clone(),
             ctrl_out_tx: ctrl_out_tx.clone(),
+            runtime: tokio::runtime::Handle::current(),
             supports_v4,
         },
     )) {
@@ -933,10 +968,14 @@ async fn handle_incoming_session(
         let running = Arc::new(AtomicBool::new(true));
         let ctrl_writer = tokio::spawn(async move {
             while let Some(msg) = ctrl_out_rx.recv().await {
+                let is_disconnect = matches!(msg, ControlMessage::Disconnect { .. });
                 if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
                     .await
                     .is_err()
                 {
+                    break;
+                }
+                if is_disconnect {
                     break;
                 }
             }
@@ -1207,10 +1246,14 @@ async fn handle_incoming_session(
     }
     let ctrl_writer = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
+            let is_disconnect = matches!(msg, ControlMessage::Disconnect { .. });
             if write_framed(&mut ctrl_send, &msg, MAX_CONTROL_FRAME_BYTES)
                 .await
                 .is_err()
             {
+                break;
+            }
+            if is_disconnect {
                 break;
             }
         }

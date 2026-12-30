@@ -872,6 +872,7 @@ where
     // Register active session with HostService so UI/Tray reflects the Web connection
     let running = Arc::new(AtomicBool::new(true));
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let kick_reason: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
     let session_id = state.next_id.fetch_add(1, Ordering::Relaxed) as u64;
     let session_started_at = Instant::now();
     let web_display_name = format!("{controller_name} (Web)");
@@ -887,7 +888,11 @@ where
     };
     if let Some((prev, prev_sess)) = state.active_session.write().replace((
         ctrl_info.clone(),
-        ActiveSessionHandle::Web(running.clone(), shutdown_notify.clone()),
+        ActiveSessionHandle::Web {
+            running: running.clone(),
+            shutdown_notify: shutdown_notify.clone(),
+            kick_reason: kick_reason.clone(),
+        },
     )) {
         prev_sess.close("replaced by web session");
         let _ = events_tx.send(HostEvent::ControllerDisconnected {
@@ -937,6 +942,7 @@ where
 
     let ws_write_running = running.clone();
     let ws_write_notify = shutdown_notify.clone();
+    let ws_write_kick = kick_reason.clone();
     let writer_task = tokio::spawn(async move {
         let mut ping_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(20),
@@ -979,6 +985,13 @@ where
                     }
                 }
             }
+        }
+        let final_kick = ws_write_kick.lock().clone();
+        if let Some(reason) = final_kick
+            && let Ok(plain) = encode_control_plain(&WebHostControl::Disconnect { reason })
+            && let Ok(enc) = tx_crypto.seal(&plain)
+        {
+            let _ = ws_sink.send(WsMessage::Binary(Bytes::from(enc))).await;
         }
         ws_write_running.store(false, Ordering::Relaxed);
         let _ = ws_sink.close().await;
@@ -1576,6 +1589,9 @@ where
     }
 
     // Cleanup
+    if let Some(reason) = kick_reason.lock().clone() {
+        disconnect_reason = reason;
+    }
     running.store(false, Ordering::Relaxed);
     shutdown_notify.notify_waiters();
     if let Some(inj) = injector.as_mut() {
@@ -1585,7 +1601,7 @@ where
     virtual_display_slot.lock().take();
     clipboard_task.abort();
     cursor_task.abort();
-    writer_task.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(150), writer_task).await;
 
     let was_active = {
         let mut active = state.active_session.write();
