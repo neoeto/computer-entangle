@@ -21,9 +21,9 @@ use entangle_proto::{
     AnnotationCommand, AnnotationShape, AnnotationStroke, CanonicalKey, ChromaMode,
     DEFAULT_ANNOTATION_COLOR_RGBA, DEFAULT_ANNOTATION_FADE_MS, DEFAULT_ANNOTATION_HOLD_MS,
     DEFAULT_ANNOTATION_STROKE_WIDTH, DisplayInfo, FileControlRequest, FileControlResponse,
-    FileEntry, InputEvent, KeyMapMode, MAX_ANNOTATION_POINTS, OsKind, QualityPreset,
-    ResolutionAdaptMode, SessionMode, SessionPermissions, SpecialCombo, TransferDirection,
-    VideoCodecKind,
+    FileEntry, InputEvent, KeyMapMode, MAX_ANNOTATION_POINTS, NormalizedPoint, OsKind,
+    QualityPreset, ResolutionAdaptMode, SessionMode, SessionPermissions, SpecialCombo,
+    TransferDirection, VideoCodecKind,
 };
 use entangle_transport::{
     DiscoveredPeer, EndpointLocator, LanDiscovery, QuicTransport, WanSettings, WanSignalingStatus,
@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 
 use crate::annotation::overlay::HostAnnotationOverlay;
 use crate::annotation::raster::{PixelOrder, rasterize_strokes};
-use crate::annotation::{AnnotationStore, AnnotationTool};
+use crate::annotation::{AnnotationStore, AnnotationTool, DEFAULT_ERASER_RADIUS};
 use crate::autostart;
 use crate::keymap::{physical_to_canonical, physical_to_navigation};
 use crate::message::{
@@ -208,11 +208,12 @@ pub struct SessionWindowState {
     pub toolbar_visible: bool,
     pub open_toolbar_menu: Option<SessionToolbarMenu>,
     pub terminal_drawer: Option<TerminalPanelState>,
-    // Remote support: auto-fading screen annotation & quick chat
+    // Remote support: persistent screen annotation & quick chat
     pub annotation_mode: bool,
     pub annotation_tool: AnnotationTool,
     pub annotation_color: [u8; 4],
     pub active_drag_stroke: Option<AnnotationStroke>,
+    pub last_eraser_point: Option<NormalizedPoint>,
     pub annotations: AnnotationStore,
     pub annotation_overlay_cache: Option<Arc<AnnotationOverlayFrame>>,
     pub annotation_overlay_version: u64,
@@ -700,14 +701,13 @@ impl EntangleApp {
             subs.push(window::frames().map(Message::RadarAnimFrame));
         }
 
-        // Smooth 30fps auto-fade animation tick ONLY while host or controller has active annotations.
-        // Uses a timer rather than `window::frames()` so host overlays still fade smoothly when
-        // the host main window is minimized to tray!
-        let has_active_annotations = !self.host_annotations.is_empty()
+        // Smooth 30fps auto-fade animation tick ONLY when legacy expiring strokes (`hold_ms > 0`) exist.
+        // Persistent annotations (`hold_ms == 0`) require zero idle timer ticks.
+        let has_expiring_annotations = self.host_annotations.has_expiring_strokes()
             || self.windows.values().any(|kind| {
-                matches!(kind, WindowKind::Session(s) if !s.annotations.is_empty())
+                matches!(kind, WindowKind::Session(s) if s.annotations.has_expiring_strokes())
             });
-        if has_active_annotations {
+        if has_expiring_annotations {
             subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::AnnotationTick));
         }
 
@@ -887,6 +887,7 @@ impl EntangleApp {
                         annotation_tool: AnnotationTool::Ellipse,
                         annotation_color: DEFAULT_ANNOTATION_COLOR_RGBA,
                         active_drag_stroke: None,
+                        last_eraser_point: None,
                         annotations: AnnotationStore::default(),
                         annotation_overlay_cache: None,
                         annotation_overlay_version: 0,
@@ -1280,6 +1281,7 @@ impl EntangleApp {
                                 if key == CanonicalKey::Escape {
                                     sess.annotation_mode = false;
                                     sess.active_drag_stroke = None;
+                                    sess.last_eraser_point = None;
                                 }
                                 sess.suppressed_keys.insert(key);
                                 return Task::none();
@@ -2039,6 +2041,9 @@ impl EntangleApp {
             Message::SessionSelectDisplay(win_id, display_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.active_display_id = display_id;
+                    s.active_drag_stroke = None;
+                    s.last_eraser_point = None;
+                    s.refresh_annotation_overlay(Instant::now());
                     if !s.is_secondary_display_window {
                         s.handle.select_display(
                             display_id,
@@ -2454,6 +2459,7 @@ impl EntangleApp {
                         s.handle.send_input(InputEvent::ReleaseAll);
                     } else {
                         s.active_drag_stroke = None;
+                        s.last_eraser_point = None;
                     }
                 }
                 Task::none()
@@ -2461,6 +2467,8 @@ impl EntangleApp {
             Message::SessionSetAnnotationTool(win_id, tool) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
                     s.annotation_tool = tool;
+                    s.active_drag_stroke = None;
+                    s.last_eraser_point = None;
                 }
                 Task::none()
             }
@@ -2472,11 +2480,9 @@ impl EntangleApp {
             }
             Message::SessionClearAnnotations(win_id) => {
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&win_id) {
-                    let disp_id = s.active_display_id;
                     s.active_drag_stroke = None;
-                    let cmd = AnnotationCommand::Clear {
-                        display_id: Some(disp_id),
-                    };
+                    s.last_eraser_point = None;
+                    let cmd = AnnotationCommand::Clear { display_id: None };
                     s.annotations.apply_command(cmd.clone(), Instant::now());
                     s.annotation_overlay_cache = None;
                     s.handle.send_annotation(cmd);
@@ -2488,9 +2494,33 @@ impl EntangleApp {
                 display_id,
                 point,
             } => {
-                let id = self.next_annotation_id;
-                self.next_annotation_id = self.next_annotation_id.wrapping_add(1).max(1);
                 if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) {
+                    if s.annotation_tool == AnnotationTool::Eraser {
+                        s.active_drag_stroke = None;
+                        s.last_eraser_point = Some(point);
+                        let aspect = s
+                            .handle
+                            .latest_frame_for_display(display_id)
+                            .map(|f| (f.width.max(1) as f32) / (f.height.max(1) as f32))
+                            .unwrap_or(16.0 / 9.0);
+                        let hit_ids = s.annotations.hit_test_ids(
+                            display_id,
+                            point,
+                            point,
+                            aspect,
+                            DEFAULT_ERASER_RADIUS,
+                        );
+                        if !hit_ids.is_empty() {
+                            let cmd = AnnotationCommand::Erase { stroke_ids: hit_ids };
+                            let now = Instant::now();
+                            s.annotations.apply_command(cmd.clone(), now);
+                            s.refresh_annotation_overlay(now);
+                            s.handle.send_annotation(cmd);
+                        }
+                        return Task::none();
+                    }
+                    let id = self.next_annotation_id;
+                    self.next_annotation_id = self.next_annotation_id.wrapping_add(1).max(1);
                     let shape = match s.annotation_tool {
                         AnnotationTool::Ellipse => AnnotationShape::Ellipse {
                             start: point,
@@ -2503,6 +2533,7 @@ impl EntangleApp {
                         AnnotationTool::Freehand => AnnotationShape::Freehand {
                             points: vec![point],
                         },
+                        AnnotationTool::Eraser => unreachable!(),
                     };
                     let stroke = AnnotationStroke {
                         id,
@@ -2524,60 +2555,110 @@ impl EntangleApp {
                 Task::none()
             }
             Message::SessionAnnotationMove { window_id, point } => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id)
-                    && let Some(stroke) = s.active_drag_stroke.as_mut()
-                {
-                    let changed = match &mut stroke.shape {
-                        AnnotationShape::Ellipse { end, .. }
-                        | AnnotationShape::Arrow { end, .. } => {
-                            *end = point;
-                            true
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) {
+                    if s.annotation_tool == AnnotationTool::Eraser {
+                        let prev = s.last_eraser_point.replace(point).unwrap_or(point);
+                        let disp_id = s.active_display_id;
+                        let aspect = s
+                            .handle
+                            .latest_frame_for_display(disp_id)
+                            .map(|f| (f.width.max(1) as f32) / (f.height.max(1) as f32))
+                            .unwrap_or(16.0 / 9.0);
+                        let hit_ids = s.annotations.hit_test_ids(
+                            disp_id,
+                            prev,
+                            point,
+                            aspect,
+                            DEFAULT_ERASER_RADIUS,
+                        );
+                        if !hit_ids.is_empty() {
+                            let cmd = AnnotationCommand::Erase { stroke_ids: hit_ids };
+                            let now = Instant::now();
+                            s.annotations.apply_command(cmd.clone(), now);
+                            s.refresh_annotation_overlay(now);
+                            s.handle.send_annotation(cmd);
                         }
-                        AnnotationShape::Freehand { points } => {
-                            let far_enough = points.last().is_none_or(|last| {
-                                (last.x - point.x).hypot(last.y - point.y) >= 0.004
-                            });
-                            if far_enough && points.len() < MAX_ANNOTATION_POINTS {
-                                points.push(point);
+                        return Task::none();
+                    }
+                    if let Some(stroke) = s.active_drag_stroke.as_mut() {
+                        let changed = match &mut stroke.shape {
+                            AnnotationShape::Ellipse { end, .. }
+                            | AnnotationShape::Arrow { end, .. } => {
+                                *end = point;
                                 true
-                            } else {
-                                false
                             }
+                            AnnotationShape::Freehand { points } => {
+                                let far_enough = points.last().is_none_or(|last| {
+                                    (last.x - point.x).hypot(last.y - point.y) >= 0.004
+                                });
+                                if far_enough && points.len() < MAX_ANNOTATION_POINTS {
+                                    points.push(point);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if changed {
+                            let cmd = AnnotationCommand::Upsert(stroke.clone());
+                            let now = Instant::now();
+                            s.annotations.apply_command(cmd.clone(), now);
+                            s.refresh_annotation_overlay(now);
+                            s.handle.send_annotation(cmd);
                         }
-                    };
-                    if changed {
-                        let cmd = AnnotationCommand::Upsert(stroke.clone());
-                        let now = Instant::now();
-                        s.annotations.apply_command(cmd.clone(), now);
-                        s.refresh_annotation_overlay(now);
-                        s.handle.send_annotation(cmd);
                     }
                 }
                 Task::none()
             }
             Message::SessionAnnotationEnd { window_id, point } => {
-                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id)
-                    && let Some(mut stroke) = s.active_drag_stroke.take()
-                {
-                    if let Some(pt) = point {
-                        match &mut stroke.shape {
-                            AnnotationShape::Ellipse { end, .. }
-                            | AnnotationShape::Arrow { end, .. } => {
-                                *end = pt;
+                if let Some(WindowKind::Session(s)) = self.windows.get_mut(&window_id) {
+                    if s.annotation_tool == AnnotationTool::Eraser {
+                        let prev = s.last_eraser_point.take();
+                        if let (Some(prev), Some(end_pt)) = (prev, point) {
+                            let disp_id = s.active_display_id;
+                            let aspect = s
+                                .handle
+                                .latest_frame_for_display(disp_id)
+                                .map(|f| (f.width.max(1) as f32) / (f.height.max(1) as f32))
+                                .unwrap_or(16.0 / 9.0);
+                            let hit_ids = s.annotations.hit_test_ids(
+                                disp_id,
+                                prev,
+                                end_pt,
+                                aspect,
+                                DEFAULT_ERASER_RADIUS,
+                            );
+                            if !hit_ids.is_empty() {
+                                let cmd = AnnotationCommand::Erase { stroke_ids: hit_ids };
+                                let now = Instant::now();
+                                s.annotations.apply_command(cmd.clone(), now);
+                                s.refresh_annotation_overlay(now);
+                                s.handle.send_annotation(cmd);
                             }
-                            AnnotationShape::Freehand { points } => {
-                                if points.len() < MAX_ANNOTATION_POINTS {
-                                    points.push(pt);
+                        }
+                        return Task::none();
+                    }
+                    if let Some(mut stroke) = s.active_drag_stroke.take() {
+                        if let Some(pt) = point {
+                            match &mut stroke.shape {
+                                AnnotationShape::Ellipse { end, .. }
+                                | AnnotationShape::Arrow { end, .. } => {
+                                    *end = pt;
+                                }
+                                AnnotationShape::Freehand { points } => {
+                                    if points.len() < MAX_ANNOTATION_POINTS {
+                                        points.push(pt);
+                                    }
                                 }
                             }
                         }
+                        stroke.in_progress = false;
+                        let cmd = AnnotationCommand::Upsert(stroke);
+                        let now = Instant::now();
+                        s.annotations.apply_command(cmd.clone(), now);
+                        s.refresh_annotation_overlay(now);
+                        s.handle.send_annotation(cmd);
                     }
-                    stroke.in_progress = false;
-                    let cmd = AnnotationCommand::Upsert(stroke);
-                    let now = Instant::now();
-                    s.annotations.apply_command(cmd.clone(), now);
-                    s.refresh_annotation_overlay(now);
-                    s.handle.send_annotation(cmd);
                 }
                 Task::none()
             }
@@ -2742,6 +2823,7 @@ impl EntangleApp {
                         s.annotations.clear_all();
                         s.annotation_overlay_cache = None;
                         s.active_drag_stroke = None;
+                        s.last_eraser_point = None;
                         // Bump session_key so frame, cursor & chat watch subscriptions rebind to the new handle
                         self.next_session_key += 1;
                         s.session_key = self.next_session_key;

@@ -645,6 +645,10 @@ body,
   cursor: crosshair;
 }
 
+.annotation-canvas.active.eraser {
+  cursor: cell;
+}
+
 .annotation-bar-wrap {
   position: absolute;
   bottom: 18px;

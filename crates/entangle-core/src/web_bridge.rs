@@ -379,6 +379,9 @@ enum WebClientControl {
         #[serde(default = "default_annotation_fade_ms")]
         fade_ms: u32,
     },
+    AnnotationErase {
+        stroke_ids: Vec<u64>,
+    },
     AnnotationClear {
         #[serde(default)]
         display_id: Option<u32>,
@@ -1535,6 +1538,18 @@ where
                     }
                 }
             }
+            WebClientControl::AnnotationErase { stroke_ids } => {
+                if state.config.read().allow_screen_annotation
+                    && let Some(clean) = (AnnotationCommand::Erase { stroke_ids }).sanitized()
+                {
+                    let current_displays = displays_shared.read().clone();
+                    let _ = events_tx.send(HostEvent::ScreenAnnotationReceived {
+                        session_id,
+                        command: clean,
+                        displays: current_displays,
+                    });
+                }
+            }
             WebClientControl::AnnotationClear { display_id } => {
                 if state.config.read().allow_screen_annotation {
                     let current_displays = displays_shared.read().clone();
@@ -2121,12 +2136,37 @@ mod tests {
         assert!(matches!(
             got_upsert,
             AnnotationCommand::Upsert(ref s)
-                if s.id == 99 && s.display_id == 1 && !s.in_progress
+                if s.id == 99 && s.display_id == 1 && !s.in_progress && s.hold_ms == 0
         ));
 
+        let mut erase_plain = vec![INNER_CONTROL];
+        erase_plain.extend_from_slice(br#"{"type":"annotation_erase","stroke_ids":[99]}"#);
+        let enc_erase = c_crypto.seal_frame(&erase_plain).unwrap();
+        client_ws
+            .send(WsMessage::Binary(Bytes::from(enc_erase)))
+            .await
+            .unwrap();
+
+        let got_erase = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(HostEvent::ScreenAnnotationReceived { command, .. }) =
+                    events_rx.recv().await
+                {
+                    break command;
+                }
+            }
+        })
+        .await
+        .expect("host should receive web screen annotation erase");
+        assert_eq!(
+            got_erase,
+            AnnotationCommand::Erase {
+                stroke_ids: vec![99]
+            }
+        );
+
         let mut clear_plain = vec![INNER_CONTROL];
-        clear_plain
-            .extend_from_slice(br#"{"type":"annotation_clear","display_id":1}"#);
+        clear_plain.extend_from_slice(br#"{"type":"annotation_clear","display_id":null}"#);
         let enc_clear = c_crypto.seal_frame(&clear_plain).unwrap();
         client_ws
             .send(WsMessage::Binary(Bytes::from(enc_clear)))
@@ -2144,7 +2184,7 @@ mod tests {
         })
         .await
         .expect("host should receive web screen annotation clear");
-        assert_eq!(got_clear, AnnotationCommand::Clear { display_id: Some(1) });
+        assert_eq!(got_clear, AnnotationCommand::Clear { display_id: None });
 
         // 6. Disabling allow_screen_annotation blocks forwarding on Host
         state_for_check.config.write().allow_screen_annotation = false;
@@ -2258,6 +2298,13 @@ mod tests {
                 in_progress: false,
                 ..
             } if points.len() == 2
+        ));
+
+        let annot_erase: WebClientControl =
+            serde_json::from_str(r#"{"type":"annotation_erase","stroke_ids":[5,6]}"#).unwrap();
+        assert!(matches!(
+            annot_erase,
+            WebClientControl::AnnotationErase { ref stroke_ids } if stroke_ids == &[5, 6]
         ));
 
         let annot_clear_all: WebClientControl =

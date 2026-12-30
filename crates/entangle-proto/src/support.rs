@@ -13,11 +13,14 @@ pub const MAX_CHAT_SENDER_BYTES: usize = 128;
 /// Maximum number of vertices allowed in a single freehand annotation stroke.
 pub const MAX_ANNOTATION_POINTS: usize = 128;
 
-/// Default full-opacity hold duration (ms) before an annotation starts fading out.
-pub const DEFAULT_ANNOTATION_HOLD_MS: u32 = 3_500;
+/// Maximum number of stroke IDs accepted in a single erase command.
+pub const MAX_ANNOTATION_ERASE_IDS: usize = 256;
 
-/// Default smooth fade-out transition duration (ms) after the hold phase.
-pub const DEFAULT_ANNOTATION_FADE_MS: u32 = 1_500;
+/// Default full-opacity hold duration (ms). `0` means persist indefinitely until erased or cleared.
+pub const DEFAULT_ANNOTATION_HOLD_MS: u32 = 0;
+
+/// Default fade-out transition duration (ms) used only when `hold_ms > 0`.
+pub const DEFAULT_ANNOTATION_FADE_MS: u32 = 0;
 
 /// Default laser-red annotation RGBA color (`#EF4444`).
 pub const DEFAULT_ANNOTATION_COLOR_RGBA: [u8; 4] = [239, 68, 68, 255];
@@ -109,9 +112,9 @@ pub struct AnnotationStroke {
     pub stroke_width: f32,
     /// `true` while the controller is actively dragging; `false` once released (starts fade timer).
     pub in_progress: bool,
-    /// Full-opacity hold duration in ms after completion (`500..=15_000`).
+    /// Full-opacity hold duration in ms after completion (`0` = persistent; otherwise `500..=15_000`).
     pub hold_ms: u32,
-    /// Smooth fade-out duration in ms (`300..=5_000`).
+    /// Smooth fade-out duration in ms (used only when `hold_ms > 0`: `300..=5_000`).
     pub fade_ms: u32,
 }
 
@@ -122,8 +125,12 @@ impl AnnotationStroke {
             self.stroke_width = DEFAULT_ANNOTATION_STROKE_WIDTH;
         }
         self.stroke_width = self.stroke_width.clamp(2.0, 16.0);
-        self.hold_ms = self.hold_ms.clamp(500, 15_000);
-        self.fade_ms = self.fade_ms.clamp(300, 5_000);
+        if self.hold_ms == 0 {
+            self.fade_ms = self.fade_ms.min(5_000);
+        } else {
+            self.hold_ms = self.hold_ms.clamp(500, 15_000);
+            self.fade_ms = self.fade_ms.clamp(300, 5_000);
+        }
         if self.color_rgba[3] == 0 {
             self.color_rgba[3] = 255;
         }
@@ -162,6 +169,8 @@ pub enum AnnotationCommand {
     Upsert(AnnotationStroke),
     /// Clear active strokes on a specific display, or all displays when `None`.
     Clear { display_id: Option<u32> },
+    /// Erase specific annotation strokes by their unique stroke IDs.
+    Erase { stroke_ids: Vec<u64> },
 }
 
 impl AnnotationCommand {
@@ -169,6 +178,19 @@ impl AnnotationCommand {
         match self {
             Self::Upsert(stroke) => stroke.sanitized().map(Self::Upsert),
             Self::Clear { display_id } => Some(Self::Clear { display_id }),
+            Self::Erase { stroke_ids } => {
+                let mut clean = Vec::with_capacity(stroke_ids.len().min(MAX_ANNOTATION_ERASE_IDS));
+                for id in stroke_ids.into_iter().take(MAX_ANNOTATION_ERASE_IDS) {
+                    if !clean.contains(&id) {
+                        clean.push(id);
+                    }
+                }
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(Self::Erase { stroke_ids: clean })
+                }
+            }
         }
     }
 }
@@ -361,6 +383,38 @@ mod tests {
             }
             _ => panic!("expected freehand"),
         }
+        let persistent_stroke = AnnotationStroke {
+            id: 3,
+            display_id: 1,
+            shape: AnnotationShape::Ellipse {
+                start: NormalizedPoint::new(0.1, 0.2),
+                end: NormalizedPoint::new(0.5, 0.6),
+            },
+            color_rgba: DEFAULT_ANNOTATION_COLOR_RGBA,
+            stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+            in_progress: false,
+            hold_ms: 0,
+            fade_ms: 0,
+        }
+        .sanitized()
+        .unwrap();
+        assert_eq!(persistent_stroke.hold_ms, 0);
+        assert_eq!(persistent_stroke.fade_ms, 0);
+
+        assert!(
+            AnnotationCommand::Erase { stroke_ids: vec![] }
+                .sanitized()
+                .is_none()
+        );
+        assert_eq!(
+            AnnotationCommand::Erase {
+                stroke_ids: vec![7, 8, 7]
+            }
+            .sanitized(),
+            Some(AnnotationCommand::Erase {
+                stroke_ids: vec![7, 8]
+            })
+        );
     }
 
     #[tokio::test]
@@ -398,8 +452,11 @@ mod tests {
                 hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
                 fade_ms: DEFAULT_ANNOTATION_FADE_MS,
             })),
+            ControlMessage::ScreenAnnotation(AnnotationCommand::Erase {
+                stroke_ids: vec![7, 8],
+            }),
             ControlMessage::ScreenAnnotation(AnnotationCommand::Clear {
-                display_id: Some(1),
+                display_id: None,
             }),
         ];
 

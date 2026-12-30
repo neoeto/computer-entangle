@@ -191,12 +191,13 @@ pub fn view_annotation_bar<'a>(
                 tool_btn(AnnotationTool::Ellipse, icons::CIRCLE),
                 tool_btn(AnnotationTool::Arrow, icons::ARROW_UP_RIGHT),
                 tool_btn(AnnotationTool::Freehand, icons::PEN_TOOL),
+                tool_btn(AnnotationTool::Eraser, icons::ERASER),
                 divider(),
                 swatches,
                 divider(),
                 button(
                     row![
-                        icons::icon(icons::ERASER, 12.5, p.text_secondary),
+                        icons::icon(icons::TRASH, 12.5, p.text_secondary),
                         text("清除").size(11.5).wrapping(Wrapping::None),
                     ]
                     .spacing(4)
@@ -229,8 +230,13 @@ pub fn view_annotation_bar<'a>(
     )
     .on_press(Message::SessionSetAnnotationTool(window_id, active_tool));
 
+    let hint_str = if active_tool == AnnotationTool::Eraser {
+        "按住并拖动滑过标注即可局部擦除 · 点击「清除」可清空全部标注"
+    } else {
+        "直接在画面上拖动绘制，双端持久同步 · 可用橡皮擦局部擦除或一键清除"
+    };
     let hint = container(
-        text("直接在画面上拖动绘制，双端同步显示 · 3.5 秒后自动渐隐")
+        text(hint_str)
             .size(10.5)
             .color(p.text_secondary),
     )

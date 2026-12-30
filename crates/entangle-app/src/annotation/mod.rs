@@ -5,13 +5,18 @@ pub mod raster;
 
 use std::time::{Duration, Instant};
 
-use entangle_proto::{AnnotationCommand, AnnotationStroke, DEFAULT_ANNOTATION_COLOR_RGBA};
+use entangle_proto::{
+    AnnotationCommand, AnnotationShape, AnnotationStroke, DEFAULT_ANNOTATION_COLOR_RGBA,
+    NormalizedPoint,
+};
 
 /// Maximum number of concurrent strokes retained in one store (bounds draw & memory cost).
-const MAX_ACTIVE_STROKES: usize = 64;
+const MAX_ACTIVE_STROKES: usize = 256;
 
-/// Safety cap: if an `in_progress` stroke stops receiving updates (e.g. abrupt drop),
-/// begin fading it automatically after 15 seconds so nothing gets stuck on screen.
+/// Default normalized eraser brush radius (in screen-height units).
+pub const DEFAULT_ERASER_RADIUS: f32 = 0.022;
+
+/// Safety cap for legacy auto-fading (`hold_ms > 0`) in-progress strokes that stop updating.
 const STALE_IN_PROGRESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Interactive drawing tool selectable in the Controller annotation bar.
@@ -21,6 +26,7 @@ pub enum AnnotationTool {
     Ellipse,
     Arrow,
     Freehand,
+    Eraser,
 }
 
 impl AnnotationTool {
@@ -29,6 +35,7 @@ impl AnnotationTool {
             Self::Ellipse => "红圈",
             Self::Arrow => "箭头",
             Self::Freehand => "画笔",
+            Self::Eraser => "橡皮擦",
         }
     }
 }
@@ -49,8 +56,18 @@ pub struct ActiveAnnotation {
 }
 
 impl ActiveAnnotation {
-    /// Compute current opacity in `[0.0, 1.0]` using hold + quadratic ease-out fade curve.
+    /// Whether this stroke has a finite auto-fade lifetime (`hold_ms > 0`).
+    pub fn is_expiring(&self) -> bool {
+        self.stroke.hold_ms > 0
+    }
+
+    /// Compute current opacity in `[0.0, 1.0]`.
+    /// Strokes with `hold_ms == 0` persist at full opacity until erased or cleared.
     pub fn opacity_at(&self, now: Instant) -> f32 {
+        if self.stroke.hold_ms == 0 {
+            return 1.0;
+        }
+
         let fade_start = if self.stroke.in_progress {
             let stale_at = self.updated_at + STALE_IN_PROGRESS_TIMEOUT;
             if now < stale_at {
@@ -83,7 +100,7 @@ impl ActiveAnnotation {
     }
 }
 
-/// Manages active auto-fading screen annotations (used identically on both Controller & Host).
+/// Manages active screen annotations (used identically on both Controller & Host).
 #[derive(Debug, Default)]
 pub struct AnnotationStore {
     strokes: Vec<ActiveAnnotation>,
@@ -116,6 +133,9 @@ impl AnnotationStore {
                 Some(id) => self.strokes.retain(|s| s.stroke.display_id != id),
                 None => self.strokes.clear(),
             },
+            AnnotationCommand::Erase { stroke_ids } => {
+                self.strokes.retain(|s| !stroke_ids.contains(&s.stroke.id));
+            }
         }
     }
 
@@ -131,6 +151,56 @@ impl AnnotationStore {
 
     pub fn is_empty(&self) -> bool {
         self.strokes.is_empty()
+    }
+
+    /// Returns `true` only if any stored stroke uses finite auto-fade timing (`hold_ms > 0`).
+    pub fn has_expiring_strokes(&self) -> bool {
+        self.strokes.iter().any(ActiveAnnotation::is_expiring)
+    }
+
+    /// Hit-test strokes on `display_id` touched by an eraser segment `(from -> to)`.
+    ///
+    /// `aspect_ratio` is `display_width / display_height` (defaults cleanly if non-finite)
+    /// so the eraser radius stays circular across ultrawide/portrait screens.
+    pub fn hit_test_ids(
+        &self,
+        display_id: u32,
+        from: NormalizedPoint,
+        to: NormalizedPoint,
+        aspect_ratio: f32,
+        hit_radius: f32,
+    ) -> Vec<u64> {
+        let aspect = if aspect_ratio.is_finite() && aspect_ratio > 0.1 {
+            aspect_ratio
+        } else {
+            16.0 / 9.0
+        };
+        let radius = hit_radius.clamp(0.006, 0.12);
+        let seg_len = ((to.x - from.x) * aspect).hypot(to.y - from.y);
+        let steps = ((seg_len / (radius * 0.5)).ceil() as usize).clamp(1, 32);
+
+        let mut hit_ids = Vec::new();
+        for entry in &self.strokes {
+            if entry.stroke.display_id != display_id {
+                continue;
+            }
+            let stroke_pad = (entry.stroke.stroke_width / 900.0).clamp(0.002, 0.02);
+            let tol = radius + stroke_pad;
+            let mut touched = false;
+            for i in 0..=steps {
+                let t = (i as f32) / (steps as f32);
+                let px = from.x + (to.x - from.x) * t;
+                let py = from.y + (to.y - from.y) * t;
+                if point_hits_shape(&entry.stroke.shape, px, py, aspect, tol) {
+                    touched = true;
+                    break;
+                }
+            }
+            if touched {
+                hit_ids.push(entry.stroke.id);
+            }
+        }
+        hit_ids
     }
 
     /// Return `(stroke, opacity)` pairs currently visible on `display_id`.
@@ -161,10 +231,104 @@ impl AnnotationStore {
     }
 }
 
+fn point_to_segment_dist(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-8 {
+        return (px - ax).hypot(py - ay);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = ax + abx * t;
+    let proj_y = ay + aby * t;
+    (px - proj_x).hypot(py - proj_y)
+}
+
+fn point_hits_shape(
+    shape: &AnnotationShape,
+    px: f32,
+    py: f32,
+    aspect: f32,
+    tol: f32,
+) -> bool {
+    let spx = px * aspect;
+    let spy = py;
+    match shape {
+        AnnotationShape::Ellipse { start, end } => {
+            let cx = (start.x + end.x) * 0.5 * aspect;
+            let cy = (start.y + end.y) * 0.5;
+            let rx = (end.x - start.x).abs() * 0.5 * aspect;
+            let ry = (end.y - start.y).abs() * 0.5;
+            if rx < 0.004 && ry < 0.004 {
+                return (spx - cx).hypot(spy - cy) <= tol;
+            }
+            if rx < 0.004 {
+                return point_to_segment_dist(spx, spy, cx, cy - ry, cx, cy + ry) <= tol;
+            }
+            if ry < 0.004 {
+                return point_to_segment_dist(spx, spy, cx - rx, cy, cx + rx, cy) <= tol;
+            }
+            let dx = spx - cx;
+            let dy = spy - cy;
+            let k = (dx / rx).hypot(dy / ry);
+            if k < 1e-5 {
+                return rx.min(ry) <= tol;
+            }
+            let gx = dx / (rx * rx);
+            let gy = dy / (ry * ry);
+            let grad = gx.hypot(gy);
+            if grad <= 1e-6 {
+                return rx.min(ry) <= tol;
+            }
+            let dist = ((k - 1.0).abs() * k) / grad;
+            dist <= tol
+        }
+        AnnotationShape::Arrow { start, end } => {
+            let ax = start.x * aspect;
+            let ay = start.y;
+            let bx = end.x * aspect;
+            let by = end.y;
+            if point_to_segment_dist(spx, spy, ax, ay, bx, by) <= tol {
+                return true;
+            }
+            // Also check arrowhead wing area near the tip
+            (spx - bx).hypot(spy - by) <= tol + 0.014
+        }
+        AnnotationShape::Freehand { points } => {
+            if points.is_empty() {
+                return false;
+            }
+            if points.len() == 1 {
+                return (spx - points[0].x * aspect).hypot(spy - points[0].y) <= tol;
+            }
+            for w in points.windows(2) {
+                let d = point_to_segment_dist(
+                    spx,
+                    spy,
+                    w[0].x * aspect,
+                    w[0].y,
+                    w[1].x * aspect,
+                    w[1].y,
+                );
+                if d <= tol {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entangle_proto::{AnnotationShape, NormalizedPoint};
 
     fn sample_stroke(id: u64, display_id: u32, in_progress: bool) -> AnnotationStroke {
         AnnotationStroke {
@@ -180,6 +344,125 @@ mod tests {
             hold_ms: 3_000,
             fade_ms: 1_000,
         }
+    }
+
+    fn persistent_stroke(id: u64, display_id: u32, shape: AnnotationShape) -> AnnotationStroke {
+        AnnotationStroke {
+            id,
+            display_id,
+            shape,
+            color_rgba: DEFAULT_ANNOTATION_COLOR_RGBA,
+            stroke_width: 4.5,
+            in_progress: false,
+            hold_ms: 0,
+            fade_ms: 0,
+        }
+    }
+
+    #[test]
+    fn persistent_strokes_never_expire_and_can_be_erased_or_cleared() {
+        let t0 = Instant::now();
+        let mut store = AnnotationStore::default();
+        store.apply_command(
+            AnnotationCommand::Upsert(persistent_stroke(
+                1,
+                1,
+                AnnotationShape::Ellipse {
+                    start: NormalizedPoint::new(0.2, 0.2),
+                    end: NormalizedPoint::new(0.6, 0.6),
+                },
+            )),
+            t0,
+        );
+        store.apply_command(
+            AnnotationCommand::Upsert(persistent_stroke(
+                2,
+                1,
+                AnnotationShape::Arrow {
+                    start: NormalizedPoint::new(0.1, 0.8),
+                    end: NormalizedPoint::new(0.4, 0.8),
+                },
+            )),
+            t0,
+        );
+        store.apply_command(
+            AnnotationCommand::Upsert(persistent_stroke(
+                3,
+                1,
+                AnnotationShape::Freehand {
+                    points: vec![
+                        NormalizedPoint::new(0.75, 0.2),
+                        NormalizedPoint::new(0.85, 0.4),
+                    ],
+                },
+            )),
+            t0,
+        );
+
+        assert!(!store.has_expiring_strokes());
+        // Still full opacity hours later
+        let later = t0 + Duration::from_secs(3600);
+        assert!(store.prune_expired(later));
+        assert_eq!(store.active_for_display(1, later).len(), 3);
+        assert_eq!(store.active_for_display(1, later)[0].1, 1.0);
+
+        // Clicking inside the large ellipse center does NOT erase its outline
+        assert!(store
+            .hit_test_ids(
+                1,
+                NormalizedPoint::new(0.4, 0.4),
+                NormalizedPoint::new(0.4, 0.4),
+                16.0 / 9.0,
+                DEFAULT_ERASER_RADIUS,
+            )
+            .is_empty());
+
+        // Sweeping over the ellipse top edge hits stroke 1
+        assert_eq!(
+            store.hit_test_ids(
+                1,
+                NormalizedPoint::new(0.4, 0.18),
+                NormalizedPoint::new(0.4, 0.22),
+                16.0 / 9.0,
+                DEFAULT_ERASER_RADIUS,
+            ),
+            vec![1]
+        );
+        // Sweeping across the arrow hits stroke 2
+        assert_eq!(
+            store.hit_test_ids(
+                1,
+                NormalizedPoint::new(0.25, 0.78),
+                NormalizedPoint::new(0.25, 0.82),
+                16.0 / 9.0,
+                DEFAULT_ERASER_RADIUS,
+            ),
+            vec![2]
+        );
+        // Touching the freehand segment hits stroke 3
+        assert_eq!(
+            store.hit_test_ids(
+                1,
+                NormalizedPoint::new(0.8, 0.3),
+                NormalizedPoint::new(0.8, 0.3),
+                16.0 / 9.0,
+                DEFAULT_ERASER_RADIUS,
+            ),
+            vec![3]
+        );
+
+        // Erase only stroke 2
+        store.apply_command(AnnotationCommand::Erase { stroke_ids: vec![2] }, later);
+        let remaining: Vec<u64> = store
+            .active_for_display(1, later)
+            .into_iter()
+            .map(|(s, _)| s.id)
+            .collect();
+        assert_eq!(remaining, vec![1, 3]);
+
+        // Clear all removes everything
+        store.apply_command(AnnotationCommand::Clear { display_id: None }, later);
+        assert!(store.is_empty());
     }
 
     #[test]

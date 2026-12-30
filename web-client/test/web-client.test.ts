@@ -5,6 +5,7 @@ import {
   DEFAULT_ANNOTATION_FADE_MS,
   DEFAULT_ANNOTATION_HOLD_MS,
   DEFAULT_ANNOTATION_STROKE_WIDTH,
+  DEFAULT_ERASER_RADIUS,
   MAX_ANNOTATION_POINTS,
   appendFreehandPoint,
   cloneAnnotationStroke,
@@ -222,6 +223,86 @@ describe("web-client screen annotations", () => {
     store.clear(1);
     expect(store.activeForDisplay(1, 10_100)).toHaveLength(0);
     expect(store.activeForDisplay(2, 10_100)).toHaveLength(1);
+  });
+
+  it("keeps persistent strokes forever and supports eraser hit-testing and clearAll", () => {
+    const store = new AnnotationStore();
+    store.upsert(
+      {
+        id: 1,
+        display_id: 1,
+        shape: { kind: "ellipse", start: { x: 0.2, y: 0.2 }, end: { x: 0.6, y: 0.6 } },
+        color_rgba: [...ANNOTATION_COLOR_PRESETS[0].rgba],
+        stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+        in_progress: false,
+        hold_ms: DEFAULT_ANNOTATION_HOLD_MS,
+        fade_ms: DEFAULT_ANNOTATION_FADE_MS,
+      },
+      1_000,
+    );
+    store.upsert(
+      {
+        id: 2,
+        display_id: 1,
+        shape: { kind: "arrow", start: { x: 0.1, y: 0.8 }, end: { x: 0.4, y: 0.8 } },
+        color_rgba: [...ANNOTATION_COLOR_PRESETS[1].rgba],
+        stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+        in_progress: false,
+        hold_ms: 0,
+        fade_ms: 0,
+      },
+      1_000,
+    );
+    store.upsert(
+      {
+        id: 3,
+        display_id: 1,
+        shape: {
+          kind: "freehand",
+          points: [
+            { x: 0.75, y: 0.2 },
+            { x: 0.85, y: 0.4 },
+          ],
+        },
+        color_rgba: [...ANNOTATION_COLOR_PRESETS[2].rgba],
+        stroke_width: DEFAULT_ANNOTATION_STROKE_WIDTH,
+        in_progress: false,
+        hold_ms: 0,
+        fade_ms: 0,
+      },
+      1_000,
+    );
+
+    expect(DEFAULT_ANNOTATION_HOLD_MS).toBe(0);
+    expect(store.hasExpiringStrokes()).toBe(false);
+    // Still full opacity hours later
+    const hoursLater = 1_000 + 3_600_000;
+    expect(store.pruneExpired(hoursLater)).toBe(true);
+    expect(store.activeForDisplay(1, hoursLater)).toHaveLength(3);
+    expect(store.activeForDisplay(1, hoursLater)[0]?.opacity).toBe(1);
+
+    // Center of large ellipse does not erase its perimeter
+    expect(
+      store.hitTestIds(1, { x: 0.4, y: 0.4 }, { x: 0.4, y: 0.4 }, 16 / 9, DEFAULT_ERASER_RADIUS),
+    ).toEqual([]);
+    // Dragging across ellipse top edge hits stroke 1
+    expect(
+      store.hitTestIds(1, { x: 0.4, y: 0.18 }, { x: 0.4, y: 0.22 }, 16 / 9, DEFAULT_ERASER_RADIUS),
+    ).toEqual([1]);
+    // Dragging across arrow hits stroke 2
+    expect(
+      store.hitTestIds(1, { x: 0.25, y: 0.78 }, { x: 0.25, y: 0.82 }, 16 / 9, DEFAULT_ERASER_RADIUS),
+    ).toEqual([2]);
+    // Clicking freehand stroke hits stroke 3
+    expect(
+      store.hitTestIds(1, { x: 0.8, y: 0.3 }, { x: 0.8, y: 0.3 }, 16 / 9, DEFAULT_ERASER_RADIUS),
+    ).toEqual([3]);
+
+    expect(store.erase([2])).toBe(true);
+    expect(store.activeForDisplay(1, hoursLater).map((s) => s.stroke.id)).toEqual([1, 3]);
+
+    store.clearAll();
+    expect(store.isEmpty()).toBe(true);
   });
 
   it("filters close freehand points, clamps bounds, and respects MAX_ANNOTATION_POINTS", () => {

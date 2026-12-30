@@ -668,6 +668,14 @@ export class EntangleWebSession {
     });
   }
 
+  sendAnnotationErase(strokeIds: number[]): void {
+    if (strokeIds.length === 0) return;
+    this.sendControl({
+      type: "annotation_erase",
+      stroke_ids: strokeIds,
+    });
+  }
+
   sendAnnotationClear(displayId: number | null): void {
     this.sendControl({
       type: "annotation_clear",

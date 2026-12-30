@@ -6,7 +6,7 @@
  * and hold + quadratic ease-out fade timing.
  */
 
-export type AnnotationTool = "ellipse" | "arrow" | "freehand";
+export type AnnotationTool = "ellipse" | "arrow" | "freehand" | "eraser";
 
 export interface NormalizedPoint {
   x: number;
@@ -38,10 +38,12 @@ export interface AnnotationColorPreset {
 }
 
 export const MAX_ANNOTATION_POINTS = 128;
-export const MAX_ACTIVE_STROKES = 64;
-export const DEFAULT_ANNOTATION_HOLD_MS = 3_500;
-export const DEFAULT_ANNOTATION_FADE_MS = 1_500;
+export const MAX_ACTIVE_STROKES = 256;
+/** `0` means persist indefinitely until erased or cleared. */
+export const DEFAULT_ANNOTATION_HOLD_MS = 0;
+export const DEFAULT_ANNOTATION_FADE_MS = 0;
 export const DEFAULT_ANNOTATION_STROKE_WIDTH = 4.5;
+export const DEFAULT_ERASER_RADIUS = 0.022;
 export const STALE_IN_PROGRESS_TIMEOUT_MS = 15_000;
 export const FREEHAND_MIN_POINT_DIST = 0.004;
 
@@ -60,6 +62,8 @@ export function annotationToolLabel(tool: AnnotationTool): string {
       return "箭头";
     case "freehand":
       return "画笔";
+    case "eraser":
+      return "橡皮擦";
   }
 }
 
@@ -118,13 +122,20 @@ interface ActiveAnnotation {
   completedAtMs: number | null;
 }
 
-/** Compute stroke opacity in `[0, 1]` using hold + quadratic ease-out fade curve. */
+/**
+ * Compute stroke opacity in `[0, 1]`.
+ * Strokes with `hold_ms === 0` persist indefinitely at full opacity until erased or cleared.
+ */
 export function computeAnnotationOpacity(
   stroke: AnnotationStroke,
   updatedAtMs: number,
   completedAtMs: number | null,
   nowMs: number,
 ): number {
+  if (stroke.hold_ms === 0) {
+    return 1.0;
+  }
+
   let fadeStartMs: number;
   if (stroke.in_progress) {
     const staleAtMs = updatedAtMs + STALE_IN_PROGRESS_TIMEOUT_MS;
@@ -151,7 +162,7 @@ export function computeAnnotationOpacity(
 }
 
 /**
- * Manages active auto-fading screen annotations for the Web Controller preview overlay.
+ * Manages active screen annotations for the Web Controller preview overlay.
  */
 export class AnnotationStore {
   private strokes: ActiveAnnotation[] = [];
@@ -176,6 +187,14 @@ export class AnnotationStore {
     });
   }
 
+  erase(strokeIds: readonly number[]): boolean {
+    if (strokeIds.length === 0) return false;
+    const removeSet = new Set(strokeIds);
+    const before = this.strokes.length;
+    this.strokes = this.strokes.filter((s) => !removeSet.has(s.stroke.id));
+    return this.strokes.length !== before;
+  }
+
   clear(displayId: number | null): void {
     if (displayId === null) {
       this.strokes = [];
@@ -190,6 +209,48 @@ export class AnnotationStore {
 
   isEmpty(): boolean {
     return this.strokes.length === 0;
+  }
+
+  /** Returns `true` only if any stored stroke uses finite auto-fade timing (`hold_ms > 0`). */
+  hasExpiringStrokes(): boolean {
+    return this.strokes.some((s) => s.stroke.hold_ms > 0);
+  }
+
+  /**
+   * Hit-test strokes on `displayId` touched by an eraser drag segment `(from -> to)`.
+   */
+  hitTestIds(
+    displayId: number,
+    from: NormalizedPoint,
+    to: NormalizedPoint,
+    aspectRatio: number,
+    hitRadius = DEFAULT_ERASER_RADIUS,
+  ): number[] {
+    const aspect = Number.isFinite(aspectRatio) && aspectRatio > 0.1 ? aspectRatio : 16 / 9;
+    const radius = Math.max(0.006, Math.min(0.12, hitRadius));
+    const segLen = Math.hypot((to.x - from.x) * aspect, to.y - from.y);
+    const steps = Math.max(1, Math.min(32, Math.ceil(segLen / (radius * 0.5))));
+
+    const hitIds: number[] = [];
+    for (const entry of this.strokes) {
+      if (entry.stroke.display_id !== displayId) continue;
+      const strokePad = Math.max(0.002, Math.min(0.02, entry.stroke.stroke_width / 900));
+      const tol = radius + strokePad;
+      let touched = false;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const px = from.x + (to.x - from.x) * t;
+        const py = from.y + (to.y - from.y) * t;
+        if (pointHitsShape(entry.stroke.shape, px, py, aspect, tol)) {
+          touched = true;
+          break;
+        }
+      }
+      if (touched) {
+        hitIds.push(entry.stroke.id);
+      }
+    }
+    return hitIds;
   }
 
   /** Remove fully faded strokes and return whether any strokes remain active. */
@@ -475,4 +536,89 @@ function drawFreehandStroke(
   ctx.strokeStyle = color;
   ctx.lineWidth = lineWidth;
   ctx.stroke();
+}
+
+function pointToSegmentDist(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-8) {
+    return Math.hypot(px - ax, py - ay);
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq));
+  return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+}
+
+function pointHitsShape(
+  shape: AnnotationShape,
+  px: number,
+  py: number,
+  aspect: number,
+  tol: number,
+): boolean {
+  const spx = px * aspect;
+  const spy = py;
+  if (shape.kind === "ellipse") {
+    const cx = (shape.start.x + shape.end.x) * 0.5 * aspect;
+    const cy = (shape.start.y + shape.end.y) * 0.5;
+    const rx = Math.abs(shape.end.x - shape.start.x) * 0.5 * aspect;
+    const ry = Math.abs(shape.end.y - shape.start.y) * 0.5;
+    if (rx < 0.004 && ry < 0.004) {
+      return Math.hypot(spx - cx, spy - cy) <= tol;
+    }
+    if (rx < 0.004) {
+      return pointToSegmentDist(spx, spy, cx, cy - ry, cx, cy + ry) <= tol;
+    }
+    if (ry < 0.004) {
+      return pointToSegmentDist(spx, spy, cx - rx, cy, cx + rx, cy) <= tol;
+    }
+    const dx = spx - cx;
+    const dy = spy - cy;
+    const k = Math.hypot(dx / rx, dy / ry);
+    if (k < 1e-5) {
+      return Math.min(rx, ry) <= tol;
+    }
+    const gx = dx / (rx * rx);
+    const gy = dy / (ry * ry);
+    const grad = Math.hypot(gx, gy);
+    if (grad <= 1e-6) {
+      return Math.min(rx, ry) <= tol;
+    }
+    const dist = (Math.abs(k - 1) * k) / grad;
+    return dist <= tol;
+  }
+  if (shape.kind === "arrow") {
+    const ax = shape.start.x * aspect;
+    const ay = shape.start.y;
+    const bx = shape.end.x * aspect;
+    const by = shape.end.y;
+    if (pointToSegmentDist(spx, spy, ax, ay, bx, by) <= tol) {
+      return true;
+    }
+    return Math.hypot(spx - bx, spy - by) <= tol + 0.014;
+  }
+  const pts = shape.points;
+  if (pts.length === 0) return false;
+  if (pts.length === 1) {
+    return Math.hypot(spx - pts[0].x * aspect, spy - pts[0].y) <= tol;
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = pointToSegmentDist(
+      spx,
+      spy,
+      pts[i].x * aspect,
+      pts[i].y,
+      pts[i + 1].x * aspect,
+      pts[i + 1].y,
+    );
+    if (d <= tol) return true;
+  }
+  return false;
 }

@@ -216,8 +216,8 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 p,
             ),
             toggle_row(
-                "允许主控端在屏幕绘制渐隐批注",
-                "允许远程协助方在本机屏幕上绘制红圈、箭头或画笔批注（鼠标点击穿透、自动渐隐，断连立即清除）",
+                "允许主控端在屏幕绘制批注",
+                "允许远程协助方在本机屏幕上绘制红圈、箭头或画笔批注（鼠标点击穿透、支持橡皮擦与一键清除，断连立即清除）",
                 app.config.allow_screen_annotation,
                 Message::SettingToggleAllowScreenAnnotation,
                 p,

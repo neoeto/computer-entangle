@@ -5,11 +5,13 @@ import {
   DEFAULT_ANNOTATION_FADE_MS,
   DEFAULT_ANNOTATION_HOLD_MS,
   DEFAULT_ANNOTATION_STROKE_WIDTH,
+  DEFAULT_ERASER_RADIUS,
   appendFreehandPoint,
   cloneAnnotationStroke,
   renderAnnotationsToCanvas,
   type AnnotationStroke,
   type AnnotationTool,
+  type NormalizedPoint,
   type RgbaColor,
 } from "./annotation";
 import { attachCanvasInput, detectBrowserOs, mapClientCoordsToNormalized } from "./input";
@@ -117,6 +119,7 @@ class EntangleWebApp {
   private nextAnnotationId = 1;
   private activeDragStroke: AnnotationStroke | null = null;
   private activeDragPointerId: number | null = null;
+  private lastEraserPoint: NormalizedPoint | null = null;
   private lastAnnotationSendMs = 0;
   private annotationRafId: number | null = null;
   private remoteCanvas: HTMLCanvasElement | null = null;
@@ -506,6 +509,7 @@ class EntangleWebApp {
         this.annotationStore.clearAll();
         this.activeDragStroke = null;
         this.activeDragPointerId = null;
+        this.lastEraserPoint = null;
 
         saveRecentDevice({
           deviceId: info.hostDeviceId,
@@ -610,7 +614,7 @@ class EntangleWebApp {
           <button class="tb-btn" id="btn-scale" title="切换窗口适配 / 1:1 原画">适配窗口</button>
           <button class="tb-btn active" id="btn-keymap" title="macOS 与 Windows 自动互换 Cmd/Ctrl">智能 Cmd↔Ctrl</button>
           <button class="tb-btn" id="btn-viewonly" title="仅观看，拦截本地键鼠发送">仅观看</button>
-          <button class="tb-btn" id="btn-annotate" title="在远端屏幕上绘制红圈、箭头或画笔标注（双端同步、自动渐隐）">标注</button>
+          <button class="tb-btn" id="btn-annotate" title="在远端屏幕上绘制持久标注（红圈 / 箭头 / 画笔 / 橡皮擦 / 一键清除）">标注</button>
           <button class="tb-btn" id="btn-shortcuts" title="发送远端系统组合键">快捷组合键</button>
           <button class="tb-btn" id="btn-clipboard" title="收发双向文本剪贴板">剪贴板</button>
           <button class="tb-btn" id="btn-screenshot" title="保存当前远端原画截图">截屏</button>
@@ -946,6 +950,7 @@ class EntangleWebApp {
       btn.textContent = enabled ? "标注中" : "标注";
     }
     this.annotationCanvas?.classList.toggle("active", enabled);
+    this.annotationCanvas?.classList.toggle("eraser", enabled && this.annotationTool === "eraser");
 
     if (enabled) {
       if (this.activeModal !== "none") {
@@ -955,9 +960,10 @@ class EntangleWebApp {
       session.sendControl({ type: "release_all" });
       this.syncAnnotationOverlayGeometry();
       this.renderAnnotationBar(session);
-      this.showToast("已进入屏幕标注模式（拖动绘制，双端同步，按 Esc 退出）");
+      this.showToast("已进入屏幕标注模式（支持持久标注、橡皮擦与一键清除，按 Esc 退出）");
     } else {
       this.finishActiveAnnotationStroke(session, null);
+      this.lastEraserPoint = null;
       this.renderAnnotationBar(session);
       imeInput?.focus({ preventScroll: true });
     }
@@ -1032,13 +1038,36 @@ class EntangleWebApp {
             </svg>
             <span>画笔</span>
           </button>
+          <button
+            type="button"
+            class="tb-btn ${this.annotationTool === "eraser" ? "active" : ""}"
+            data-annot-tool="eraser"
+            title="橡皮擦：点击或滑过标注即可局部擦除"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path>
+              <path d="M22 21H7"></path>
+              <path d="m5 11 9 9"></path>
+            </svg>
+            <span>橡皮擦</span>
+          </button>
           <span class="toolbar-divider"></span>
           <div class="annotation-swatches">${swatchesHtml}</div>
           <span class="toolbar-divider"></span>
-          <button type="button" class="tb-btn" id="btn-annot-clear" title="清除当前屏幕所有标注">清除</button>
+          <button type="button" class="tb-btn" id="btn-annot-clear" title="清除所有标注内容">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+            </svg>
+            <span>清除</span>
+          </button>
           <button type="button" class="tb-btn danger" id="btn-annot-exit" title="退出标注模式 (Esc)">退出 (Esc)</button>
         </div>
-        <div class="annotation-hint">直接在画面上拖动绘制，双端同步显示 · 3.5 秒后自动渐隐</div>
+        <div class="annotation-hint">${
+          this.annotationTool === "eraser"
+            ? "按住并拖动滑过标注即可局部擦除 · 点击「清除」可清空全部标注"
+            : "直接在画面上拖动绘制，双端持久同步 · 可用橡皮擦局部擦除或一键清除"
+        }</div>
       </div>
     `;
 
@@ -1047,6 +1076,8 @@ class EntangleWebApp {
         const tool = btn.dataset.annotTool as AnnotationTool | undefined;
         if (!tool) return;
         this.annotationTool = tool;
+        this.lastEraserPoint = null;
+        this.annotationCanvas?.classList.toggle("eraser", this.annotationMode && tool === "eraser");
         this.renderAnnotationBar(session);
       });
     });
@@ -1064,8 +1095,9 @@ class EntangleWebApp {
     barRoot.querySelector("#btn-annot-clear")?.addEventListener("click", () => {
       this.activeDragStroke = null;
       this.activeDragPointerId = null;
-      this.annotationStore.clear(this.activeDisplayId);
-      session.sendAnnotationClear(this.activeDisplayId);
+      this.lastEraserPoint = null;
+      this.annotationStore.clearAll();
+      session.sendAnnotationClear(null);
       this.renderAnnotationFrame();
     });
 
@@ -1088,6 +1120,27 @@ class EntangleWebApp {
       return coords ? { x: coords.nx, y: coords.ny } : null;
     };
 
+    const getAspectRatio = () => {
+      const w = videoCanvas.clientWidth || videoCanvas.width;
+      const h = videoCanvas.clientHeight || videoCanvas.height;
+      return w > 0 && h > 0 ? w / h : 16 / 9;
+    };
+
+    const eraseSegment = (from: NormalizedPoint, to: NormalizedPoint) => {
+      const hitIds = this.annotationStore.hitTestIds(
+        this.activeDisplayId,
+        from,
+        to,
+        getAspectRatio(),
+        DEFAULT_ERASER_RADIUS,
+      );
+      if (hitIds.length > 0) {
+        this.annotationStore.erase(hitIds);
+        session.sendAnnotationErase(hitIds);
+        this.ensureAnnotationLoop();
+      }
+    };
+
     const onPointerDown = (e: PointerEvent) => {
       if (!this.annotationMode || this.activeModal !== "none") return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -1097,6 +1150,15 @@ class EntangleWebApp {
       this.syncAnnotationOverlayGeometry();
       const pt = getPoint(e.clientX, e.clientY);
       if (!pt) return;
+
+      if (this.annotationTool === "eraser") {
+        this.activeDragStroke = null;
+        this.activeDragPointerId = e.pointerId;
+        this.lastEraserPoint = pt;
+        overlay.setPointerCapture?.(e.pointerId);
+        eraseSegment(pt, pt);
+        return;
+      }
 
       const id = this.nextAnnotationId;
       this.nextAnnotationId = this.nextAnnotationId >= Number.MAX_SAFE_INTEGER ? 1 : this.nextAnnotationId + 1;
@@ -1130,7 +1192,19 @@ class EntangleWebApp {
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (!this.annotationMode || !this.activeDragStroke || e.pointerId !== this.activeDragPointerId) {
+      if (!this.annotationMode || e.pointerId !== this.activeDragPointerId) {
+        return;
+      }
+      if (this.annotationTool === "eraser" && this.lastEraserPoint) {
+        e.preventDefault();
+        const pt = getPoint(e.clientX, e.clientY);
+        if (!pt) return;
+        const prev = this.lastEraserPoint;
+        this.lastEraserPoint = pt;
+        eraseSegment(prev, pt);
+        return;
+      }
+      if (!this.activeDragStroke) {
         return;
       }
       e.preventDefault();
@@ -1159,9 +1233,19 @@ class EntangleWebApp {
     };
 
     const onPointerUpOrCancel = (e: PointerEvent) => {
-      if (!this.activeDragStroke || e.pointerId !== this.activeDragPointerId) return;
+      if (e.pointerId !== this.activeDragPointerId) return;
       e.preventDefault();
       const pt = getPoint(e.clientX, e.clientY);
+      if (this.annotationTool === "eraser") {
+        const prev = this.lastEraserPoint;
+        this.lastEraserPoint = null;
+        this.activeDragPointerId = null;
+        if (prev && pt) {
+          eraseSegment(prev, pt);
+        }
+        return;
+      }
+      if (!this.activeDragStroke) return;
       this.finishActiveAnnotationStroke(session, pt);
     };
 
@@ -1242,11 +1326,17 @@ class EntangleWebApp {
   }
 
   private ensureAnnotationLoop(): void {
+    // Persistent strokes (`hold_ms === 0`) do not need a continuous RAF animation loop:
+    // render immediately and only keep RAF ticking if any legacy expiring strokes exist.
+    this.renderAnnotationFrame(performance.now());
+    if (!this.annotationStore.hasExpiringStrokes()) {
+      return;
+    }
     if (this.annotationRafId !== null) return;
     const tick = () => {
       this.annotationRafId = null;
       const stillActive = this.renderAnnotationFrame(performance.now());
-      if (stillActive) {
+      if (stillActive && this.annotationStore.hasExpiringStrokes()) {
         this.annotationRafId = requestAnimationFrame(tick);
       }
     };
@@ -1287,6 +1377,7 @@ class EntangleWebApp {
     this.annotationMode = false;
     this.activeDragStroke = null;
     this.activeDragPointerId = null;
+    this.lastEraserPoint = null;
     this.annotationStore.clearAll();
     this.remoteCanvas = null;
     this.annotationCanvas = null;
