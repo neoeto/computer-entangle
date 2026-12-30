@@ -73,6 +73,71 @@ function escapeHtml(s: string): string {
     .replaceAll('"', "&quot;");
 }
 
+type SessionPopover = "none" | "display" | "input" | "tools" | "telemetry";
+type ScaleMode = "fit" | "actual" | "stretch";
+
+const ICONS = {
+  monitor: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`,
+  keyboard: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>`,
+  grid: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>`,
+  penTool: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/><circle cx="11" cy="11" r="2"/></svg>`,
+  eye: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
+  eyeOff: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`,
+  chevronDown: `<svg class="tb-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  chevronUp: `<svg class="tb-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`,
+  collapseUp: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`,
+  maximize: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`,
+  minimize: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`,
+  clipboard: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>`,
+  camera: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`,
+  lock: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+  sliders: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,
+  zap: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+  fitScreen: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h2v2M17 15h-2v-2"/></svg>`,
+  checkCircle: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
+};
+
+function qualityLabel(q: QualityPreset): string {
+  switch (q) {
+    case "ultra":
+      return "超清";
+    case "balanced":
+      return "均衡";
+    case "low_latency":
+      return "低延迟";
+    default:
+      return "自动";
+  }
+}
+
+function fpsCapHint(cap: number | null): string {
+  switch (cap) {
+    case null:
+      return "跟随屏幕与画质";
+    case 60:
+      return "≤ 60 fps";
+    case 30:
+      return "≤ 30 fps · 省带宽";
+    case 20:
+      return "≤ 20 fps · 较省流";
+    case 15:
+      return "≤ 15 fps · 极致省流";
+    default:
+      return `≤ ${cap} fps`;
+  }
+}
+
+function scaleModeLabel(mode: ScaleMode): string {
+  switch (mode) {
+    case "actual":
+      return "1:1 原寸";
+    case "stretch":
+      return "拉伸铺满";
+    default:
+      return "等比适应";
+  }
+}
+
 class EntangleWebApp {
   private root: HTMLElement;
   private themeMode: WebThemeMode;
@@ -92,22 +157,34 @@ class EntangleWebApp {
   };
 
   // Active session state
+  private activeSession: EntangleWebSession | null = null;
   private detachInput: (() => void) | null = null;
   private detachAnnotation: (() => void) | null = null;
+  private detachFullscreen: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private hostDeviceId = "";
   private hostName = "";
   private hostOs = "";
+  private activeRoute: "lan" | "wan" = "wan";
   private displays: DisplayInfo[] = [];
   private activeDisplayId = 1;
   private quality: QualityPreset = "auto";
   private maxFpsCap: number | null = null;
-  private scaleMode: "fit" | "actual" = "fit";
+  private scaleMode: ScaleMode = "fit";
   private keyMapMode: "smart" | "raw" = "smart";
   private viewOnly = false;
-  private toolbarPinned = true;
   private toolbarVisible = true;
-  private activeModal: "none" | "clipboard" | "shortcuts" = "none";
+  private activePopover: SessionPopover = "none";
+  private activeModal: "none" | "clipboard" = "none";
   private remoteClipboardText = "";
+  private latestTelemetry = {
+    fps: 0,
+    kbps: 0,
+    width: 0,
+    height: 0,
+    codecLabel: "H.264 WebCodecs",
+    rttMs: 0,
+  };
   private toastText = "";
   private toastTimer: number | null = null;
 
@@ -158,11 +235,15 @@ class EntangleWebApp {
     }
   }
 
-  private toggleTheme(): void {
-    this.themeMode = cycleWebThemeMode(this.themeMode);
+  private setThemeMode(mode: WebThemeMode): void {
+    this.themeMode = mode;
     saveWebThemeMode(this.themeMode);
     applyWebTheme(this.themeMode);
     this.syncThemeToggleUi();
+  }
+
+  private toggleTheme(): void {
+    this.setThemeMode(cycleWebThemeMode(this.themeMode));
   }
 
   private syncThemeToggleUi(): void {
@@ -173,10 +254,8 @@ class EntangleWebApp {
       connectBtn.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
       connectBtn.title = `外观主题：${label}（点击切换）`;
     }
-    const tbBtn = this.root.querySelector<HTMLButtonElement>("#btn-theme");
-    if (tbBtn) {
-      tbBtn.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
-      tbBtn.title = `外观主题：${label}（点击切换）`;
+    if (this.activePopover === "tools" && this.activeSession) {
+      this.renderSessionPopover(this.activeSession);
     }
   }
 
@@ -497,19 +576,32 @@ class EntangleWebApp {
       },
       onConnected: (info) => {
         this.connecting = false;
+        this.activeSession = session;
+        this.hostDeviceId = info.hostDeviceId;
         this.hostName = info.hostName;
         this.hostOs = info.hostOs;
+        this.activeRoute = isLanMode ? "lan" : "wan";
         this.displays = info.displays;
         const primary = info.displays.find((d) => d.is_primary) ?? info.displays[0];
         this.activeDisplayId = primary?.id ?? 1;
         this.quality = "auto";
         this.viewOnly = false;
+        this.toolbarVisible = true;
+        this.activePopover = "none";
         this.activeModal = "none";
         this.annotationMode = false;
         this.annotationStore.clearAll();
         this.activeDragStroke = null;
         this.activeDragPointerId = null;
         this.lastEraserPoint = null;
+        this.latestTelemetry = {
+          fps: 0,
+          kbps: 0,
+          width: 0,
+          height: 0,
+          codecLabel: "H.264 WebCodecs",
+          rttMs: 0,
+        };
 
         saveRecentDevice({
           deviceId: info.hostDeviceId,
@@ -529,7 +621,10 @@ class EntangleWebApp {
       },
       onDisplaysUpdated: (displays) => {
         this.displays = displays;
-        this.refreshDisplaySelector();
+        this.renderToolbar(session);
+        if (this.activePopover === "display") {
+          this.renderSessionPopover(session);
+        }
       },
       onCursorUpdate: (visible, cssCursor) => {
         canvas.style.cursor = visible ? cssCursor : "none";
@@ -541,15 +636,11 @@ class EntangleWebApp {
             // Browser may require user gesture; text remains available in Clipboard modal
           });
         }
-        this.showToast("收到远端剪贴板文本（可点击「剪贴板」查看或直接粘贴）");
+        this.showToast("收到远端剪贴板文本（可在「控制 → 双向文本剪贴板」查看或直接粘贴）");
       },
       onTelemetry: (stats) => {
-        const hud = this.root.querySelector("#hud-metrics");
-        if (hud) {
-          const res = stats.width > 0 ? `${stats.width}×${stats.height} · ` : "";
-          const mbps = (stats.kbps / 1000).toFixed(1);
-          hud.textContent = `${res}${stats.rttMs}ms · ${stats.fps.toFixed(0)}fps · ${mbps}M · E2EE`;
-        }
+        this.latestTelemetry = stats;
+        this.updateTelemetryUi();
       },
       onDisconnected: (reason) => {
         this.teardownSessionView();
@@ -587,61 +678,21 @@ class EntangleWebApp {
   private mountSessionView(canvas: HTMLCanvasElement, session: EntangleWebSession): void {
     this.root.innerHTML = `
       <div class="viewer-shell" id="viewer-shell">
-        <div class="toolbar-reveal-zone" id="toolbar-reveal"></div>
-        <header class="toolbar" id="viewer-toolbar">
-          <div class="host-badge" title="远端系统：${escapeHtml(this.hostOs)}">
-            <span class="pill-dot"></span>
-            <span>${escapeHtml(this.hostName)}</span>
-          </div>
-          <span class="hud-metrics" id="hud-metrics">同步画面中...</span>
-          <span class="toolbar-divider"></span>
-
-          <select class="tb-select" id="display-select" title="切换远端显示器"></select>
-          <select class="tb-select" id="quality-select" title="画质与码率档位">
-            <option value="auto">画质: 自动</option>
-            <option value="ultra">画质: 超清原画</option>
-            <option value="balanced">画质: 流畅均衡</option>
-            <option value="low_latency">画质: 极速低延迟</option>
-          </select>
-          <select class="tb-select" id="fps-select" title="最高帧率上限（降低帧率可同步节省带宽）">
-            <option value="auto">帧率: 自动</option>
-            <option value="60">帧率: ≤ 60 fps</option>
-            <option value="30">帧率: ≤ 30 fps</option>
-            <option value="20">帧率: ≤ 20 fps</option>
-            <option value="15">帧率: ≤ 15 fps</option>
-          </select>
-
-          <button class="tb-btn" id="btn-scale" title="切换窗口适配 / 1:1 原画">适配窗口</button>
-          <button class="tb-btn active" id="btn-keymap" title="macOS 与 Windows 自动互换 Cmd/Ctrl">智能 Cmd↔Ctrl</button>
-          <button class="tb-btn" id="btn-viewonly" title="仅观看，拦截本地键鼠发送">仅观看</button>
-          <button class="tb-btn" id="btn-annotate" title="在远端屏幕上绘制持久标注（红圈 / 箭头 / 画笔 / 橡皮擦 / 一键清除）">标注</button>
-          <button class="tb-btn" id="btn-shortcuts" title="发送远端系统组合键">快捷组合键</button>
-          <button class="tb-btn" id="btn-clipboard" title="收发双向文本剪贴板">剪贴板</button>
-          <button class="tb-btn" id="btn-screenshot" title="保存当前远端原画截图">截屏</button>
-          <button class="tb-btn" id="btn-fullscreen" title="全屏显示">全屏</button>
-          <button
-            class="tb-btn"
-            id="btn-theme"
-            title="外观主题：${escapeHtml(themeModeLabel(this.themeMode))}（点击切换）"
-          >
-            ${themeModeIconSvg(this.themeMode)}<span>${escapeHtml(themeModeLabel(this.themeMode))}</span>
-          </button>
-          <button class="tb-btn active" id="btn-pin" title="固定/自动隐藏工具栏">固定栏</button>
-          <button class="tb-btn danger" id="btn-disconnect">断开</button>
-        </header>
-
-        <main class="stage fit" id="video-stage"></main>
-        <div id="annotation-bar-root"></div>
+        <header class="session-toolbar" id="viewer-toolbar"></header>
+        <div class="viewer-body" id="viewer-body">
+          <main class="stage fit" id="video-stage"></main>
+          <div id="collapsed-pill-root"></div>
+          <div id="popover-root"></div>
+          <div id="annotation-bar-root"></div>
+          <div id="modal-root"></div>
+          <div id="toast-root"></div>
+        </div>
         <input class="ime-proxy" id="ime-proxy" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
-        <div id="modal-root"></div>
-        <div id="toast-root"></div>
       </div>
     `;
 
     const stage = this.root.querySelector<HTMLElement>("#video-stage")!;
     const imeInput = this.root.querySelector<HTMLInputElement>("#ime-proxy")!;
-    const toolbar = this.root.querySelector<HTMLElement>("#viewer-toolbar")!;
-    const revealZone = this.root.querySelector<HTMLElement>("#toolbar-reveal")!;
     const annotationCanvas = document.createElement("canvas");
     annotationCanvas.className = "annotation-canvas";
     this.remoteCanvas = canvas;
@@ -649,11 +700,12 @@ class EntangleWebApp {
     stage.appendChild(canvas);
     stage.appendChild(annotationCanvas);
 
-    this.refreshDisplaySelector();
+    this.renderToolbar(session);
+    this.renderCollapsedPill(session);
 
     this.detachInput = attachCanvasInput(canvas, imeInput, {
       isViewOnly: () => this.viewOnly,
-      isModalOpen: () => this.activeModal !== "none",
+      isModalOpen: () => this.activeModal !== "none" || this.activePopover !== "none",
       isAnnotating: () => this.annotationMode,
       getKeyMapMode: () => this.keyMapMode,
       getActiveDisplayId: () => this.activeDisplayId,
@@ -708,97 +760,571 @@ class EntangleWebApp {
 
     this.detachAnnotation = this.attachAnnotationHandlers(annotationCanvas, canvas, session);
 
-    // Auto-hide toolbar hover logic
-    const setTbVisible = (vis: boolean) => {
-      this.toolbarVisible = vis || this.toolbarPinned;
-      toolbar.classList.toggle("hidden", !this.toolbarVisible);
+    const onFullscreenChange = () => {
+      this.renderToolbar(session);
+      requestAnimationFrame(() => {
+        this.syncAnnotationOverlayGeometry();
+        this.renderAnnotationFrame();
+      });
     };
-    revealZone.addEventListener("mouseenter", () => setTbVisible(true));
-    toolbar.addEventListener("mouseleave", () => {
-      if (!this.toolbarPinned) setTbVisible(false);
-    });
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    this.detachFullscreen = () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
 
-    // Wire controls
-    const dispSel = this.root.querySelector<HTMLSelectElement>("#display-select")!;
-    dispSel.addEventListener("change", () => {
-      this.finishActiveAnnotationStroke(session, null);
-      this.activeDisplayId = Number(dispSel.value);
-      session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
-      this.renderAnnotationFrame();
-      this.showToast(`已切换至显示器 #${this.activeDisplayId}`);
-    });
+    imeInput.focus({ preventScroll: true });
+  }
 
-    const qualSel = this.root.querySelector<HTMLSelectElement>("#quality-select")!;
-    qualSel.value = this.quality;
-    qualSel.addEventListener("change", () => {
-      this.quality = qualSel.value as QualityPreset;
-      session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
-    });
+  private getTelemetrySeverity(): "good" | "warn" | "bad" {
+    const rtt = this.latestTelemetry.rttMs;
+    if (rtt <= 0 || rtt < 50) return "good";
+    if (rtt < 120) return "warn";
+    return "bad";
+  }
 
-    const fpsSel = this.root.querySelector<HTMLSelectElement>("#fps-select")!;
-    fpsSel.value = this.maxFpsCap === null ? "auto" : String(this.maxFpsCap);
-    fpsSel.addEventListener("change", () => {
-      const val = fpsSel.value;
-      this.maxFpsCap = val === "auto" ? null : Number(val);
-      session.setMaxFps(this.maxFpsCap);
-      this.showToast(
-        this.maxFpsCap === null
-          ? "最高帧率已恢复为自动"
-          : `最高帧率已设为 ${this.maxFpsCap} fps（已同步降码率省流）`,
-      );
-    });
+  private formatTelemetrySummary(): string {
+    const s = this.latestTelemetry;
+    const mbps = (s.kbps / 1000).toFixed(1);
+    if (s.width > 0) {
+      return `${s.rttMs}ms · ${s.fps.toFixed(0)}fps · ${mbps}M`;
+    }
+    return "同步画面中...";
+  }
 
-    const btnScale = this.root.querySelector<HTMLButtonElement>("#btn-scale")!;
-    btnScale.addEventListener("click", () => {
-      this.scaleMode = this.scaleMode === "fit" ? "actual" : "fit";
-      stage.classList.toggle("fit", this.scaleMode === "fit");
-      btnScale.textContent = this.scaleMode === "fit" ? "适配窗口" : "1:1 原画";
-      btnScale.classList.toggle("active", this.scaleMode === "actual");
+  private renderToolbar(session: EntangleWebSession): void {
+    const toolbar = this.root.querySelector<HTMLElement>("#viewer-toolbar");
+    if (!toolbar) return;
+
+    toolbar.classList.toggle("collapsed", !this.toolbarVisible);
+    if (!this.toolbarVisible) {
+      toolbar.innerHTML = "";
+      return;
+    }
+
+    const activeDisplayIdx = Math.max(
+      0,
+      this.displays.findIndex((d) => d.id === this.activeDisplayId),
+    );
+    const displayLabel =
+      this.displays.length > 1 ? `画面·屏${activeDisplayIdx + 1}` : "画面";
+    const displayOpen = this.activePopover === "display";
+    const inputOpen = this.activePopover === "input";
+    const toolsOpen = this.activePopover === "tools";
+    const telemetryOpen = this.activePopover === "telemetry";
+    const isFullscreen = Boolean(document.fullscreenElement);
+    const routeShort = this.activeRoute === "lan" ? "局域网" : "公网中继";
+    const severity = this.getTelemetrySeverity();
+
+    const toolsTriggerHtml = this.viewOnly
+      ? `<button type="button" class="tb-btn alert-amber" id="tb-tools" title="截屏、只读观摩与界面外观">
+          ${ICONS.eye}
+          <span>只读</span>
+          ${toolsOpen ? ICONS.chevronUp : ICONS.chevronDown}
+        </button>`
+      : `<button type="button" class="tb-btn ${toolsOpen ? "active" : ""}" id="tb-tools" title="截屏、只读观摩与界面外观">
+          ${ICONS.grid}
+          <span>工具</span>
+          ${toolsOpen ? ICONS.chevronUp : ICONS.chevronDown}
+        </button>`;
+
+    toolbar.innerHTML = `
+      <button type="button" class="tb-btn ${displayOpen ? "active" : ""}" id="tb-display" title="显示器切换、画质档位、最高帧率上限与视图缩放">
+        ${ICONS.monitor}
+        <span>${escapeHtml(displayLabel)}</span>
+        ${displayOpen ? ICONS.chevronUp : ICONS.chevronDown}
+      </button>
+      <button type="button" class="tb-btn ${inputOpen ? "active" : ""}" id="tb-input" title="双向剪贴板、跨系统键位映射与远端系统快捷键">
+        ${ICONS.keyboard}
+        <span>控制</span>
+        ${inputOpen ? ICONS.chevronUp : ICONS.chevronDown}
+      </button>
+      ${toolsTriggerHtml}
+      <span class="toolbar-divider"></span>
+      <button type="button" class="tb-btn ${this.annotationMode ? "annot-active" : ""}" id="btn-annotate" title="${
+        this.annotationMode
+          ? "退出屏幕批注模式（或按 Esc）"
+          : "开启被控端屏幕持久批注（红圈 / 箭头 / 画笔 / 橡皮擦 / 一键清除，支持只读模式）"
+      }">
+        ${ICONS.penTool}
+        <span>批注</span>
+      </button>
+
+      <span class="toolbar-spacer"></span>
+
+      <button type="button" class="telemetry-pill ${telemetryOpen ? "active" : ""}" id="tb-telemetry" title="点击查看完整链路遥测详情">
+        <span class="status-dot ${severity}" id="telemetry-dot"></span>
+        <span class="route-tag">${routeShort}</span>
+        <span class="route-sep">·</span>
+        <span class="mono" id="hud-metrics">${escapeHtml(this.formatTelemetrySummary())}</span>
+      </button>
+
+      <button type="button" class="tb-btn icon-only ${isFullscreen ? "active" : ""}" id="btn-fullscreen" title="${isFullscreen ? "退出全屏" : "进入全屏"}">
+        ${isFullscreen ? ICONS.minimize : ICONS.maximize}
+      </button>
+      <button type="button" class="tb-btn icon-only" id="btn-collapse-tb" title="收起工具栏（顶部悬浮胶囊模式）">
+        ${ICONS.collapseUp}
+      </button>
+      <button type="button" class="tb-btn danger" id="btn-disconnect">断开</button>
+    `;
+
+    toolbar.querySelector("#tb-display")?.addEventListener("click", () => {
+      this.togglePopover("display", session);
+    });
+    toolbar.querySelector("#tb-input")?.addEventListener("click", () => {
+      this.togglePopover("input", session);
+    });
+    toolbar.querySelector("#tb-tools")?.addEventListener("click", () => {
+      this.togglePopover("tools", session);
+    });
+    toolbar.querySelector("#tb-telemetry")?.addEventListener("click", () => {
+      this.togglePopover("telemetry", session);
+    });
+    toolbar.querySelector("#btn-annotate")?.addEventListener("click", () => {
+      this.setAnnotationMode(!this.annotationMode, session);
+    });
+    toolbar.querySelector("#btn-fullscreen")?.addEventListener("click", () => {
+      const shell = this.root.querySelector<HTMLElement>("#viewer-shell");
+      if (!document.fullscreenElement) {
+        shell?.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    });
+    toolbar.querySelector("#btn-collapse-tb")?.addEventListener("click", () => {
+      this.activePopover = "none";
+      this.toolbarVisible = false;
+      this.renderToolbar(session);
+      this.renderSessionPopover(session);
+      this.renderCollapsedPill(session);
       requestAnimationFrame(() => {
         this.syncAnnotationOverlayGeometry();
         this.renderAnnotationFrame();
       });
     });
+    toolbar.querySelector("#btn-disconnect")?.addEventListener("click", () => {
+      session.disconnect("用户主动断开");
+    });
+  }
 
-    const btnKeymap = this.root.querySelector<HTMLButtonElement>("#btn-keymap")!;
-    btnKeymap.addEventListener("click", () => {
-      this.keyMapMode = this.keyMapMode === "smart" ? "raw" : "smart";
-      btnKeymap.textContent = this.keyMapMode === "smart" ? "智能 Cmd↔Ctrl" : "原样键位";
-      btnKeymap.classList.toggle("active", this.keyMapMode === "smart");
+  private renderCollapsedPill(session: EntangleWebSession): void {
+    const pillRoot = this.root.querySelector<HTMLElement>("#collapsed-pill-root");
+    if (!pillRoot) return;
+    if (this.toolbarVisible) {
+      pillRoot.innerHTML = "";
+      return;
+    }
+
+    const severity = this.getTelemetrySeverity();
+    const compactStats = `${this.latestTelemetry.rttMs}ms · ${this.latestTelemetry.fps.toFixed(0)} FPS`;
+
+    pillRoot.innerHTML = `
+      <div class="collapsed-pill-wrap">
+        <div class="collapsed-pill">
+          <span class="status-dot ${severity}" id="collapsed-dot"></span>
+          <strong>${escapeHtml(this.hostName)}</strong>
+          <span style="color: var(--text-muted);">·</span>
+          <span class="collapsed-stats" id="collapsed-stats">${escapeHtml(compactStats)}</span>
+          <button type="button" class="collapsed-expand-btn" id="btn-expand-tb">
+            ${ICONS.chevronDown}
+            <span>展开</span>
+          </button>
+        </div>
+      </div>
+    `;
+
+    pillRoot.querySelector("#btn-expand-tb")?.addEventListener("click", () => {
+      this.toolbarVisible = true;
+      this.renderCollapsedPill(session);
+      this.renderToolbar(session);
+      requestAnimationFrame(() => {
+        this.syncAnnotationOverlayGeometry();
+        this.renderAnnotationFrame();
+      });
+    });
+  }
+
+  private togglePopover(menu: Exclude<SessionPopover, "none">, session: EntangleWebSession): void {
+    this.activePopover = this.activePopover === menu ? "none" : menu;
+    if (this.activePopover !== "none") {
+      this.activeModal = "none";
+      this.renderSessionModal(session);
+    }
+    this.renderToolbar(session);
+    this.renderSessionPopover(session);
+    if (this.activePopover === "none" && !this.annotationMode) {
+      this.root.querySelector<HTMLInputElement>("#ime-proxy")?.focus({ preventScroll: true });
+    }
+  }
+
+  private closePopover(session: EntangleWebSession): void {
+    if (this.activePopover === "none") return;
+    this.activePopover = "none";
+    this.renderToolbar(session);
+    this.renderSessionPopover(session);
+    if (!this.annotationMode && this.activeModal === "none") {
+      this.root.querySelector<HTMLInputElement>("#ime-proxy")?.focus({ preventScroll: true });
+    }
+  }
+
+  private renderSessionPopover(session: EntangleWebSession): void {
+    const popRoot = this.root.querySelector<HTMLElement>("#popover-root");
+    if (!popRoot) return;
+
+    if (this.activePopover === "none" || !this.toolbarVisible) {
+      popRoot.innerHTML = "";
+      return;
+    }
+
+    const triggerSelectorMap: Record<Exclude<SessionPopover, "none">, string> = {
+      display: "#tb-display",
+      input: "#tb-input",
+      tools: "#tb-tools",
+      telemetry: "#tb-telemetry",
+    };
+    const widthMap: Record<Exclude<SessionPopover, "none">, number> = {
+      display: 356,
+      input: 320,
+      tools: 296,
+      telemetry: 300,
+    };
+
+    const panelW = widthMap[this.activePopover];
+    const alignRight = this.activePopover === "telemetry";
+    const bodyEl = this.root.querySelector<HTMLElement>("#viewer-body");
+    const triggerEl = this.root.querySelector<HTMLElement>(triggerSelectorMap[this.activePopover]);
+    let posStyle = `width: ${panelW}px; right: 10px;`;
+    if (!alignRight) {
+      const bodyW = bodyEl?.clientWidth || window.innerWidth;
+      const rawLeft = triggerEl ? triggerEl.offsetLeft : 10;
+      const clampedLeft = Math.max(8, Math.min(rawLeft, Math.max(8, bodyW - panelW - 10)));
+      posStyle = `width: ${panelW}px; left: ${clampedLeft}px;`;
+    }
+
+    let innerHtml = "";
+    if (this.activePopover === "display") {
+      const displaysHtml =
+        this.displays.length > 0
+          ? `
+          <div class="popover-section">
+            <div class="popover-section-head">
+              <span>显示器</span>
+              ${this.displays.length > 1 ? `<span class="popover-section-val">共 ${this.displays.length} 块</span>` : ""}
+            </div>
+            <div class="popover-chip-grid ${this.displays.length === 1 ? "single" : ""}">
+              ${this.displays
+                .map((d, idx) => {
+                  const selected = d.id === this.activeDisplayId;
+                  const primaryTag = d.is_primary ? " 主" : "";
+                  const dims = d.width > 0 && d.height > 0 ? ` · ${d.width}×${d.height}` : "";
+                  return `<button type="button" class="popover-chip ${selected ? "active" : ""}" data-pick-display="${d.id}">屏${idx + 1}${primaryTag}${dims}</button>`;
+                })
+                .join("")}
+            </div>
+          </div>
+          <div class="popover-rule"></div>`
+          : "";
+
+      innerHtml = `
+        ${displaysHtml}
+        <div class="popover-section">
+          <div class="popover-section-head">
+            ${ICONS.sliders}
+            <span>画质与码率档位</span>
+            <span class="popover-section-val">${qualityLabel(this.quality)}</span>
+          </div>
+          <div class="segmented-row">
+            ${(["auto", "ultra", "balanced", "low_latency"] as QualityPreset[])
+              .map(
+                (q) =>
+                  `<button type="button" class="segmented-btn ${this.quality === q ? "active" : ""}" data-set-quality="${q}">${qualityLabel(q)}</button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+        <div class="popover-section">
+          <div class="popover-section-head">
+            ${ICONS.zap}
+            <span>最高帧率上限</span>
+            <span class="popover-section-val">${escapeHtml(fpsCapHint(this.maxFpsCap))}</span>
+          </div>
+          <div class="segmented-row">
+            ${([null, 60, 30, 20, 15] as Array<number | null>)
+              .map(
+                (cap) =>
+                  `<button type="button" class="segmented-btn ${this.maxFpsCap === cap ? "active" : ""}" data-set-fps="${cap === null ? "auto" : cap}">${cap === null ? "自动" : cap}</button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+        <div class="popover-section">
+          <div class="popover-section-head">
+            ${ICONS.fitScreen}
+            <span>视图缩放</span>
+            <span class="popover-section-val">${scaleModeLabel(this.scaleMode)}</span>
+          </div>
+          <div class="segmented-row">
+            ${(["fit", "actual", "stretch"] as ScaleMode[])
+              .map(
+                (m) =>
+                  `<button type="button" class="segmented-btn ${this.scaleMode === m ? "active" : ""}" data-set-scale="${m}">${scaleModeLabel(m)}</button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    } else if (this.activePopover === "input") {
+      const isSmart = this.keyMapMode === "smart";
+      const cbPreview = this.remoteClipboardText.trim()
+        ? `已同步 ${this.remoteClipboardText.length} 字 · 点击查看或推送文本`
+        : "在本机浏览器与远端主机间收发文本剪贴板";
+
+      innerHtml = `
+        <button type="button" class="toggle-card active-sky" id="pop-open-clipboard">
+          <span style="color: var(--accent); display: inline-flex;">${ICONS.clipboard}</span>
+          <span class="toggle-card-body">
+            <span class="toggle-card-title">双向文本剪贴板</span>
+            <span class="toggle-card-desc">${escapeHtml(cbPreview)}</span>
+          </span>
+          <span class="state-badge on-sky">打开</span>
+        </button>
+
+        <div class="popover-section">
+          <div class="popover-section-head">
+            ${ICONS.keyboard}
+            <span>键位映射</span>
+            <span class="popover-section-val">${isSmart ? "Cmd ↔ Ctrl 智能互转" : "物理键位原样透传"}</span>
+          </div>
+          <div class="segmented-row">
+            <button type="button" class="segmented-btn ${isSmart ? "active" : ""}" data-set-keymap="smart">智能跨系统</button>
+            <button type="button" class="segmented-btn ${!isSmart ? "active" : ""}" data-set-keymap="raw">原样透传</button>
+          </div>
+        </div>
+
+        <div class="popover-rule"></div>
+
+        <div class="popover-section">
+          <div class="popover-section-head">
+            <span>远端系统快捷键</span>
+          </div>
+          <div class="popover-action-grid">
+            <button type="button" class="popover-action-btn mono" data-send-combo="ctrl_alt_del">Ctrl+Alt+Del</button>
+            <button type="button" class="popover-action-btn" data-send-combo="lock_screen">${ICONS.lock}<span>锁定屏幕</span></button>
+            <button type="button" class="popover-action-btn" data-send-combo="spotlight_or_start">Spotlight / 开始</button>
+            <button type="button" class="popover-action-btn" data-send-combo="task_switch">应用切换</button>
+          </div>
+        </div>
+      `;
+    } else if (this.activePopover === "tools") {
+      innerHtml = `
+        <div class="popover-section">
+          <div class="popover-section-head">
+            <span>画面捕获</span>
+          </div>
+          <div class="popover-action-grid">
+            <button type="button" class="popover-action-btn full" id="pop-screenshot">
+              ${ICONS.camera}
+              <span>原画截屏 (PNG)</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="popover-rule"></div>
+
+        <div class="popover-section">
+          <div class="popover-section-head">
+            <span>会话防护</span>
+          </div>
+          <button type="button" class="toggle-card ${this.viewOnly ? "active-amber" : ""}" id="pop-toggle-viewonly">
+            <span style="color: ${this.viewOnly ? "var(--amber)" : "var(--text-secondary)"}; display: inline-flex;">
+              ${this.viewOnly ? ICONS.eye : ICONS.eyeOff}
+            </span>
+            <span class="toggle-card-body">
+              <span class="toggle-card-title">只读观摩模式</span>
+              <span class="toggle-card-desc">仅观看画面，不向远端发送键鼠操作</span>
+            </span>
+            <span class="state-badge ${this.viewOnly ? "on-amber" : ""}">${this.viewOnly ? "开" : "关"}</span>
+          </button>
+        </div>
+
+        <div class="popover-rule"></div>
+
+        <div class="popover-section">
+          <div class="popover-section-head">
+            ${themeModeIconSvg(this.themeMode)}
+            <span>界面外观</span>
+            <span class="popover-section-val">${escapeHtml(themeModeLabel(this.themeMode))}</span>
+          </div>
+          <div class="segmented-row">
+            ${(["dark", "light", "system"] as WebThemeMode[])
+              .map(
+                (m) =>
+                  `<button type="button" class="segmented-btn ${this.themeMode === m ? "active" : ""}" data-set-theme="${m}">${escapeHtml(themeModeLabel(m))}</button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    } else if (this.activePopover === "telemetry") {
+      const s = this.latestTelemetry;
+      const severity = this.getTelemetrySeverity();
+      const routeFull = this.activeRoute === "lan" ? "局域网直连" : "公网加密中继";
+      const resStr = s.width > 0 && s.height > 0 ? `${s.width} × ${s.height}` : "等待画面...";
+      const mbpsStr = (s.kbps / 1000).toFixed(1);
+      const fpsStr =
+        this.maxFpsCap !== null
+          ? `${s.fps.toFixed(0)} / ${this.maxFpsCap} fps · ${mbpsStr} Mbps`
+          : `${s.fps.toFixed(0)} fps · ${mbpsStr} Mbps`;
+
+      innerHtml = `
+        <div class="telemetry-header">
+          <span class="status-dot ${severity}" id="pop-tel-dot"></span>
+          <span class="telemetry-host">${escapeHtml(this.hostName)}</span>
+          <span class="telemetry-route-badge">${routeFull}</span>
+        </div>
+        <div class="popover-rule"></div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">设备 ID</span>
+          <span class="telemetry-kv-val mono">${escapeHtml(this.hostDeviceId)}</span>
+        </div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">远端系统</span>
+          <span class="telemetry-kv-val">${escapeHtml(this.hostOs)}</span>
+        </div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">视频分辨率</span>
+          <span class="telemetry-kv-val mono" id="pop-tel-res">${escapeHtml(resStr)}</span>
+        </div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">往返延迟</span>
+          <span class="telemetry-kv-val mono" id="pop-tel-rtt">${s.rttMs} ms</span>
+        </div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">帧率 / 码率</span>
+          <span class="telemetry-kv-val mono" id="pop-tel-fps">${escapeHtml(fpsStr)}</span>
+        </div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">视频解码</span>
+          <span class="telemetry-kv-val" id="pop-tel-codec">${escapeHtml(s.codecLabel)}</span>
+        </div>
+        <div class="telemetry-kv">
+          <span class="telemetry-kv-label">端到端加密</span>
+          <span class="telemetry-kv-val mono">ECDH P-256 · AES-256-GCM</span>
+        </div>
+      `;
+    }
+
+    popRoot.innerHTML = `
+      <div class="popover-backdrop" id="popover-backdrop"></div>
+      <div class="popover-card" id="popover-card" style="${posStyle}">
+        ${innerHtml}
+      </div>
+    `;
+
+    popRoot.querySelector("#popover-backdrop")?.addEventListener("click", () => {
+      this.closePopover(session);
+    });
+    popRoot.querySelector("#popover-backdrop")?.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      this.closePopover(session);
     });
 
-    const btnViewOnly = this.root.querySelector<HTMLButtonElement>("#btn-viewonly")!;
-    btnViewOnly.addEventListener("click", () => {
-      this.viewOnly = !this.viewOnly;
-      btnViewOnly.classList.toggle("active", this.viewOnly);
-      btnViewOnly.textContent = this.viewOnly ? "仅观看中" : "仅观看";
-      if (this.viewOnly) {
-        session.sendControl({ type: "release_all" });
-      }
-      this.showToast(this.viewOnly ? "已切换为只读观摩模式" : "已恢复键鼠控制");
+    // Wire Display popover actions
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-pick-display]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.dataset.pickDisplay);
+        if (!Number.isFinite(id) || id === this.activeDisplayId) return;
+        this.finishActiveAnnotationStroke(session, null);
+        this.activeDisplayId = id;
+        session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
+        this.renderAnnotationFrame();
+        this.renderToolbar(session);
+        this.renderSessionPopover(session);
+        this.showToast(`已切换至显示器 #${this.activeDisplayId}`);
+      });
     });
 
-    this.root.querySelector("#btn-annotate")?.addEventListener("click", () => {
-      this.setAnnotationMode(!this.annotationMode, session);
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-set-quality]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const q = btn.dataset.setQuality as QualityPreset | undefined;
+        if (!q || q === this.quality) return;
+        this.quality = q;
+        session.selectDisplay(this.activeDisplayId, this.quality, "h264", this.maxFpsCap);
+        this.renderSessionPopover(session);
+        this.showToast(`画质档位已切换为「${qualityLabel(q)}」`);
+      });
     });
 
-    this.root.querySelector("#btn-shortcuts")?.addEventListener("click", () => {
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-set-fps]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const raw = btn.dataset.setFps;
+        const cap = raw === "auto" ? null : Number(raw);
+        if (cap === this.maxFpsCap) return;
+        this.maxFpsCap = cap;
+        session.setMaxFps(this.maxFpsCap);
+        this.renderSessionPopover(session);
+        this.showToast(
+          this.maxFpsCap === null
+            ? "最高帧率已恢复为自动"
+            : `最高帧率已设为 ${this.maxFpsCap} fps（已同步降码率省流）`,
+        );
+      });
+    });
+
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-set-scale]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.dataset.setScale as ScaleMode | undefined;
+        if (!m || m === this.scaleMode) return;
+        this.scaleMode = m;
+        const stage = this.root.querySelector<HTMLElement>("#video-stage");
+        if (stage) {
+          stage.classList.toggle("fit", m === "fit");
+          stage.classList.toggle("stretch", m === "stretch");
+        }
+        this.renderSessionPopover(session);
+        requestAnimationFrame(() => {
+          this.syncAnnotationOverlayGeometry();
+          this.renderAnnotationFrame();
+        });
+      });
+    });
+
+    // Wire Input popover actions
+    popRoot.querySelector("#pop-open-clipboard")?.addEventListener("click", () => {
+      this.activePopover = "none";
       if (this.annotationMode) {
         this.setAnnotationMode(false, session);
       }
-      this.activeModal = this.activeModal === "shortcuts" ? "none" : "shortcuts";
+      this.activeModal = "clipboard";
+      this.renderToolbar(session);
+      this.renderSessionPopover(session);
       this.renderSessionModal(session);
     });
 
-    this.root.querySelector("#btn-clipboard")?.addEventListener("click", () => {
-      if (this.annotationMode) {
-        this.setAnnotationMode(false, session);
-      }
-      this.activeModal = this.activeModal === "clipboard" ? "none" : "clipboard";
-      this.renderSessionModal(session);
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-set-keymap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.setKeymap as "smart" | "raw" | undefined;
+        if (!mode || mode === this.keyMapMode) return;
+        this.keyMapMode = mode;
+        this.renderSessionPopover(session);
+        this.showToast(mode === "smart" ? "已切换为智能跨系统键位映射" : "已切换为物理键位原样透传");
+      });
     });
 
-    this.root.querySelector("#btn-screenshot")?.addEventListener("click", () => {
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-send-combo]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const combo = btn.dataset.sendCombo as
+          | "ctrl_alt_del"
+          | "lock_screen"
+          | "spotlight_or_start"
+          | "task_switch";
+        session.sendSpecialCombo(combo);
+        this.closePopover(session);
+        this.showToast(`已发送组合键：${btn.textContent?.trim()}`);
+      });
+    });
+
+    // Wire Tools popover actions
+    popRoot.querySelector("#pop-screenshot")?.addEventListener("click", () => {
       const dataUrl = session.captureScreenshotDataUrl();
       if (!dataUrl) {
         this.showToast("尚未收到可截取的画面帧");
@@ -808,48 +1334,72 @@ class EntangleWebApp {
       a.href = dataUrl;
       a.download = `entangle-${this.hostName || "remote"}-${Date.now()}.png`;
       a.click();
+      this.closePopover(session);
       this.showToast("已保存远端原画截图 PNG");
     });
 
-    this.root.querySelector("#btn-fullscreen")?.addEventListener("click", () => {
-      const shell = this.root.querySelector<HTMLElement>("#viewer-shell");
-      if (!document.fullscreenElement) {
-        shell?.requestFullscreen?.().catch(() => {});
-      } else {
-        document.exitFullscreen?.().catch(() => {});
+    popRoot.querySelector("#pop-toggle-viewonly")?.addEventListener("click", () => {
+      this.viewOnly = !this.viewOnly;
+      if (this.viewOnly) {
+        session.sendControl({ type: "release_all" });
       }
+      this.renderToolbar(session);
+      this.renderSessionPopover(session);
+      this.showToast(this.viewOnly ? "已切换为只读观摩模式" : "已恢复键鼠控制");
     });
 
-    this.root.querySelector("#btn-theme")?.addEventListener("click", () => {
-      this.toggleTheme();
-      this.showToast(`外观主题已切换为「${themeModeLabel(this.themeMode)}」`);
+    popRoot.querySelectorAll<HTMLButtonElement>("[data-set-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.setTheme as WebThemeMode | undefined;
+        if (!mode || mode === this.themeMode) return;
+        this.setThemeMode(mode);
+        this.showToast(`外观主题已切换为「${themeModeLabel(mode)}」`);
+      });
     });
-
-    const btnPin = this.root.querySelector<HTMLButtonElement>("#btn-pin")!;
-    btnPin.addEventListener("click", () => {
-      this.toolbarPinned = !this.toolbarPinned;
-      btnPin.classList.toggle("active", this.toolbarPinned);
-      btnPin.textContent = this.toolbarPinned ? "固定栏" : "自动隐藏";
-      setTbVisible(this.toolbarPinned);
-    });
-
-    this.root.querySelector("#btn-disconnect")?.addEventListener("click", () => {
-      session.disconnect("用户主动断开");
-    });
-
-    imeInput.focus({ preventScroll: true });
   }
 
-  private refreshDisplaySelector(): void {
-    const sel = this.root.querySelector<HTMLSelectElement>("#display-select");
-    if (!sel) return;
-    sel.innerHTML = this.displays
-      .map(
-        (d, idx) =>
-          `<option value="${d.id}" ${d.id === this.activeDisplayId ? "selected" : ""}>屏${idx + 1} (${d.width}×${d.height})</option>`,
-      )
-      .join("");
-    sel.style.display = this.displays.length > 1 ? "inline-flex" : "none";
+  private updateTelemetryUi(): void {
+    const s = this.latestTelemetry;
+    const severity = this.getTelemetrySeverity();
+
+    const hud = this.root.querySelector("#hud-metrics");
+    if (hud) {
+      hud.textContent = this.formatTelemetrySummary();
+    }
+    const dot = this.root.querySelector("#telemetry-dot");
+    if (dot) {
+      dot.className = `status-dot ${severity}`;
+    }
+
+    const cStats = this.root.querySelector("#collapsed-stats");
+    if (cStats) {
+      cStats.textContent = `${s.rttMs}ms · ${s.fps.toFixed(0)} FPS`;
+    }
+    const cDot = this.root.querySelector("#collapsed-dot");
+    if (cDot) {
+      cDot.className = `status-dot ${severity}`;
+    }
+
+    if (this.activePopover === "telemetry") {
+      const mbpsStr = (s.kbps / 1000).toFixed(1);
+      const resEl = this.root.querySelector("#pop-tel-res");
+      if (resEl) {
+        resEl.textContent = s.width > 0 && s.height > 0 ? `${s.width} × ${s.height}` : "等待画面...";
+      }
+      const rttEl = this.root.querySelector("#pop-tel-rtt");
+      if (rttEl) rttEl.textContent = `${s.rttMs} ms`;
+      const fpsEl = this.root.querySelector("#pop-tel-fps");
+      if (fpsEl) {
+        fpsEl.textContent =
+          this.maxFpsCap !== null
+            ? `${s.fps.toFixed(0)} / ${this.maxFpsCap} fps · ${mbpsStr} Mbps`
+            : `${s.fps.toFixed(0)} fps · ${mbpsStr} Mbps`;
+      }
+      const codecEl = this.root.querySelector("#pop-tel-codec");
+      if (codecEl) codecEl.textContent = s.codecLabel;
+      const pDot = this.root.querySelector("#pop-tel-dot");
+      if (pDot) pDot.className = `status-dot ${severity}`;
+    }
   }
 
   private renderSessionModal(session: EntangleWebSession): void {
@@ -892,36 +1442,6 @@ class EntangleWebApp {
         this.renderSessionModal(session);
         this.showToast("已推送到远端剪贴板");
       });
-    } else if (this.activeModal === "shortcuts") {
-      modalRoot.innerHTML = `
-        <div class="modal-backdrop" id="modal-backdrop">
-          <div class="modal-card">
-            <div class="modal-header">
-              <strong>发送远端系统组合键</strong>
-              <button class="tb-btn" id="modal-close">关闭</button>
-            </div>
-            <div class="shortcut-grid">
-              <button class="btn btn-secondary" data-combo="spotlight_or_start">Spotlight / 开始菜单</button>
-              <button class="btn btn-secondary" data-combo="task_switch">应用切换 (Cmd/Alt+Tab)</button>
-              <button class="btn btn-secondary" data-combo="lock_screen">锁定远端屏幕</button>
-              <button class="btn btn-danger" data-combo="ctrl_alt_del">Ctrl + Alt + Del</button>
-            </div>
-          </div>
-        </div>
-      `;
-      modalRoot.querySelectorAll<HTMLButtonElement>("[data-combo]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const combo = btn.dataset.combo as
-            | "ctrl_alt_del"
-            | "lock_screen"
-            | "spotlight_or_start"
-            | "task_switch";
-          session.sendSpecialCombo(combo);
-          this.activeModal = "none";
-          this.renderSessionModal(session);
-          this.showToast(`已发送组合键：${btn.textContent}`);
-        });
-      });
     }
 
     modalRoot.querySelector("#modal-close")?.addEventListener("click", () => {
@@ -941,29 +1461,30 @@ class EntangleWebApp {
     this.annotationMode = enabled;
 
     const shell = this.root.querySelector<HTMLElement>("#viewer-shell");
-    const btn = this.root.querySelector<HTMLButtonElement>("#btn-annotate");
     const imeInput = this.root.querySelector<HTMLInputElement>("#ime-proxy");
 
     shell?.classList.toggle("annotating", enabled);
-    btn?.classList.toggle("annot-active", enabled);
-    if (btn) {
-      btn.textContent = enabled ? "标注中" : "标注";
-    }
     this.annotationCanvas?.classList.toggle("active", enabled);
     this.annotationCanvas?.classList.toggle("eraser", enabled && this.annotationTool === "eraser");
 
     if (enabled) {
+      if (this.activePopover !== "none") {
+        this.activePopover = "none";
+        this.renderSessionPopover(session);
+      }
       if (this.activeModal !== "none") {
         this.activeModal = "none";
         this.renderSessionModal(session);
       }
       session.sendControl({ type: "release_all" });
       this.syncAnnotationOverlayGeometry();
+      this.renderToolbar(session);
       this.renderAnnotationBar(session);
       this.showToast("已进入屏幕标注模式（支持持久标注、橡皮擦与一键清除，按 Esc 退出）");
     } else {
       this.finishActiveAnnotationStroke(session, null);
       this.lastEraserPoint = null;
+      this.renderToolbar(session);
       this.renderAnnotationBar(session);
       imeInput?.focus({ preventScroll: true });
     }
@@ -1142,7 +1663,7 @@ class EntangleWebApp {
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      if (!this.annotationMode || this.activeModal !== "none") return;
+      if (!this.annotationMode || this.activeModal !== "none" || this.activePopover !== "none") return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
@@ -1254,7 +1775,17 @@ class EntangleWebApp {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (this.annotationMode && this.activeModal === "none" && e.key === "Escape") {
+      if (e.key !== "Escape") return;
+      if (this.activeModal !== "none") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.activeModal = "none";
+        this.renderSessionModal(session);
+      } else if (this.activePopover !== "none") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closePopover(session);
+      } else if (this.annotationMode) {
         e.preventDefault();
         e.stopPropagation();
         this.setAnnotationMode(false, session);
@@ -1356,7 +1887,7 @@ class EntangleWebApp {
     this.toastText = msg;
     const host = this.root.querySelector<HTMLElement>("#toast-root");
     if (!host) return;
-    host.innerHTML = `<div class="toast">${escapeHtml(this.toastText)}</div>`;
+    host.innerHTML = `<div class="toast">${ICONS.checkCircle}<span>${escapeHtml(this.toastText)}</span></div>`;
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
       host.innerHTML = "";
@@ -1364,16 +1895,21 @@ class EntangleWebApp {
   }
 
   private teardownSessionView(): void {
+    this.activeSession = null;
     this.detachInput?.();
     this.detachInput = null;
     this.detachAnnotation?.();
     this.detachAnnotation = null;
+    this.detachFullscreen?.();
+    this.detachFullscreen = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     if (this.annotationRafId !== null) {
       cancelAnimationFrame(this.annotationRafId);
       this.annotationRafId = null;
     }
+    this.activePopover = "none";
+    this.activeModal = "none";
     this.annotationMode = false;
     this.activeDragStroke = null;
     this.activeDragPointerId = null;
