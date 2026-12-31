@@ -73,6 +73,11 @@ pub enum HostEvent {
     ApprovalRequested(PendingApprovalInfo),
     ControllerConnected(ActiveControllerInfo),
     ControllerDisconnected { session_id: u64, reason: String },
+    ControlledDisplaysChanged {
+        session_id: u64,
+        active_display_ids: Vec<u32>,
+        displays: Vec<DisplayInfo>,
+    },
     ChatMessageReceived {
         session_id: u64,
         message: SessionChatMessage,
@@ -349,6 +354,11 @@ impl HostServiceHandle {
 
     pub fn local_port(&self) -> u16 {
         self.transport.local_addr().port()
+    }
+
+    /// Snapshot of currently available host displays (used by settings UI preview, etc.).
+    pub fn list_displays(&self) -> Vec<DisplayInfo> {
+        self.capturer.list_displays().unwrap_or_default()
     }
 
     /// TCP port of the built-in LAN Direct HTTPS/WSS Web server (when enabled & running).
@@ -1210,6 +1220,15 @@ async fn handle_incoming_session(
             .map(|d| d.id)
             .unwrap_or(1),
     ));
+    let extra_display_ids_shared = Arc::new(RwLock::new(Vec::<u32>::new()));
+    emit_controlled_displays(
+        &events_tx,
+        session_id,
+        active_display_id.load(Ordering::Relaxed),
+        &[],
+        virtual_display_slot.lock().as_ref().map(|m| m.guard.display_id()),
+        &displays,
+    );
     let target_bitrate_kbps = Arc::new(AtomicU32::new(12_000));
     let max_fps = Arc::new(AtomicU8::new(60));
     let viewer_fps = Arc::new(AtomicU8::new(60));
@@ -1382,6 +1401,8 @@ async fn handle_incoming_session(
     let vid_displays = displays_shared.clone();
     let vid_ctrl_tx = ctrl_out_tx.clone();
     let vid_display = active_display_id.clone();
+    let vid_extra_displays = extra_display_ids_shared.clone();
+    let vid_events = events_tx.clone();
     let vid_bitrate = target_bitrate_kbps.clone();
     let vid_fps = max_fps.clone();
     let vid_viewer_fps = viewer_fps.clone();
@@ -1500,6 +1521,14 @@ async fn handle_incoming_session(
                                 }
                                 vid_display.store(v_id, Ordering::Relaxed);
                                 *vid_displays.write() = updated.clone();
+                                emit_controlled_displays(
+                                    &vid_events,
+                                    session_id,
+                                    v_id,
+                                    &vid_extra_displays.read(),
+                                    Some(v_id),
+                                    &updated,
+                                );
                                 last_applied_vdisp_spec = Some((
                                     spec.physical_width,
                                     spec.physical_height,
@@ -1541,6 +1570,14 @@ async fn handle_incoming_session(
                                         }
                                         vid_display.store(v_id, Ordering::Relaxed);
                                         *vid_displays.write() = updated.clone();
+                                        emit_controlled_displays(
+                                            &vid_events,
+                                            session_id,
+                                            v_id,
+                                            &vid_extra_displays.read(),
+                                            Some(v_id),
+                                            &updated,
+                                        );
                                         last_applied_vdisp_spec = Some((
                                             spec.physical_width,
                                             spec.physical_height,
@@ -1640,6 +1677,14 @@ async fn handle_incoming_session(
                                     refreshed = physical_others;
                                 }
                                 *vid_displays.write() = refreshed.clone();
+                                emit_controlled_displays(
+                                    &vid_events,
+                                    session_id,
+                                    fallback_id,
+                                    &vid_extra_displays.read(),
+                                    None,
+                                    &refreshed,
+                                );
                                 streaming_supported = true;
                                 vid_force_kf.store(true, Ordering::Relaxed);
                                 let _ = vid_ctrl_tx.try_send(ControlMessage::DisplayList(refreshed));
@@ -1866,6 +1911,17 @@ async fn handle_incoming_session(
                             active_stream = None;
                             if let Ok(updated_displays) = vid_capturer.list_displays() {
                                 *vid_displays.write() = updated_displays.clone();
+                                emit_controlled_displays(
+                                    &vid_events,
+                                    session_id,
+                                    display_id,
+                                    &vid_extra_displays.read(),
+                                    vid_virtual_display
+                                        .lock()
+                                        .as_ref()
+                                        .map(|m| m.guard.display_id()),
+                                    &updated_displays,
+                                );
                                 let _ = vid_ctrl_tx
                                     .try_send(ControlMessage::DisplayList(updated_displays));
                             }
@@ -1879,6 +1935,17 @@ async fn handle_incoming_session(
                 active_stream = None;
                 if let Ok(updated_displays) = vid_capturer.list_displays() {
                     *vid_displays.write() = updated_displays.clone();
+                    emit_controlled_displays(
+                        &vid_events,
+                        session_id,
+                        display_id,
+                        &vid_extra_displays.read(),
+                        vid_virtual_display
+                            .lock()
+                            .as_ref()
+                            .map(|m| m.guard.display_id()),
+                        &updated_displays,
+                    );
                     let _ = vid_ctrl_tx.try_send(ControlMessage::DisplayList(updated_displays));
                 }
                 vid_force_kf.store(true, Ordering::Relaxed);
@@ -1942,6 +2009,17 @@ async fn handle_incoming_session(
                                 let next_id = target.id;
                                 vid_display.store(next_id, Ordering::Relaxed);
                                 *vid_displays.write() = current_displays.clone();
+                                emit_controlled_displays(
+                                    &vid_events,
+                                    session_id,
+                                    next_id,
+                                    &vid_extra_displays.read(),
+                                    vid_virtual_display
+                                        .lock()
+                                        .as_ref()
+                                        .map(|m| m.guard.display_id()),
+                                    &current_displays,
+                                );
                                 let _ = vid_ctrl_tx
                                     .try_send(ControlMessage::DisplayList(current_displays));
                                 vid_force_kf.store(true, Ordering::Relaxed);
@@ -2445,6 +2523,20 @@ async fn handle_incoming_session(
                 }
                 *quality_preset_slot.write() = quality;
                 force_keyframe.store(true, Ordering::Relaxed);
+                let extra_ids = extra_display_ids_shared.read().clone();
+                let current_displays = displays_shared.read().clone();
+                let vdisp_id = virtual_display_slot
+                    .lock()
+                    .as_ref()
+                    .map(|m| m.guard.display_id());
+                emit_controlled_displays(
+                    &events_tx,
+                    session_id,
+                    display_id,
+                    &extra_ids,
+                    vdisp_id,
+                    &current_displays,
+                );
             }
             ControlMessage::RequestKeyFrame { .. } => {
                 force_keyframe.store(true, Ordering::Relaxed);
@@ -2604,6 +2696,22 @@ async fn handle_incoming_session(
                     });
                     extra_display_workers.insert(disp_id, (worker_running, handle));
                 }
+
+                let extra_ids: Vec<u32> = extra_display_workers.keys().copied().collect();
+                *extra_display_ids_shared.write() = extra_ids.clone();
+                let current_displays = displays_shared.read().clone();
+                let vdisp_id = virtual_display_slot
+                    .lock()
+                    .as_ref()
+                    .map(|m| m.guard.display_id());
+                emit_controlled_displays(
+                    &events_tx,
+                    session_id,
+                    primary_id,
+                    &extra_ids,
+                    vdisp_id,
+                    &current_displays,
+                );
             }
             ControlMessage::ClipboardSync {
                 content_hash,
@@ -2756,6 +2864,30 @@ async fn handle_incoming_session(
         reason: disconnect_reason,
     });
     Ok(())
+}
+
+pub(crate) fn emit_controlled_displays(
+    events_tx: &broadcast::Sender<HostEvent>,
+    session_id: u64,
+    primary_display_id: u32,
+    extra_display_ids: &[u32],
+    excluded_virtual_id: Option<u32>,
+    displays: &[DisplayInfo],
+) {
+    let mut active_display_ids = Vec::with_capacity(1 + extra_display_ids.len());
+    if Some(primary_display_id) != excluded_virtual_id {
+        active_display_ids.push(primary_display_id);
+    }
+    for &id in extra_display_ids {
+        if Some(id) != excluded_virtual_id && !active_display_ids.contains(&id) {
+            active_display_ids.push(id);
+        }
+    }
+    let _ = events_tx.send(HostEvent::ControlledDisplaysChanged {
+        session_id,
+        active_display_ids,
+        displays: displays.to_vec(),
+    });
 }
 
 struct QueuedVideoFrame {

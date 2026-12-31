@@ -3,6 +3,7 @@
 mod annotation;
 mod app;
 mod autostart;
+mod glow_overlay;
 mod keymap;
 mod message;
 mod native_gestures;

@@ -95,6 +95,128 @@ impl ThemeMode {
     }
 }
 
+/// Visual animation style for the host-side remote-control border glow indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlGlowStyle {
+    /// Gentle pulsing breathing glow around the screen border.
+    #[default]
+    Breathing,
+    /// Soft dual-tone highlight gliding smoothly along the screen perimeter.
+    Flowing,
+    /// Steady subtle luminous frame with no motion.
+    Static,
+}
+
+impl ControlGlowStyle {
+    pub const ALL: [Self; 3] = [Self::Breathing, Self::Flowing, Self::Static];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Breathing => "呼吸脉动",
+            Self::Flowing => "流光环绕",
+            Self::Static => "柔和常亮",
+        }
+    }
+}
+
+/// Color preset for the host-side remote-control border glow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlGlowColor {
+    /// Brand sky-cyan glow (#38BDF8 / #22D3EE).
+    #[default]
+    SkyCyan,
+    /// Soft emerald green glow (#34D399 / #2DD4BF).
+    Emerald,
+    /// Warm amber-gold glow (#F59E0B / #FBBF24).
+    Amber,
+    /// Subtle violet-indigo glow (#A78BFA / #818CF8).
+    Violet,
+    /// Coral red high-visibility glow (#FB7185 / #F43F5E).
+    Coral,
+}
+
+impl ControlGlowColor {
+    pub const ALL: [Self; 5] = [
+        Self::SkyCyan,
+        Self::Emerald,
+        Self::Amber,
+        Self::Violet,
+        Self::Coral,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SkyCyan => "天青蓝",
+            Self::Emerald => "翡翠绿",
+            Self::Amber => "琥珀橙",
+            Self::Violet => "柔光紫",
+            Self::Coral => "珊瑚红",
+        }
+    }
+
+    /// Primary and companion RGB colors (0..=255) for subtle gradients & flowing animation.
+    pub const fn rgb_pair(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::SkyCyan => ([56, 189, 248], [34, 211, 238]),
+            Self::Emerald => ([52, 211, 153], [45, 212, 191]),
+            Self::Amber => ([245, 158, 11], [251, 191, 36]),
+            Self::Violet => ([167, 139, 250], [129, 140, 248]),
+            Self::Coral => ([251, 113, 133], [244, 63, 94]),
+        }
+    }
+}
+
+/// Intensity and halo thickness level for the host-side remote-control border glow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlGlowIntensity {
+    /// Ultra-subtle halo (narrower & lower opacity, least distracting).
+    #[default]
+    Subtle,
+    /// Balanced visibility for everyday remote sessions.
+    Standard,
+    /// Stronger halo for high-visibility security awareness.
+    Vivid,
+}
+
+impl ControlGlowIntensity {
+    pub const ALL: [Self; 3] = [Self::Subtle, Self::Standard, Self::Vivid];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Subtle => "淡雅",
+            Self::Standard => "标准",
+            Self::Vivid => "醒目",
+        }
+    }
+}
+
+/// Host-side screen border glow configuration shown while a display is remotely controlled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGlowConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub style: ControlGlowStyle,
+    #[serde(default)]
+    pub color: ControlGlowColor,
+    #[serde(default)]
+    pub intensity: ControlGlowIntensity,
+}
+
+impl Default for ControlGlowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: ControlGlowStyle::Breathing,
+            color: ControlGlowColor::SkyCyan,
+            intensity: ControlGlowIntensity::Subtle,
+        }
+    }
+}
+
 /// Configuration for public-internet (WAN) connectivity via Cloudflare Workers signaling + relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WanConfig {
@@ -136,6 +258,8 @@ pub struct AppConfig {
     pub allow_virtual_display: bool,
     #[serde(default = "default_true")]
     pub allow_screen_annotation: bool,
+    #[serde(default)]
+    pub control_glow: ControlGlowConfig,
     #[serde(default)]
     pub auto_lock_on_disconnect: bool,
     #[serde(default)]
@@ -401,6 +525,7 @@ impl ConfigStore {
             allow_remote_terminal: true,
             allow_virtual_display: true,
             allow_screen_annotation: true,
+            control_glow: ControlGlowConfig::default(),
             auto_lock_on_disconnect: false,
             prefer_exclusive_virtual_display: false,
             check_updates_on_startup: true,
@@ -552,5 +677,40 @@ mod tests {
         cfg.default_max_fps = Some(30);
         store.save(&cfg).unwrap();
         assert_eq!(store.load_or_create().unwrap().default_max_fps, Some(30));
+    }
+
+    #[test]
+    fn control_glow_defaults_persist_and_are_backward_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::from_dir(dir.path());
+        let mut cfg = store.load_or_create().unwrap();
+        assert_eq!(cfg.control_glow, ControlGlowConfig::default());
+        assert!(cfg.control_glow.enabled);
+        assert_eq!(cfg.control_glow.style, ControlGlowStyle::Breathing);
+        assert_eq!(cfg.control_glow.color, ControlGlowColor::SkyCyan);
+        assert_eq!(cfg.control_glow.intensity, ControlGlowIntensity::Subtle);
+
+        // Simulate legacy config.json without `control_glow`
+        let mut val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        val.as_object_mut().unwrap().remove("control_glow");
+        let legacy: AppConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.control_glow, ControlGlowConfig::default());
+
+        // Simulate partial `control_glow` object with missing fields
+        let partial: ControlGlowConfig = serde_json::from_str(r#"{"style":"flowing"}"#).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.style, ControlGlowStyle::Flowing);
+        assert_eq!(partial.color, ControlGlowColor::SkyCyan);
+        assert_eq!(partial.intensity, ControlGlowIntensity::Subtle);
+
+        cfg.control_glow = ControlGlowConfig {
+            enabled: false,
+            style: ControlGlowStyle::Flowing,
+            color: ControlGlowColor::Emerald,
+            intensity: ControlGlowIntensity::Vivid,
+        };
+        store.save(&cfg).unwrap();
+        let reloaded = store.load_or_create().unwrap();
+        assert_eq!(reloaded.control_glow, cfg.control_glow);
     }
 }

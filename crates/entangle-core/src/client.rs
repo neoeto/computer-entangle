@@ -3408,4 +3408,151 @@ mod tests {
             "host kick must be classified as RemoteClosed so controller never auto-reconnects"
         );
     }
+
+    #[tokio::test]
+    async fn end_to_end_controlled_displays_events_track_desktop_and_skip_headless() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_store = ConfigStore::from_dir(host_dir.path());
+        let mut host_cfg = host_store.load_or_create().unwrap();
+        host_cfg.require_manual_approval = false;
+        host_cfg.audio_enabled = false;
+        host_cfg.clipboard_sync_enabled = false;
+        host_cfg.lan_web_enabled = false;
+        let host_id = host_cfg.identity().unwrap();
+
+        let host_t = QuicTransport::bind_addr(
+            host_id,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let host_addr = host_t.local_addr();
+        let host = HostServiceHandle::start(
+            host_t,
+            host_store,
+            host_cfg,
+            Some(Arc::new(MockScreenCapturer::new(320, 240))),
+            false,
+        );
+        assert!(!host.list_displays().is_empty());
+
+        let mut host_events = host.subscribe();
+        let pin = host.current_pin();
+
+        let ctrl_id = DeviceIdentity::generate();
+        let ctrl_t = QuicTransport::bind_addr(
+            ctrl_id.clone(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+
+        // 1. Headless session (files/terminal only) must NOT emit ControlledDisplaysChanged
+        let headless = ClientSessionHandle::connect(
+            &ctrl_t,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: None,
+                },
+                pin_or_password: Some(pin.clone()),
+                request_trust: false,
+                device_name: "HeadlessCtrl".into(),
+                preferred_codec: None,
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Headless,
+            },
+        )
+        .await
+        .expect("headless connect should succeed");
+
+        let saw_headless_glow = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Ok(crate::HostEvent::ControlledDisplaysChanged { .. }) =
+                    host_events.recv().await
+                {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            saw_headless_glow.is_err(),
+            "headless session must not report controlled displays"
+        );
+        headless.disconnect();
+
+        // 2. Desktop session emits initial display, SelectDisplay switches, and SubscribeDisplays multi-tracks
+        let desktop = ClientSessionHandle::connect(
+            &ctrl_t,
+            &ctrl_id,
+            ConnectRequest {
+                locator: EndpointLocator::LanDirect {
+                    addr: host_addr,
+                    expected_device_id: None,
+                },
+                pin_or_password: Some(pin),
+                request_trust: false,
+                device_name: "DesktopCtrl".into(),
+                preferred_codec: Some(VideoCodecKind::H264),
+                enable_audio: false,
+                enable_clipboard: false,
+                session_mode: SessionMode::Desktop,
+            },
+        )
+        .await
+        .expect("desktop connect should succeed");
+
+        let initial_ids = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(crate::HostEvent::ControlledDisplaysChanged {
+                    active_display_ids,
+                    displays,
+                    ..
+                }) = host_events.recv().await
+                {
+                    assert!(!displays.is_empty());
+                    return active_display_ids;
+                }
+            }
+        })
+        .await
+        .expect("desktop connect should emit ControlledDisplaysChanged");
+        assert_eq!(initial_ids, vec![1]);
+
+        desktop.select_display(2, None, QualityPreset::Auto);
+        let switched_ids = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(crate::HostEvent::ControlledDisplaysChanged {
+                    active_display_ids, ..
+                }) = host_events.recv().await
+                    && active_display_ids == vec![2]
+                {
+                    return active_display_ids;
+                }
+            }
+        })
+        .await
+        .expect("SelectDisplay should update controlled displays");
+        assert_eq!(switched_ids, vec![2]);
+
+        desktop.subscribe_displays(vec![2, 1]);
+        let multi_ids = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(crate::HostEvent::ControlledDisplaysChanged {
+                    active_display_ids, ..
+                }) = host_events.recv().await
+                    && active_display_ids.contains(&1)
+                    && active_display_ids.contains(&2)
+                {
+                    return active_display_ids;
+                }
+            }
+        })
+        .await
+        .expect("SubscribeDisplays should include popped-out secondary displays");
+        assert_eq!(multi_ids.len(), 2);
+
+        desktop.disconnect();
+    }
 }

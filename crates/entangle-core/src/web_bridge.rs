@@ -53,7 +53,7 @@ use url::Url;
 use crate::CoreError;
 use crate::host::{
     ActiveControllerInfo, ActiveSessionHandle, ApprovalDecision, HostEvent, PendingApprovalInfo,
-    SharedHostState, handle_pin_failure, record_audit_event,
+    SharedHostState, emit_controlled_displays, handle_pin_failure, record_audit_event,
 };
 
 pub const WEB_PROTOCOL_VERSION: u16 = 1;
@@ -1007,6 +1007,14 @@ where
             .map(|d| d.id)
             .unwrap_or(1),
     ));
+    emit_controlled_displays(
+        &events_tx,
+        session_id,
+        active_display_id.load(Ordering::Relaxed),
+        &[],
+        virtual_display_slot.lock().as_ref().map(|g| g.display_id()),
+        &displays,
+    );
     let target_bitrate_kbps = Arc::new(AtomicU32::new(8_000));
     let preset_fps = Arc::new(AtomicU8::new(45));
     // 0 = auto (follow quality preset); otherwise explicit user FPS cap in 5..=60.
@@ -1307,6 +1315,16 @@ where
                 max_fps: req_max_fps,
             } => {
                 active_display_id.store(display_id, Ordering::Relaxed);
+                let current_displays = displays_shared.read().clone();
+                let vdisp_id = virtual_display_slot.lock().as_ref().map(|g| g.display_id());
+                emit_controlled_displays(
+                    &events_tx,
+                    session_id,
+                    display_id,
+                    &[],
+                    vdisp_id,
+                    &current_displays,
+                );
                 if let Some(c) = codec.as_deref() {
                     let kind = match c {
                         "h265" | "hevc" => VideoCodecKind::H265,

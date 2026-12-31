@@ -1,10 +1,13 @@
-use entangle_identity::{AuditEventKind, AuditLogEntry, ThemeMode, format_unix_local};
+use entangle_identity::{
+    AuditEventKind, AuditLogEntry, ControlGlowColor, ControlGlowIntensity, ControlGlowStyle,
+    ThemeMode, format_unix_local,
+};
 use entangle_proto::VideoCodecKind;
 use entangle_transport::WanSignalingStatus;
 use iced::widget::{
     Column, Space, button, column, container, row, rule, scrollable, text, text_input, toggler,
 };
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::app::EntangleApp;
 use crate::message::{AuditFilter, Message};
@@ -222,6 +225,7 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
                 Message::SettingToggleAllowScreenAnnotation,
                 p,
             ),
+            view_control_glow_settings(app, p),
             toggle_row(
                 "允许主控端创建独享虚拟屏 (macOS)",
                 "允许主控端在已有物理显示器时按视口分辨率/HiDPI 创建独立虚拟屏（不打乱物理屏窗口，断开自动销毁）",
@@ -508,6 +512,200 @@ pub fn view_settings(app: &EntangleApp) -> Element<'_, Message> {
     .spacing(16)
     .padding([4, 4])
     .into()
+}
+
+fn view_control_glow_settings<'a>(
+    app: &'a EntangleApp,
+    p: &'static UiPalette,
+) -> Element<'a, Message> {
+    let glow = app.config.control_glow;
+    let is_live_controlled = !app.host_controlled_display_ids.is_empty();
+    let is_previewing = app.host_glow_preview_until.is_some();
+
+    let mut panel = column![toggle_row(
+        "被控时显示屏幕外框辉光提示",
+        "在正在被远程控制的屏幕四边显示柔和辉光动画，仅本机可见（不进入远程画面且鼠标点击穿透）",
+        glow.enabled,
+        Message::SettingToggleControlGlowEnabled,
+        p,
+    )]
+    .spacing(10);
+
+    if glow.enabled {
+        let style_btns = ControlGlowStyle::ALL.into_iter().fold(
+            iced::widget::Row::new().spacing(4),
+            |r, style| {
+                let active = glow.style == style;
+                r.push(
+                    button(
+                        text(style.label())
+                            .size(12)
+                            .font(if active {
+                                theme::FONT_SEMIBOLD
+                            } else {
+                                theme::FONT_MEDIUM
+                            }),
+                    )
+                    .padding([5, 12])
+                    .style(theme::segmented_tab_button(active))
+                    .on_press(Message::SettingSelectControlGlowStyle(style)),
+                )
+            },
+        );
+
+        let color_btns = ControlGlowColor::ALL.into_iter().fold(
+            iced::widget::Row::new().spacing(4),
+            |r, color| {
+                let active = glow.color == color;
+                let (rgb, _) = color.rgb_pair();
+                let swatch = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+                let dot = container(Space::new())
+                    .width(Length::Fixed(8.0))
+                    .height(Length::Fixed(8.0))
+                    .style(move |_theme: &iced::Theme| container::Style {
+                        background: Some(Background::Color(swatch)),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                r.push(
+                    button(
+                        row![
+                            dot,
+                            text(color.label())
+                                .size(11.5)
+                                .font(if active {
+                                    theme::FONT_SEMIBOLD
+                                } else {
+                                    theme::FONT_MEDIUM
+                                }),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 10])
+                    .style(theme::segmented_tab_button(active))
+                    .on_press(Message::SettingSelectControlGlowColor(color)),
+                )
+            },
+        );
+
+        let intensity_btns = ControlGlowIntensity::ALL.into_iter().fold(
+            iced::widget::Row::new().spacing(4),
+            |r, intensity| {
+                let active = glow.intensity == intensity;
+                r.push(
+                    button(
+                        text(intensity.label())
+                            .size(12)
+                            .font(if active {
+                                theme::FONT_SEMIBOLD
+                            } else {
+                                theme::FONT_MEDIUM
+                            }),
+                    )
+                    .padding([5, 12])
+                    .style(theme::segmented_tab_button(active))
+                    .on_press(Message::SettingSelectControlGlowIntensity(intensity)),
+                )
+            },
+        );
+
+        let preview_footer: Element<'a, Message> = if is_live_controlled {
+            row![
+                icons::icon(icons::CHECK_CIRCLE, 13.0, p.accent_green),
+                text("当前已有远程会话在线，修改以上选项将实时生效于被控屏幕")
+                    .size(11.5)
+                    .color(p.accent_green),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![
+                text(if is_previewing {
+                    "正在主屏幕预览外框辉光（切换上方风格、配色或强度可实时观察）"
+                } else {
+                    "未连接时可在当前主屏幕快速预览 3 秒实际效果"
+                })
+                .size(11.5)
+                .color(if is_previewing {
+                    p.accent_sky
+                } else {
+                    p.text_muted
+                }),
+                Space::new().width(Length::Fill),
+                button(
+                    text(if is_previewing {
+                        "停止预览"
+                    } else {
+                        "预览效果 (3秒)"
+                    })
+                    .size(12)
+                    .font(theme::FONT_MEDIUM),
+                )
+                .padding([5, 12])
+                .style(if is_previewing {
+                    theme::primary_button
+                } else {
+                    theme::secondary_button
+                })
+                .on_press(Message::SettingPreviewControlGlow),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let sub_panel = container(
+            column![
+                row![
+                    text("动画风格")
+                        .size(12.5)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(78.0)),
+                    container(style_btns)
+                        .padding(3)
+                        .style(theme::item_container),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("辉光配色")
+                        .size(12.5)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(78.0)),
+                    container(color_btns)
+                        .padding(3)
+                        .style(theme::item_container),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("辉光强度")
+                        .size(12.5)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(78.0)),
+                    container(intensity_btns)
+                        .padding(3)
+                        .style(theme::item_container),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                preview_footer,
+            ]
+            .spacing(10),
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .style(theme::inset_well_container);
+
+        panel = panel.push(sub_panel);
+    }
+
+    panel.into()
 }
 
 fn view_audit_log_section<'a>(

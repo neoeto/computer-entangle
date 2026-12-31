@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use entangle_core::{ClientSessionHandle, TerminalEvent, TerminalStreamHandle};
-use entangle_identity::{DeviceId, RecentPeer, ThemeMode, TrustedDevice};
+use entangle_identity::{
+    ControlGlowColor, ControlGlowIntensity, ControlGlowStyle, DeviceId, RecentPeer, ThemeMode,
+    TrustedDevice,
+};
 use entangle_proto::{
     ChromaMode, FileEntry, InputEvent, KeyMapMode, NormalizedPoint, QualityPreset,
     ResolutionAdaptMode, SpecialCombo, VideoCodecKind,
@@ -436,6 +439,11 @@ pub enum Message {
     SettingToggleAllowRemoteTerminal(bool),
     SettingToggleAllowVirtualDisplay(bool),
     SettingToggleAllowScreenAnnotation(bool),
+    SettingToggleControlGlowEnabled(bool),
+    SettingSelectControlGlowStyle(ControlGlowStyle),
+    SettingSelectControlGlowColor(ControlGlowColor),
+    SettingSelectControlGlowIntensity(ControlGlowIntensity),
+    SettingPreviewControlGlow,
     SettingTogglePreferExclusiveVirtualDisplay(bool),
     SettingToggleLanWebEnabled(bool),
     SettingToggleCheckUpdatesOnStartup(bool),

@@ -38,6 +38,7 @@ use crate::annotation::overlay::HostAnnotationOverlay;
 use crate::annotation::raster::{PixelOrder, rasterize_strokes};
 use crate::annotation::{AnnotationStore, AnnotationTool, DEFAULT_ERASER_RADIUS};
 use crate::autostart;
+use crate::glow_overlay::HostGlowOverlay;
 use crate::keymap::{physical_to_canonical, physical_to_navigation};
 use crate::message::{
     AuditFilter, ConnectIntent, ConnectedSessionPayload, HomeTab, Message, OpenedTerminalPayload,
@@ -402,6 +403,11 @@ pub struct EntangleApp {
     pub host_annotations: AnnotationStore,
     pub host_annotation_displays: Vec<DisplayInfo>,
     pub host_overlay: HostAnnotationOverlay,
+    pub host_controlled_display_ids: Vec<u32>,
+    pub host_controlled_displays: Vec<DisplayInfo>,
+    pub host_glow_preview_until: Option<Instant>,
+    pub host_glow_preview_displays: Vec<DisplayInfo>,
+    pub host_glow_overlay: HostGlowOverlay,
 
     // Home UI state
     pub system_theme_mode: iced::theme::Mode,
@@ -558,6 +564,11 @@ impl EntangleApp {
             host_annotations: AnnotationStore::default(),
             host_annotation_displays: Vec::new(),
             host_overlay: HostAnnotationOverlay::new(),
+            host_controlled_display_ids: Vec::new(),
+            host_controlled_displays: Vec::new(),
+            host_glow_preview_until: None,
+            host_glow_preview_displays: Vec::new(),
+            host_glow_overlay: HostGlowOverlay::new(),
             system_theme_mode: iced::theme::Mode::None,
             home_tab: initial_tab,
             host_enabled,
@@ -1546,6 +1557,13 @@ impl EntangleApp {
                 {
                     self.status_banner = None;
                     self.status_banner_at = None;
+                }
+                if let Some(until) = self.host_glow_preview_until
+                    && Instant::now() >= until
+                {
+                    self.host_glow_preview_until = None;
+                    self.host_glow_preview_displays.clear();
+                    self.sync_host_glow();
                 }
 
                 // Inspect active session windows: handle graceful closes vs network-loss auto-reconnect
@@ -4356,6 +4374,68 @@ impl EntangleApp {
                 }
                 Task::none()
             }
+            Message::SettingToggleControlGlowEnabled(v) => {
+                self.config.control_glow.enabled = v;
+                if !v {
+                    self.host_glow_preview_until = None;
+                    self.host_glow_preview_displays.clear();
+                }
+                self.persist_config();
+                self.sync_host_glow();
+                Task::none()
+            }
+            Message::SettingSelectControlGlowStyle(style) => {
+                if self.config.control_glow.style != style {
+                    self.config.control_glow.style = style;
+                    self.persist_config();
+                }
+                if self.host_glow_preview_until.is_some() {
+                    self.host_glow_preview_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                self.sync_host_glow();
+                Task::none()
+            }
+            Message::SettingSelectControlGlowColor(color) => {
+                if self.config.control_glow.color != color {
+                    self.config.control_glow.color = color;
+                    self.persist_config();
+                }
+                if self.host_glow_preview_until.is_some() {
+                    self.host_glow_preview_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                self.sync_host_glow();
+                Task::none()
+            }
+            Message::SettingSelectControlGlowIntensity(intensity) => {
+                if self.config.control_glow.intensity != intensity {
+                    self.config.control_glow.intensity = intensity;
+                    self.persist_config();
+                }
+                if self.host_glow_preview_until.is_some() {
+                    self.host_glow_preview_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                self.sync_host_glow();
+                Task::none()
+            }
+            Message::SettingPreviewControlGlow => {
+                if !self.config.control_glow.enabled {
+                    return Task::none();
+                }
+                if self.host_glow_preview_until.is_some() {
+                    self.host_glow_preview_until = None;
+                    self.host_glow_preview_displays.clear();
+                } else {
+                    let displays = self.host.list_displays();
+                    if displays.is_empty() {
+                        self.set_status_banner("未检测到可用于预览的本地显示器");
+                        return Task::none();
+                    }
+                    self.host_glow_preview_displays = displays;
+                    self.host_glow_preview_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                self.sync_host_glow();
+                Task::none()
+            }
             Message::SettingTogglePreferExclusiveVirtualDisplay(v) => {
                 self.config.prefer_exclusive_virtual_display = v;
                 self.persist_config();
@@ -4600,6 +4680,11 @@ impl EntangleApp {
                 self.host_chat_state.clear();
                 self.host_annotations.clear_all();
                 self.host_overlay.clear_all();
+                self.host_controlled_display_ids.clear();
+                self.host_controlled_displays.clear();
+                self.host_glow_preview_until = None;
+                self.host_glow_preview_displays.clear();
+                self.sync_host_glow();
                 self.sync_tray_state();
                 Task::none()
             }
@@ -4608,6 +4693,11 @@ impl EntangleApp {
                 self.host_privacy_blanked = false;
                 self.host_annotations.clear_all();
                 self.host_overlay.clear_all();
+                self.host_controlled_display_ids.clear();
+                self.host_controlled_displays.clear();
+                self.host_glow_preview_until = None;
+                self.host_glow_preview_displays.clear();
+                self.sync_host_glow();
                 self.host_chat_state.clear();
                 self.sync_tray_state();
                 self.set_status_banner(format!("被控会话已结束: {reason}"));
@@ -4616,6 +4706,18 @@ impl EntangleApp {
                     return window::close(chat_win);
                 }
                 self.host_chat_opening = false;
+                Task::none()
+            }
+            HostEvent::ControlledDisplaysChanged {
+                active_display_ids,
+                displays,
+                ..
+            } => {
+                self.host_controlled_display_ids = active_display_ids;
+                self.host_controlled_displays = displays;
+                self.host_glow_preview_until = None;
+                self.host_glow_preview_displays.clear();
+                self.sync_host_glow();
                 Task::none()
             }
             HostEvent::ChatMessageReceived { message, .. } => {
@@ -4648,6 +4750,7 @@ impl EntangleApp {
                     self.host_annotations.clear_all();
                     self.host_overlay.clear_all();
                 }
+                self.sync_host_glow();
                 Task::none()
             }
             HostEvent::SecurityAlert(msg) => {
@@ -4663,6 +4766,42 @@ impl EntangleApp {
                 Task::none()
             }
         }
+    }
+
+    fn sync_host_glow(&mut self) {
+        if !self.config.control_glow.enabled || self.host_privacy_blanked {
+            self.host_glow_overlay.clear_all();
+            return;
+        }
+        if !self.host_controlled_display_ids.is_empty() {
+            self.host_glow_overlay.sync(
+                &self.host_controlled_display_ids,
+                &self.host_controlled_displays,
+                self.config.control_glow,
+            );
+            return;
+        }
+        if self
+            .host_glow_preview_until
+            .is_some_and(|until| Instant::now() < until)
+            && !self.host_glow_preview_displays.is_empty()
+        {
+            let primary_id = self
+                .host_glow_preview_displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| self.host_glow_preview_displays.first())
+                .map(|d| d.id);
+            if let Some(id) = primary_id {
+                self.host_glow_overlay.sync(
+                    &[id],
+                    &self.host_glow_preview_displays,
+                    self.config.control_glow,
+                );
+                return;
+            }
+        }
+        self.host_glow_overlay.clear_all();
     }
 
     fn open_host_chat_window(&mut self) -> Task<Message> {
@@ -4820,6 +4959,7 @@ impl EntangleApp {
         self.tray = None;
         self.host_annotations.clear_all();
         self.host_overlay.clear_all();
+        self.host_glow_overlay.clear_all();
         for w in self.windows.values_mut() {
             match w {
                 WindowKind::Session(s) => {
