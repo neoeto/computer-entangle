@@ -1,15 +1,22 @@
 //! Cross-platform screen capture abstraction + native OS and Mock implementations.
 
 pub mod display_mode;
+pub mod excluded_windows;
 #[cfg(any(target_os = "windows", test))]
 mod hdr;
 #[cfg(target_os = "macos")]
 mod macos_legacy;
+#[cfg(target_os = "macos")]
+mod macos_sck;
 pub mod mock;
 pub mod native;
 pub mod virtual_display;
 
 pub use display_mode::{DisplayModeCandidate, DisplayModeManager, select_best_display_mode};
+pub use excluded_windows::{
+    notify_excluded_capture_windows_changed, register_excluded_capture_window,
+    unregister_excluded_capture_window,
+};
 pub use mock::MockScreenCapturer;
 pub use native::NativeScreenCapturer;
 pub use virtual_display::{

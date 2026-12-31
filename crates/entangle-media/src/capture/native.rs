@@ -249,14 +249,28 @@ fn open_native_stream(
         .find(|m| m.id().ok() == Some(display_id))
         .ok_or(MediaError::DisplayNotFound(display_id))?;
 
-    // On macOS < 12.3, use CGDisplayStream + IOSurface for GPU-backed capture.
+    // On macOS:
+    // - macOS 12.3+: use our native ScreenCaptureKit stream so host-side overlay windows
+    //   (remote-control border glow & annotations) are excluded individually via
+    //   `SCContentFilter(display:excludingWindows:)` with live hot-reloading.
+    // - macOS < 12.3: use CGDisplayStream + IOSurface for GPU-backed capture.
     #[cfg(target_os = "macos")]
-    if !crate::macos_compat::supports_screencapturekit() {
+    {
         let raw_w = monitor.width().unwrap_or(1920);
         let raw_h = monitor.height().unwrap_or(1080);
         let sf = monitor.scale_factor().unwrap_or(1.0);
         let (phys_w, phys_h) = normalize_monitor_physical_size(raw_w, raw_h, sf);
-        return super::macos_legacy::open_cg_display_stream(display_id, phys_w, phys_h, max_fps);
+        if crate::macos_compat::supports_screencapturekit() {
+            if let Some(stream) =
+                super::macos_sck::open_sck_stream(display_id, phys_w, phys_h, max_fps)?
+            {
+                return Ok(Some(stream));
+            }
+        } else {
+            return super::macos_legacy::open_cg_display_stream(
+                display_id, phys_w, phys_h, max_fps,
+            );
+        }
     }
 
     let pool = FrameBufferPool::new(3);

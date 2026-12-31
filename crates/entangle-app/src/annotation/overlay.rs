@@ -56,6 +56,10 @@ mod platform {
     use std::ptr;
     use std::time::Instant;
 
+    use entangle_media::{
+        notify_excluded_capture_windows_changed, register_excluded_capture_window,
+        unregister_excluded_capture_window,
+    };
     use entangle_proto::DisplayInfo;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
@@ -108,11 +112,36 @@ mod platform {
 
     struct DisplayOverlayWindow {
         window: Retained<NSWindow>,
+        excluded_window_id: Option<u32>,
         frame: NSRect,
         visible: bool,
         buf: Vec<u8>,
         bmp_w: u32,
         bmp_h: u32,
+    }
+
+    impl DisplayOverlayWindow {
+        fn register_capture_exclusion(&mut self, notify_if_existing: bool) {
+            let win_num = self.window.windowNumber();
+            if let Ok(wid) = u32::try_from(win_num)
+                && wid > 0
+            {
+                if self.excluded_window_id != Some(wid) {
+                    if let Some(old) = self.excluded_window_id.replace(wid) {
+                        unregister_excluded_capture_window(old);
+                    }
+                    register_excluded_capture_window(wid);
+                } else if notify_if_existing {
+                    notify_excluded_capture_windows_changed();
+                }
+            }
+        }
+
+        fn unregister_capture_exclusion(&mut self) {
+            if let Some(wid) = self.excluded_window_id.take() {
+                unregister_excluded_capture_window(wid);
+            }
+        }
     }
 
     pub struct PlatformOverlay {
@@ -138,6 +167,7 @@ mod platform {
                 if !active_ids.contains(&disp_id) && entry.visible {
                     entry.window.orderOut(None);
                     entry.visible = false;
+                    entry.unregister_capture_exclusion();
                 }
             }
 
@@ -201,14 +231,17 @@ mod platform {
                 upload_rgba_to_window(&entry.window, entry.bmp_w, entry.bmp_h, &entry.buf);
 
                 if !entry.visible {
+                    entry.register_capture_exclusion(false);
                     entry.window.orderFrontRegardless();
                     entry.visible = true;
+                    entry.register_capture_exclusion(true);
                 }
             }
         }
 
         pub fn clear_all(&mut self) {
-            for (_, entry) in self.windows.drain() {
+            for (_, mut entry) in self.windows.drain() {
+                entry.unregister_capture_exclusion();
                 entry.window.orderOut(None);
                 entry.window.close();
             }
@@ -263,14 +296,17 @@ mod platform {
             view.setWantsLayer(true);
         }
 
-        DisplayOverlayWindow {
+        let mut entry = DisplayOverlayWindow {
             window,
+            excluded_window_id: None,
             frame: rect,
             visible: false,
             buf: Vec::new(),
             bmp_w,
             bmp_h,
-        }
+        };
+        entry.register_capture_exclusion(false);
+        entry
     }
 
     fn upload_rgba_to_window(window: &NSWindow, width: u32, height: u32, rgba: &[u8]) {
@@ -920,6 +956,10 @@ mod platform {
 mod platform {
     use std::time::Instant;
 
+    use entangle_media::{
+        notify_excluded_capture_windows_changed, register_excluded_capture_window,
+        unregister_excluded_capture_window,
+    };
     use entangle_proto::DisplayInfo;
 
     use crate::annotation::AnnotationStore;
