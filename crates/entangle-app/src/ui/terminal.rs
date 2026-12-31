@@ -109,6 +109,7 @@ pub struct TerminalTabState {
     pub version_rx: watch::Receiver<u64>,
     pub cols: u16,
     pub rows: u16,
+    opened_dims: (u16, u16),
     pub scrollback_offset: usize,
     pub selection: Option<TerminalSelection>,
     pub selecting: bool,
@@ -131,6 +132,7 @@ impl TerminalTabState {
             version_rx,
             cols,
             rows,
+            opened_dims: (cols, rows),
             scrollback_offset: 0,
             selection: None,
             selecting: false,
@@ -144,18 +146,28 @@ impl TerminalTabState {
         mut ev_rx: mpsc::UnboundedReceiver<TerminalEvent>,
         lifecycle_tx: mpsc::UnboundedSender<(u64, TerminalLifecycleEvent)>,
     ) {
+        // Sync any resize that occurred while the stream was still opening.
+        if (self.cols, self.rows) != self.opened_dims {
+            stream.resize(self.cols, self.rows);
+            self.opened_dims = (self.cols, self.rows);
+        }
+        let reply_stream = stream.clone();
         self.stream = Some(stream);
         let tab_id = self.tab_id;
         let parser = self.parser.clone();
         let version_tx = self.version_tx.clone();
         tokio::spawn(async move {
             let mut seq = 1u64;
+            let mut query_scanner = TerminalQueryScanner::default();
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     TerminalEvent::Output(bytes) => {
-                        {
+                        let replies = {
                             let mut guard = parser.lock();
-                            guard.process(&bytes);
+                            query_scanner.process_with_replies(&mut guard, &bytes)
+                        };
+                        for reply in replies {
+                            reply_stream.send_input(reply);
                         }
                         let _ = version_tx.send(seq);
                         seq = seq.wrapping_add(1);
@@ -227,6 +239,7 @@ impl TerminalTabState {
         }
         if let Some(stream) = &self.stream {
             stream.resize(cols, rows);
+            self.opened_dims = (cols, rows);
         }
     }
 
@@ -291,6 +304,7 @@ impl TerminalTabState {
     pub fn reset_for_reconnect(&mut self) {
         self.close();
         self.status = TerminalTabStatus::Connecting;
+        self.opened_dims = (self.cols, self.rows);
         self.selection = None;
         self.selecting = false;
         self.ime_preedit.clear();
@@ -1509,6 +1523,228 @@ fn ansi_256_color(idx: u8) -> Color {
     Color::from_rgb8(gray, gray, gray)
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryScanState {
+    #[default]
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalQueryKind {
+    DsrCursor,
+    DecxcprCursor,
+    DsrStatus,
+    Da1,
+    Da2,
+    Osc10Bel,
+    Osc11Bel,
+    Osc10St,
+    Osc11St,
+}
+
+/// Incremental VT100/ANSI query responder paired with `vt100::Parser` (which only updates the
+/// screen buffer and does not generate replies). Handles queries emitted by Windows ConPTY,
+/// PowerShell/PSReadLine, fish, starship, fzf, vim/nvim, and tmux.
+#[derive(Default)]
+struct TerminalQueryScanner {
+    state: QueryScanState,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl TerminalQueryScanner {
+    fn process_with_replies(
+        &mut self,
+        parser: &mut vt100::Parser,
+        bytes: &[u8],
+    ) -> Vec<Vec<u8>> {
+        let mut replies = Vec::new();
+        let mut fed_until = 0usize;
+
+        for (idx, &b) in bytes.iter().enumerate() {
+            if let Some(query) = self.feed_byte(b) {
+                parser.process(&bytes[fed_until..=idx]);
+                fed_until = idx + 1;
+                replies.push(Self::encode_reply(query, parser.screen()));
+            }
+        }
+
+        if fed_until < bytes.len() {
+            parser.process(&bytes[fed_until..]);
+        }
+
+        replies
+    }
+
+    fn feed_byte(&mut self, b: u8) -> Option<TerminalQueryKind> {
+        match self.state {
+            QueryScanState::Normal => {
+                if b == 0x1b {
+                    self.state = QueryScanState::Esc;
+                }
+                None
+            }
+            QueryScanState::Esc => match b {
+                b'[' => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Csi;
+                    None
+                }
+                b']' => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Osc;
+                    None
+                }
+                0x1b => None,
+                _ => {
+                    self.state = QueryScanState::Normal;
+                    None
+                }
+            },
+            QueryScanState::Csi => match b {
+                0x20..=0x3f => {
+                    if self.buf.len() < 32 {
+                        self.buf.push(b);
+                    } else {
+                        self.overflowed = true;
+                    }
+                    None
+                }
+                0x40..=0x7e => {
+                    let query = if self.overflowed {
+                        None
+                    } else {
+                        match (self.buf.as_slice(), b) {
+                            (b"6", b'n') => Some(TerminalQueryKind::DsrCursor),
+                            (b"?6", b'n') => Some(TerminalQueryKind::DecxcprCursor),
+                            (b"5", b'n') => Some(TerminalQueryKind::DsrStatus),
+                            (b"", b'c') | (b"0", b'c') => Some(TerminalQueryKind::Da1),
+                            (b">", b'c') | (b">0", b'c') => Some(TerminalQueryKind::Da2),
+                            _ => None,
+                        }
+                    };
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Normal;
+                    query
+                }
+                0x1b => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Esc;
+                    None
+                }
+                0x00..=0x1a | 0x1c..=0x1f => None,
+                _ => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Normal;
+                    None
+                }
+            },
+            QueryScanState::Osc => match b {
+                0x07 => {
+                    let query = if self.overflowed {
+                        None
+                    } else {
+                        match self.buf.as_slice() {
+                            b"10;?" => Some(TerminalQueryKind::Osc10Bel),
+                            b"11;?" => Some(TerminalQueryKind::Osc11Bel),
+                            _ => None,
+                        }
+                    };
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Normal;
+                    query
+                }
+                0x1b => {
+                    self.state = QueryScanState::OscEsc;
+                    None
+                }
+                0x00..=0x06 | 0x08..=0x1a | 0x1c..=0x1f => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Normal;
+                    None
+                }
+                _ => {
+                    if self.buf.len() < 32 {
+                        self.buf.push(b);
+                    } else {
+                        self.overflowed = true;
+                    }
+                    None
+                }
+            },
+            QueryScanState::OscEsc => match b {
+                b'\\' => {
+                    let query = if self.overflowed {
+                        None
+                    } else {
+                        match self.buf.as_slice() {
+                            b"10;?" => Some(TerminalQueryKind::Osc10St),
+                            b"11;?" => Some(TerminalQueryKind::Osc11St),
+                            _ => None,
+                        }
+                    };
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Normal;
+                    query
+                }
+                b'[' => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Csi;
+                    None
+                }
+                b']' => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Osc;
+                    None
+                }
+                0x1b => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Esc;
+                    None
+                }
+                _ => {
+                    self.buf.clear();
+                    self.overflowed = false;
+                    self.state = QueryScanState::Normal;
+                    None
+                }
+            },
+        }
+    }
+
+    fn encode_reply(query: TerminalQueryKind, screen: &vt100::Screen) -> Vec<u8> {
+        let (row, col) = screen.cursor_position();
+        let row1 = row.saturating_add(1);
+        let col1 = col.saturating_add(1);
+        match query {
+            TerminalQueryKind::DsrCursor => format!("\x1b[{row1};{col1}R").into_bytes(),
+            TerminalQueryKind::DecxcprCursor => format!("\x1b[?{row1};{col1}R").into_bytes(),
+            TerminalQueryKind::DsrStatus => b"\x1b[0n".to_vec(),
+            TerminalQueryKind::Da1 => b"\x1b[?1;2c".to_vec(),
+            TerminalQueryKind::Da2 => b"\x1b[>0;10;1c".to_vec(),
+            TerminalQueryKind::Osc10Bel => b"\x1b]10;rgb:e2e2/e8e8/f0f0\x07".to_vec(),
+            TerminalQueryKind::Osc11Bel => b"\x1b]11;rgb:0a0a/0f0f/1c1c\x07".to_vec(),
+            TerminalQueryKind::Osc10St => b"\x1b]10;rgb:e2e2/e8e8/f0f0\x1b\\".to_vec(),
+            TerminalQueryKind::Osc11St => b"\x1b]11;rgb:0a0a/0f0f/1c1c\x1b\\".to_vec(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1522,5 +1758,41 @@ mod tests {
             end: TerminalCellPos { row: 1, col: 5 },
         };
         assert_eq!(extract_selected_text(parser.screen(), sel), "world\nsecond");
+    }
+
+    #[test]
+    fn responds_to_dsr_da_and_osc_queries_across_split_chunks() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        let mut scanner = TerminalQueryScanner::default();
+
+        // Cursor move + DSR 6n split across two chunks, followed by text
+        let r1 = scanner.process_with_replies(&mut parser, b"\x1b[4;9H\x1b[6");
+        assert!(r1.is_empty());
+        let r2 = scanner.process_with_replies(&mut parser, b"nhello\x1b[?6n");
+        assert_eq!(
+            r2,
+            vec![b"\x1b[4;9R".to_vec(), b"\x1b[?4;14R".to_vec()]
+        );
+
+        // Operating status, DA1, DA2, and OSC 10/11 (BEL & ST)
+        let r3 = scanner.process_with_replies(
+            &mut parser,
+            b"\x1b[5n\x1b[c\x1b[0c\x1b[>c\x1b]10;?\x07\x1b]11;?\x1b\\",
+        );
+        assert_eq!(
+            r3,
+            vec![
+                b"\x1b[0n".to_vec(),
+                b"\x1b[?1;2c".to_vec(),
+                b"\x1b[?1;2c".to_vec(),
+                b"\x1b[>0;10;1c".to_vec(),
+                b"\x1b]10;rgb:e2e2/e8e8/f0f0\x07".to_vec(),
+                b"\x1b]11;rgb:0a0a/0f0f/1c1c\x1b\\".to_vec(),
+            ]
+        );
+
+        // UTF-8 multibyte text containing 0x9b (e.g. "›" = E2 80 BA, "›" / CJK) must not false-trigger
+        let r4 = scanner.process_with_replies(&mut parser, "中文测试 \u{203a} 正常输出".as_bytes());
+        assert!(r4.is_empty());
     }
 }
