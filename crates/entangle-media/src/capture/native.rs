@@ -194,7 +194,17 @@ impl ScreenCapturer for NativeScreenCapturer {
         display_id: u32,
         max_fps: u8,
     ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
-        open_native_stream(display_id, max_fps, false)
+        open_native_stream(display_id, max_fps, false, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn open_stream_with_target_size(
+        &self,
+        display_id: u32,
+        max_fps: u8,
+        target_dims: Option<(u32, u32)>,
+    ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+        open_native_stream(display_id, max_fps, false, target_dims)
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -203,7 +213,7 @@ impl ScreenCapturer for NativeScreenCapturer {
         display_id: u32,
         max_fps: u8,
     ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
-        open_native_stream(display_id, max_fps, true)
+        open_native_stream(display_id, max_fps, true, None)
     }
 
     fn display_refresh_rate(&self, display_id: u32) -> Option<f32> {
@@ -242,6 +252,7 @@ fn open_native_stream(
     display_id: u32,
     max_fps: u8,
     desktop: bool,
+    target_dims: Option<(u32, u32)>,
 ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
     let monitors = Monitor::all().map_err(|e| MediaError::Capture(e.to_string()))?;
     let monitor = monitors
@@ -252,7 +263,8 @@ fn open_native_stream(
     // On macOS:
     // - macOS 12.3+: use our native ScreenCaptureKit stream so host-side overlay windows
     //   (remote-control border glow & annotations) are excluded individually via
-    //   `SCContentFilter(display:excludingWindows:)` with live hot-reloading.
+    //   `SCContentFilter(display:excludingWindows:)` with live hot-reloading, and optionally
+    //   downscaled directly in the WindowServer GPU compositor when `target_dims` is provided.
     // - macOS < 12.3: use CGDisplayStream + IOSurface for GPU-backed capture.
     #[cfg(target_os = "macos")]
     {
@@ -260,18 +272,24 @@ fn open_native_stream(
         let raw_h = monitor.height().unwrap_or(1080);
         let sf = monitor.scale_factor().unwrap_or(1.0);
         let (phys_w, phys_h) = normalize_monitor_physical_size(raw_w, raw_h, sf);
+        let (out_w, out_h) = match target_dims {
+            Some((tw, th)) if tw >= 64 && th >= 64 && tw <= phys_w && th <= phys_h => {
+                (tw & !1, th & !1)
+            }
+            _ => (phys_w, phys_h),
+        };
         if crate::macos_compat::supports_screencapturekit() {
             if let Some(stream) =
-                super::macos_sck::open_sck_stream(display_id, phys_w, phys_h, max_fps)?
+                super::macos_sck::open_sck_stream(display_id, out_w, out_h, max_fps)?
             {
                 return Ok(Some(stream));
             }
         } else {
-            return super::macos_legacy::open_cg_display_stream(
-                display_id, phys_w, phys_h, max_fps,
-            );
+            return super::macos_legacy::open_cg_display_stream(display_id, out_w, out_h, max_fps);
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = target_dims;
 
     let pool = FrameBufferPool::new(3);
     let options = VideoRecorderOptions::default()

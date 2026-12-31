@@ -535,22 +535,19 @@ mod platform {
         let Some(view) = window.contentView() else {
             return;
         };
-        let Some(cls_layer) = AnyClass::get(c"CALayer") else {
-            return;
-        };
         let Some(cls_grad) = AnyClass::get(c"CAGradientLayer") else {
             return;
         };
         let Some(cls_anim) = AnyClass::get(c"CABasicAnimation") else {
             return;
         };
+        let cls_kf = AnyClass::get(c"CAKeyframeAnimation");
         let cls_tf = AnyClass::get(c"CAMediaTimingFunction");
         let cls_tx = AnyClass::get(c"CATransaction");
 
         let w = size.width.max(1.0);
         let h = size.height.max(1.0);
         let backing_scale = window.backingScaleFactor().max(1.0);
-        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
         let params = visual_params(config.intensity);
         let thickness = f64::from(params.logical_thickness).min(w * 0.25).min(h * 0.25);
 
@@ -573,179 +570,180 @@ mod platform {
 
             let _: () = msg_send![root, removeAllAnimations];
             let _: () = msg_send![root, setSublayers: ptr::null::<AnyObject>()];
+            let _: () = msg_send![root, setMask: ptr::null::<AnyObject>()];
             let _: () = msg_send![root, setMasksToBounds: true];
+            let _: () = msg_send![root, setGeometryFlipped: false];
 
-            // Dedicated child container avoids touching AppKit's view-managed root layer mask.
-            let container: *mut AnyObject = msg_send![cls_layer, layer];
-            let _: () = msg_send![container, setFrame: bounds];
-            let _: () = msg_send![container, setMasksToBounds: true];
-            let _: () = msg_send![container, setGeometryFlipped: false];
-            let _: () = msg_send![container, setContentsScale: backing_scale];
-
-            // 1. Build reusable 4-edge alpha mask (Porter-Duff SourceOver == corner screen blend!)
-            let mask_layer: *mut AnyObject = msg_send![cls_layer, layer];
-            let _: () = msg_send![mask_layer, setFrame: bounds];
-            let _: () = msg_send![mask_layer, setGeometryFlipped: false];
-            let _: () = msg_send![mask_layer, setContentsScale: backing_scale];
-
+            // Use 4 thin edge CAGradientLayers directly on `root` (zero full-screen CALayer.mask,
+            // zero full-screen offscreen compositing group — ~3% GPU pixel fill vs 100%).
             let stop_ts: [f32; 7] = [0.0, 0.06, 0.14, 0.28, 0.48, 0.72, 1.0];
-            let mask_colors: Vec<OwnedCgColor> = stop_ts
-                .iter()
-                .map(|&t| make_cg_color(space, 1.0, 1.0, 1.0, glow_edge_alpha(t, params)))
-                .collect();
-            let mask_color_ptrs: Vec<*const c_void> =
-                mask_colors.iter().map(|c| c.as_ptr().cast_const()).collect();
-            let mask_colors_arr = cf_array(&mask_color_ptrs);
+            let locs: Vec<OwnedCf> = stop_ts.iter().map(|&t| cf_f64(f64::from(t))).collect();
+            let loc_ptrs: Vec<*const c_void> = locs.iter().map(|n| n.as_ptr()).collect();
+            let locs_arr = cf_array(&loc_ptrs);
 
-            let mask_locs: Vec<OwnedCf> = stop_ts.iter().map(|&t| cf_f64(f64::from(t))).collect();
-            let mask_loc_ptrs: Vec<*const c_void> = mask_locs.iter().map(|n| n.as_ptr()).collect();
-            let mask_locs_arr = cf_array(&mask_loc_ptrs);
+            let (c1, c2, hi) = glow_palette_f32(config.color);
+            let make_color_stops = |rgb: [f32; 3], alpha_scale: f32| -> OwnedCf {
+                let cols: Vec<OwnedCgColor> = stop_ts
+                    .iter()
+                    .map(|&t| {
+                        let a = (glow_edge_alpha(t, params) * alpha_scale).clamp(0.0, 0.92);
+                        make_cg_color(space, rgb[0], rgb[1], rgb[2], a)
+                    })
+                    .collect();
+                let ptrs: Vec<*const c_void> =
+                    cols.iter().map(|c| c.as_ptr().cast_const()).collect();
+                cf_array(&ptrs)
+            };
 
-            let edges: [(NSRect, NSPoint, NSPoint); 4] = [
-                // Bottom edge (y = 0 -> inward +y)
-                (
-                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, thickness)),
-                    NSPoint::new(0.5, 0.0),
-                    NSPoint::new(0.5, 1.0),
-                ),
+            // Clockwise order: Top, Right, Bottom, Left (for graceful Flowing phase stagger)
+            let edges: [(NSRect, NSPoint, NSPoint, [f32; 3]); 4] = [
                 // Top edge (y = h -> inward -y)
                 (
                     NSRect::new(NSPoint::new(0.0, h - thickness), NSSize::new(w, thickness)),
                     NSPoint::new(0.5, 1.0),
                     NSPoint::new(0.5, 0.0),
-                ),
-                // Left edge (x = 0 -> inward +x)
-                (
-                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(thickness, h)),
-                    NSPoint::new(0.0, 0.5),
-                    NSPoint::new(1.0, 0.5),
+                    c1,
                 ),
                 // Right edge (x = w -> inward -x)
                 (
                     NSRect::new(NSPoint::new(w - thickness, 0.0), NSSize::new(thickness, h)),
                     NSPoint::new(1.0, 0.5),
                     NSPoint::new(0.0, 0.5),
+                    c2,
+                ),
+                // Bottom edge (y = 0 -> inward +y)
+                (
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, thickness)),
+                    NSPoint::new(0.5, 0.0),
+                    NSPoint::new(0.5, 1.0),
+                    c2,
+                ),
+                // Left edge (x = 0 -> inward +x)
+                (
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(thickness, h)),
+                    NSPoint::new(0.0, 0.5),
+                    NSPoint::new(1.0, 0.5),
+                    c1,
                 ),
             ];
 
-            for (edge_rect, start_pt, end_pt) in edges {
-                let edge: *mut AnyObject = msg_send![cls_grad, layer];
-                let _: () = msg_send![edge, setGeometryFlipped: false];
-                let _: () = msg_send![edge, setContentsScale: backing_scale];
-                let _: () = msg_send![edge, setFrame: edge_rect];
-                let _: () = msg_send![edge, setColors: mask_colors_arr.as_ptr()];
-                let _: () = msg_send![edge, setLocations: mask_locs_arr.as_ptr()];
-                let _: () = msg_send![edge, setStartPoint: start_pt];
-                let _: () = msg_send![edge, setEndPoint: end_pt];
-                let _: () = msg_send![mask_layer, addSublayer: edge];
-            }
+            let ease_tf: *mut AnyObject = cls_tf
+                .map(|tf_cls| {
+                    let tf_name = cf_string(c"easeInEaseOut");
+                    msg_send![tf_cls, functionWithName: tf_name.as_ptr()]
+                })
+                .unwrap_or(ptr::null_mut());
 
-            // 2. Build color/animation content layer clipped by the 4-edge alpha mask
-            let (c1, c2, hi) = glow_palette_f32(config.color);
-            let content_layer: *mut AnyObject = match config.style {
+            match config.style {
                 ControlGlowStyle::Static | ControlGlowStyle::Breathing => {
-                    let grad: *mut AnyObject = msg_send![cls_grad, layer];
-                    let _: () = msg_send![grad, setFrame: bounds];
-                    let _: () = msg_send![grad, setGeometryFlipped: false];
-                    let col_a = make_cg_color(space, c1[0], c1[1], c1[2], 1.0);
-                    let col_b = make_cg_color(space, c2[0], c2[1], c2[2], 1.0);
-                    let arr = cf_array(&[col_a.as_ptr().cast_const(), col_b.as_ptr().cast_const()]);
-                    let _: () = msg_send![grad, setColors: arr.as_ptr()];
-                    let _: () = msg_send![grad, setStartPoint: NSPoint::new(0.0, 1.0)];
-                    let _: () = msg_send![grad, setEndPoint: NSPoint::new(1.0, 0.0)];
+                    for (edge_rect, start_pt, end_pt, rgb) in edges {
+                        let edge: *mut AnyObject = msg_send![cls_grad, layer];
+                        let _: () = msg_send![edge, setGeometryFlipped: false];
+                        let _: () = msg_send![edge, setContentsScale: backing_scale];
+                        let _: () = msg_send![edge, setFrame: edge_rect];
+                        let colors_arr = make_color_stops(rgb, 1.0);
+                        let _: () = msg_send![edge, setColors: colors_arr.as_ptr()];
+                        let _: () = msg_send![edge, setLocations: locs_arr.as_ptr()];
+                        let _: () = msg_send![edge, setStartPoint: start_pt];
+                        let _: () = msg_send![edge, setEndPoint: end_pt];
 
-                    if config.style == ControlGlowStyle::Static {
-                        let _: () = msg_send![grad, setOpacity: STATIC_OPACITY];
-                    } else {
-                        let _: () = msg_send![grad, setOpacity: BREATHING_MAX_OPACITY];
-                        let kp = cf_string(c"opacity");
-                        let anim: *mut AnyObject =
-                            msg_send![cls_anim, animationWithKeyPath: kp.as_ptr()];
-                        let from_v = cf_f64(f64::from(BREATHING_MIN_OPACITY));
-                        let to_v = cf_f64(f64::from(BREATHING_MAX_OPACITY));
-                        let _: () = msg_send![anim, setFromValue: from_v.as_ptr()];
-                        let _: () = msg_send![anim, setToValue: to_v.as_ptr()];
-                        let _: () = msg_send![anim, setDuration: BREATHING_CYCLE_SECS * 0.5];
-                        let _: () = msg_send![anim, setAutoreverses: true];
-                        let _: () = msg_send![anim, setRepeatCount: f32::INFINITY];
-                        let _: () = msg_send![anim, setRemovedOnCompletion: false];
-                        if let Some(tf_cls) = cls_tf {
-                            let tf_name = cf_string(c"easeInEaseOut");
-                            let tf: *mut AnyObject =
-                                msg_send![tf_cls, functionWithName: tf_name.as_ptr()];
-                            if !tf.is_null() {
-                                let _: () = msg_send![anim, setTimingFunction: tf];
+                        if config.style == ControlGlowStyle::Static {
+                            let _: () = msg_send![edge, setOpacity: STATIC_OPACITY];
+                        } else {
+                            let _: () = msg_send![edge, setOpacity: BREATHING_MAX_OPACITY];
+                            let kp = cf_string(c"opacity");
+                            let anim: *mut AnyObject =
+                                msg_send![cls_anim, animationWithKeyPath: kp.as_ptr()];
+                            let from_v = cf_f64(f64::from(BREATHING_MIN_OPACITY));
+                            let to_v = cf_f64(f64::from(BREATHING_MAX_OPACITY));
+                            let _: () = msg_send![anim, setFromValue: from_v.as_ptr()];
+                            let _: () = msg_send![anim, setToValue: to_v.as_ptr()];
+                            let _: () = msg_send![anim, setDuration: BREATHING_CYCLE_SECS * 0.5];
+                            let _: () = msg_send![anim, setAutoreverses: true];
+                            let _: () = msg_send![anim, setRepeatCount: f32::INFINITY];
+                            let _: () = msg_send![anim, setRemovedOnCompletion: false];
+                            if !ease_tf.is_null() {
+                                let _: () = msg_send![anim, setTimingFunction: ease_tf];
                             }
+                            let anim_key = cf_string(c"entangleGlowBreath");
+                            let _: () =
+                                msg_send![edge, addAnimation: anim, forKey: anim_key.as_ptr()];
                         }
-                        let anim_key = cf_string(c"entangleGlowBreath");
-                        let _: () = msg_send![grad, addAnimation: anim, forKey: anim_key.as_ptr()];
+                        let _: () = msg_send![root, addSublayer: edge];
                     }
-                    grad
                 }
                 ControlGlowStyle::Flowing => {
-                    let conic: *mut AnyObject = msg_send![cls_grad, layer];
-                    let diag = (w * w + h * h).sqrt().ceil() + 4.0;
-                    let conic_bounds =
-                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(diag, diag));
-                    let _: () = msg_send![conic, setBounds: conic_bounds];
-                    let _: () = msg_send![conic, setPosition: NSPoint::new(w * 0.5, h * 0.5)];
-                    let _: () = msg_send![conic, setGeometryFlipped: false];
-
-                    let conic_type = cf_string(c"conic");
-                    let _: () = msg_send![conic, setType: conic_type.as_ptr()];
-                    let _: () = msg_send![conic, setStartPoint: NSPoint::new(0.5, 0.5)];
-                    let _: () = msg_send![conic, setEndPoint: NSPoint::new(0.5, 1.0)];
-
-                    let cols = [
-                        make_cg_color(space, c1[0], c1[1], c1[2], 0.46),
-                        make_cg_color(space, c1[0], c1[1], c1[2], 0.52),
-                        make_cg_color(space, c2[0], c2[1], c2[2], 0.84),
-                        make_cg_color(space, hi[0], hi[1], hi[2], 1.00),
-                        make_cg_color(space, c2[0], c2[1], c2[2], 0.84),
-                        make_cg_color(space, c1[0], c1[1], c1[2], 0.52),
-                        make_cg_color(space, c1[0], c1[1], c1[2], 0.46),
+                    // Ambient base edges (~48% alpha) + clockwise staggered luminous wave edges
+                    // (strictly 4 thin strips; zero full-screen mask or diagonal texture rotation).
+                    let hi_colors = make_color_stops(hi, 0.85);
+                    let kf_vals = [
+                        cf_f64(0.05),
+                        cf_f64(0.92),
+                        cf_f64(0.05),
+                        cf_f64(0.0),
+                        cf_f64(0.05),
                     ];
-                    let col_ptrs: Vec<*const c_void> =
-                        cols.iter().map(|c| c.as_ptr().cast_const()).collect();
-                    let col_arr = cf_array(&col_ptrs);
+                    let kf_val_ptrs: Vec<*const c_void> =
+                        kf_vals.iter().map(|n| n.as_ptr()).collect();
+                    let kf_vals_arr = cf_array(&kf_val_ptrs);
 
-                    let locs = [0.0, 0.22, 0.38, 0.50, 0.62, 0.78, 1.0];
-                    let loc_objs: Vec<OwnedCf> = locs.iter().map(|&v| cf_f64(v)).collect();
-                    let loc_ptrs: Vec<*const c_void> =
-                        loc_objs.iter().map(|n| n.as_ptr()).collect();
-                    let loc_arr = cf_array(&loc_ptrs);
+                    let kf_times = [
+                        cf_f64(0.0),
+                        cf_f64(0.18),
+                        cf_f64(0.45),
+                        cf_f64(0.75),
+                        cf_f64(1.0),
+                    ];
+                    let kf_time_ptrs: Vec<*const c_void> =
+                        kf_times.iter().map(|n| n.as_ptr()).collect();
+                    let kf_times_arr = cf_array(&kf_time_ptrs);
 
-                    let _: () = msg_send![conic, setColors: col_arr.as_ptr()];
-                    let _: () = msg_send![conic, setLocations: loc_arr.as_ptr()];
+                    for (idx, (edge_rect, start_pt, end_pt, rgb)) in edges.into_iter().enumerate() {
+                        let base: *mut AnyObject = msg_send![cls_grad, layer];
+                        let _: () = msg_send![base, setGeometryFlipped: false];
+                        let _: () = msg_send![base, setContentsScale: backing_scale];
+                        let _: () = msg_send![base, setFrame: edge_rect];
+                        let base_colors = make_color_stops(rgb, 0.52);
+                        let _: () = msg_send![base, setColors: base_colors.as_ptr()];
+                        let _: () = msg_send![base, setLocations: locs_arr.as_ptr()];
+                        let _: () = msg_send![base, setStartPoint: start_pt];
+                        let _: () = msg_send![base, setEndPoint: end_pt];
+                        let _: () = msg_send![root, addSublayer: base];
 
-                    let kp = cf_string(c"transform.rotation.z");
-                    let anim: *mut AnyObject =
-                        msg_send![cls_anim, animationWithKeyPath: kp.as_ptr()];
-                    let from_v = cf_f64(0.0);
-                    let to_v = cf_f64(-std::f64::consts::TAU);
-                    let _: () = msg_send![anim, setFromValue: from_v.as_ptr()];
-                    let _: () = msg_send![anim, setToValue: to_v.as_ptr()];
-                    let _: () = msg_send![anim, setDuration: FLOWING_CYCLE_SECS];
-                    let _: () = msg_send![anim, setRepeatCount: f32::INFINITY];
-                    let _: () = msg_send![anim, setRemovedOnCompletion: false];
-                    if let Some(tf_cls) = cls_tf {
-                        let tf_name = cf_string(c"linear");
-                        let tf: *mut AnyObject =
-                            msg_send![tf_cls, functionWithName: tf_name.as_ptr()];
-                        if !tf.is_null() {
-                            let _: () = msg_send![anim, setTimingFunction: tf];
+                        let wave: *mut AnyObject = msg_send![cls_grad, layer];
+                        let _: () = msg_send![wave, setGeometryFlipped: false];
+                        let _: () = msg_send![wave, setContentsScale: backing_scale];
+                        let _: () = msg_send![wave, setFrame: edge_rect];
+                        let _: () = msg_send![wave, setColors: hi_colors.as_ptr()];
+                        let _: () = msg_send![wave, setLocations: locs_arr.as_ptr()];
+                        let _: () = msg_send![wave, setStartPoint: start_pt];
+                        let _: () = msg_send![wave, setEndPoint: end_pt];
+                        let _: () = msg_send![wave, setOpacity: 0.0f32];
+
+                        if let Some(kf_cls) = cls_kf {
+                            let kp = cf_string(c"opacity");
+                            let anim: *mut AnyObject =
+                                msg_send![kf_cls, animationWithKeyPath: kp.as_ptr()];
+                            let _: () = msg_send![anim, setValues: kf_vals_arr.as_ptr()];
+                            let _: () = msg_send![anim, setKeyTimes: kf_times_arr.as_ptr()];
+                            let _: () = msg_send![anim, setDuration: FLOWING_CYCLE_SECS];
+                            // Stagger clockwise: Top -> Right -> Bottom -> Left
+                            let phase_offset =
+                                ((4 - idx) % 4) as f64 * (FLOWING_CYCLE_SECS * 0.25);
+                            let _: () = msg_send![anim, setTimeOffset: phase_offset];
+                            let _: () = msg_send![anim, setRepeatCount: f32::INFINITY];
+                            let _: () = msg_send![anim, setRemovedOnCompletion: false];
+                            if !ease_tf.is_null() {
+                                let _: () = msg_send![anim, setTimingFunction: ease_tf];
+                            }
+                            let anim_key = cf_string(c"entangleGlowFlowWave");
+                            let _: () =
+                                msg_send![wave, addAnimation: anim, forKey: anim_key.as_ptr()];
                         }
+                        let _: () = msg_send![root, addSublayer: wave];
                     }
-                    let anim_key = cf_string(c"entangleGlowFlow");
-                    let _: () = msg_send![conic, addAnimation: anim, forKey: anim_key.as_ptr()];
-                    conic
                 }
-            };
-
-            let _: () = msg_send![content_layer, setContentsScale: backing_scale];
-            let _: () = msg_send![container, addSublayer: content_layer];
-            let _: () = msg_send![container, setMask: mask_layer];
-            let _: () = msg_send![root, addSublayer: container];
+            }
 
             if let Some(tx) = cls_tx {
                 let _: () = msg_send![tx, commit];

@@ -1016,7 +1016,7 @@ where
         &displays,
     );
     let target_bitrate_kbps = Arc::new(AtomicU32::new(8_000));
-    let preset_fps = Arc::new(AtomicU8::new(45));
+    let preset_fps = Arc::new(AtomicU8::new(60));
     // 0 = auto (follow quality preset); otherwise explicit user FPS cap in 5..=60.
     let user_fps_cap = Arc::new(AtomicU8::new(0));
     let force_keyframe = Arc::new(AtomicBool::new(true));
@@ -1026,6 +1026,7 @@ where
     // Dedicated blocking capture + encode thread
     let v_running = running.clone();
     let v_capturer = capturer.clone();
+    let v_displays = displays_shared.clone();
     let v_display = active_display_id.clone();
     let v_bitrate = target_bitrate_kbps.clone();
     let v_preset_fps = preset_fps.clone();
@@ -1039,6 +1040,7 @@ where
         let mut streaming_supported = true;
         let mut capture_disp_id: u32 = 0;
         let mut capture_fps: u8 = 0;
+        let mut capture_target_dims: Option<(u32, u32)> = None;
         let mut encoder: Option<Box<dyn VideoEncoder>> = None;
         let mut enc_dims = (0u32, 0u32);
         let mut enc_codec = VideoCodecKind::H264;
@@ -1066,16 +1068,43 @@ where
             } else {
                 *v_codec.read()
             };
+            let (vp_w, vp_h) = *v_vp.read();
+            let clamped_vp_w = vp_w.clamp(640, 2560);
+            let clamped_vp_h = vp_h.clamp(360, 1440);
+            let desired_target_dims = {
+                let d_list = v_displays.read();
+                d_list
+                    .iter()
+                    .find(|d| d.id == disp_id)
+                    .or_else(|| d_list.first())
+                    .map(|d| {
+                        compute_viewport_target_dims(
+                            d.width,
+                            d.height,
+                            clamped_vp_w,
+                            clamped_vp_h,
+                            100,
+                        )
+                    })
+            };
 
             if streaming_supported
-                && (capture_stream.is_none() || capture_disp_id != disp_id || capture_fps != fps_cap)
+                && (capture_stream.is_none()
+                    || capture_disp_id != disp_id
+                    || capture_fps != fps_cap
+                    || capture_target_dims != desired_target_dims)
             {
                 capture_stream = None;
-                match v_capturer.open_stream(disp_id, fps_cap) {
+                match v_capturer.open_stream_with_target_size(
+                    disp_id,
+                    fps_cap,
+                    desired_target_dims,
+                ) {
                     Ok(Some(s)) => {
                         capture_stream = Some(s);
                         capture_disp_id = disp_id;
                         capture_fps = fps_cap;
+                        capture_target_dims = desired_target_dims;
                         v_kf.store(true, Ordering::Relaxed);
                     }
                     Ok(None) => {
@@ -1111,31 +1140,39 @@ where
                 }
             };
 
-            let (vp_w, vp_h) = *v_vp.read();
+            let is_streaming = capture_stream.is_some();
+            let kf_req = v_kf.swap(false, Ordering::Relaxed) || frame_id == 0;
+            if is_streaming
+                && fps_cap < 60
+                && !kf_req
+                && last_sent_at.elapsed() < Duration::from_micros(900_000 / u64::from(fps_cap))
+            {
+                if let Some(s) = capture_stream.as_ref() {
+                    s.recycle_buffer(raw.rgba);
+                }
+                continue;
+            }
+
             let (tw, th) = compute_viewport_target_dims(
                 raw.width,
                 raw.height,
-                vp_w.clamp(640, 2560),
-                vp_h.clamp(360, 1440),
+                clamped_vp_w,
+                clamped_vp_h,
                 100,
             );
             let (out_w, out_h, scaled) =
                 scale_rgba_cow(&raw.rgba, raw.width, raw.height, tw, th);
 
-            // Skip completely static duplicate frames unless keyframe is requested or 2s keepalive elapsed
-            let kf_req = v_kf.swap(false, Ordering::Relaxed) || frame_id == 0;
-            if capture_stream.is_some()
-                && fps_cap < 60
-                && !kf_req
-                && last_sent_at.elapsed() < Duration::from_micros(900_000 / u64::from(fps_cap))
-            {
-                continue;
+            // In hardware streaming mode (SCStream / DXGI), every delivered frame is an OS
+            // compositor update; only fingerprint in polling fallback mode.
+            if !is_streaming {
+                let fp = frame_fingerprint(&scaled, out_w, out_h);
+                if !kf_req && last_fp == Some(fp) && last_sent_at.elapsed() < Duration::from_secs(2)
+                {
+                    continue;
+                }
+                last_fp = Some(fp);
             }
-            let fp = frame_fingerprint(&scaled, out_w, out_h);
-            if !kf_req && last_fp == Some(fp) && last_sent_at.elapsed() < Duration::from_secs(2) {
-                continue;
-            }
-            last_fp = Some(fp);
 
             if encoder.is_none()
                 || enc_dims != (out_w, out_h)
@@ -1169,6 +1206,10 @@ where
                     }
                     Err(e) => {
                         tracing::warn!("web video encoder init failed: {e}");
+                        drop(scaled);
+                        if let Some(s) = capture_stream.as_ref() {
+                            s.recycle_buffer(raw.rgba);
+                        }
                         std::thread::sleep(Duration::from_millis(200));
                         continue;
                     }
@@ -1176,6 +1217,10 @@ where
             }
 
             let Some(enc) = encoder.as_mut() else {
+                drop(scaled);
+                if let Some(s) = capture_stream.as_ref() {
+                    s.recycle_buffer(raw.rgba);
+                }
                 continue;
             };
             enc.set_bitrate_kbps(bitrate);
@@ -1201,6 +1246,12 @@ where
                     None
                 }
             };
+
+            // Recycle raw capture buffer back to the stream pool immediately after encoding.
+            drop(scaled);
+            if let Some(s) = capture_stream.as_ref() {
+                s.recycle_buffer(raw.rgba);
+            }
 
             if let Some(pkt) = pkt {
                 frame_id = frame_id.wrapping_add(1);
@@ -1337,7 +1388,7 @@ where
                         "ultra" => (14_000, 60),
                         "balanced" => (6_000, 30),
                         "low_latency" => (3_500, 45),
-                        _ => (8_000, 45), // auto
+                        _ => (8_000, 60), // auto
                     };
                     target_bitrate_kbps.store(br, Ordering::Relaxed);
                     preset_fps.store(fps, Ordering::Relaxed);

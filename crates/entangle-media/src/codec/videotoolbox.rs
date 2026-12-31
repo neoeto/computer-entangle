@@ -818,6 +818,9 @@ impl VideoEncoder for VideoToolboxEncoder {
     }
 
     fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        if self.bitrate_kbps == bitrate_kbps {
+            return;
+        }
         self.bitrate_kbps = bitrate_kbps;
         unsafe {
             let bitrate_bps: i32 = bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;

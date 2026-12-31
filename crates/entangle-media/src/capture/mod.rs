@@ -86,6 +86,18 @@ pub trait ScreenCapturer: Send + Sync {
         Ok(None)
     }
 
+    /// Open a persistent hardware-backed stream optionally downscaled on the OS compositor GPU
+    /// to `target_dims` (`(width, height)` in pixels) before copying to CPU memory.
+    /// Backends without compositor-side scaling fall back to `open_stream`.
+    fn open_stream_with_target_size(
+        &self,
+        display_id: u32,
+        max_fps: u8,
+        _target_dims: Option<(u32, u32)>,
+    ) -> Result<Option<Box<dyn CaptureStream>>, MediaError> {
+        self.open_stream(display_id, max_fps)
+    }
+
     /// Open the native desktop stream, converting HDR to the existing SDR pixel format.
     fn open_desktop_stream(
         &self,

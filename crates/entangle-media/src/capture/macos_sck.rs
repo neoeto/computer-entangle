@@ -330,14 +330,17 @@ unsafe fn copy_pixel_buffer_bgra_to_rgba(
         }
         let total = row_bytes.checked_mul(height)?;
         let mut rgba = shared.take_buffer(total);
-        rgba.resize(total, 0);
+        // Write directly into spare capacity without a redundant 24–60 MB zero-fill pass.
+        let dst = &mut rgba.spare_capacity_mut()[..total];
 
         for y in 0..height {
             let src_row =
                 unsafe { std::slice::from_raw_parts(base.add(y * bytes_per_row), row_bytes) };
-            let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-            bgra_row_to_rgba(src_row, dst_row);
+            let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+            bgra_row_to_rgba_uninit(src_row, dst_row);
         }
+        // SAFETY: Every byte in `0..total` was initialized row-by-row above.
+        unsafe { rgba.set_len(total) };
 
         Some(PendingFrame {
             width: width as u32,
@@ -354,7 +357,7 @@ unsafe fn copy_pixel_buffer_bgra_to_rgba(
 }
 
 #[inline]
-fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
+fn bgra_row_to_rgba_uninit(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
     debug_assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "aarch64")]
     {
@@ -365,32 +368,29 @@ fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
             unsafe {
                 let bgra = vld4q_u8(src.as_ptr().add(offset));
                 let rgba = uint8x16x4_t(bgra.2, bgra.1, bgra.0, bgra.3);
-                vst4q_u8(dst.as_mut_ptr().add(offset), rgba);
+                vst4q_u8(dst.as_mut_ptr().add(offset).cast::<u8>(), rgba);
             }
             offset += 64;
         }
         if offset < len {
-            bgra_row_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
+            bgra_row_to_rgba_scalar_uninit(&src[offset..], &mut dst[offset..]);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        bgra_row_to_rgba_scalar(src, dst);
+        bgra_row_to_rgba_scalar_uninit(src, dst);
     }
 }
 
 #[inline]
-fn bgra_row_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
-    for (src_px, dst_px) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-    {
-        dst_px[0] = src_px[2];
-        dst_px[1] = src_px[1];
-        dst_px[2] = src_px[0];
-        dst_px[3] = src_px[3];
+fn bgra_row_to_rgba_scalar_uninit(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    let mut offset = 0usize;
+    while offset + 4 <= src.len() {
+        dst[offset].write(src[offset + 2]);
+        dst[offset + 1].write(src[offset + 1]);
+        dst[offset + 2].write(src[offset]);
+        dst[offset + 3].write(src[offset + 3]);
+        offset += 4;
     }
 }
 
@@ -661,6 +661,7 @@ pub(crate) fn open_sck_stream(
         }
         let _: () = msg_send![obj, setWidth: out_w];
         let _: () = msg_send![obj, setHeight: out_h];
+        let _: () = msg_send![obj, setScalesToFit: true];
         let _: () = msg_send![obj, setPixelFormat: K_CV_PIXEL_FORMAT_32_BGRA];
         let _: () = msg_send![obj, setShowsCursor: false];
         let _: () = msg_send![obj, setQueueDepth: 3isize];
@@ -1036,8 +1037,9 @@ mod tests {
         for i in 0..19u8 {
             src.extend_from_slice(&[i * 3, i * 5 + 1, i * 7 + 2, 200 + i]);
         }
-        let mut dst = vec![0u8; src.len()];
-        bgra_row_to_rgba(&src, &mut dst);
+        let mut dst = Vec::<u8>::with_capacity(src.len());
+        bgra_row_to_rgba_uninit(&src, &mut dst.spare_capacity_mut()[..src.len()]);
+        unsafe { dst.set_len(src.len()) };
 
         for i in 0..19usize {
             let s = &src[i * 4..(i + 1) * 4];
