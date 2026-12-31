@@ -177,23 +177,26 @@ pub fn i420_to_nv12(
     let w = width & !1;
     let h = height & !1;
     let mut y = vec![0u8; w * h];
-    for row in 0..h {
-        let src = &y_src[row * y_stride..row * y_stride + w];
-        y[row * w..(row + 1) * w].copy_from_slice(src);
+    if y_stride == w {
+        y.copy_from_slice(&y_src[..w * h]);
+    } else {
+        y.par_chunks_exact_mut(w).enumerate().for_each(|(row, dst)| {
+            let src = &y_src[row * y_stride..row * y_stride + w];
+            dst.copy_from_slice(src);
+        });
     }
 
     let uv_w = w / 2;
     let uv_h = h / 2;
     let mut uv = vec![0u8; w * uv_h];
-    for row in 0..uv_h {
+    uv.par_chunks_exact_mut(w).enumerate().for_each(|(row, dst)| {
         let u_row = &u_src[row * u_stride..row * u_stride + uv_w];
         let v_row = &v_src[row * v_stride..row * v_stride + uv_w];
-        let dst = &mut uv[row * w..(row + 1) * w];
         for col in 0..uv_w {
             dst[col * 2] = u_row[col];
             dst[col * 2 + 1] = v_row[col];
         }
-    }
+    });
     (y, uv)
 }
 

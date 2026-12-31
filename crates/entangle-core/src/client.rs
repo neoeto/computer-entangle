@@ -15,7 +15,7 @@ use entangle_identity::{
 use entangle_input::{ClipboardBridge, LocalClipboardUpdate};
 use entangle_media::{
     AudioPlayer, DecodedFrame, FramePixels, Mp4VideoRecorder, VideoDecoder,
-    codec::lossless::LosslessRgbaDecoder, create_video_decoder, supported_video_codecs,
+    codec::lossless::LosslessRgbaDecoder, create_video_decoder, supported_decode_codecs,
 };
 use entangle_proto::{
     AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ConsoleSessionStatus, ControlMessage,
@@ -803,7 +803,7 @@ impl ClientSessionHandle {
             .unwrap_or(1);
         let active_display = Arc::new(AtomicU32::new(primary_display));
         let viewer_refresh = Arc::new(AtomicU8::new(0));
-        let local_codecs = supported_video_codecs();
+        let local_codecs = supported_decode_codecs();
         let chosen_codec = req
             .preferred_codec
             .filter(|c| {

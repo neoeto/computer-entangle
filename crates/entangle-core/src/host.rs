@@ -21,7 +21,7 @@ use entangle_media::{
     NativeScreenCapturer, NextFrame, ScreenCapturer, SystemAudioCapturer, VideoEncoder,
     VirtualDisplayGuard, VirtualDisplaySpec, abr::HighRefresh, codec::lossless::LosslessRgbaEncoder,
     codec::openh264_codec::OpenH264Encoder, compute_viewport_target_dims, create_video_encoder,
-    frame_fingerprint, scale_rgba_cow, supported_video_codecs,
+    frame_fingerprint, scale_rgba_cow, supported_encode_codecs,
 };
 use entangle_proto::{
     AnnotationCommand, AuthMethod, BiStreamKind, ChromaMode, ControlMessage, DisplayInfo,
@@ -851,7 +851,7 @@ async fn handle_incoming_session(
     let caps = HostCapabilities {
         os: OsKind::current(),
         host_name,
-        supported_video_codecs: supported_video_codecs(),
+        supported_video_codecs: supported_encode_codecs(),
         supports_audio: effective_perms.allow_audio,
         supports_file_transfer: effective_perms.allow_file_transfer,
         supports_clipboard: effective_perms.allow_clipboard,

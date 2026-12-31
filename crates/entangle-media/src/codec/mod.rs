@@ -150,8 +150,13 @@ pub fn create_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecode
             }
             #[cfg(target_os = "windows")]
             {
-                if let Ok(mft) = media_foundation::MftVideoDecoder::new(VideoCodecKind::H264) {
-                    return Ok(Box::new(mft));
+                match media_foundation::MftVideoDecoder::new(VideoCodecKind::H264) {
+                    Ok(mft) => return Ok(Box::new(mft)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Windows MFT H.264 decoder unavailable, falling back to OpenH264: {e}"
+                        );
+                    }
                 }
             }
             let sw = openh264_codec::OpenH264Decoder::new()?;
@@ -166,8 +171,11 @@ pub fn create_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecode
             }
             #[cfg(target_os = "windows")]
             {
-                if let Ok(mft) = media_foundation::MftVideoDecoder::new(VideoCodecKind::H265) {
-                    return Ok(Box::new(mft));
+                match media_foundation::MftVideoDecoder::new(VideoCodecKind::H265) {
+                    Ok(mft) => return Ok(Box::new(mft)),
+                    Err(e) => {
+                        tracing::warn!("Windows MFT H.265 decoder unavailable: {e}");
+                    }
                 }
             }
             Err(MediaError::Codec(
@@ -177,8 +185,8 @@ pub fn create_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecode
     }
 }
 
-/// Report supported codecs on this platform in preference order.
-pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
+/// Report supported video codecs for **encoding** (host side) in preference order.
+pub fn supported_encode_codecs() -> Vec<VideoCodecKind> {
     #[cfg(target_os = "macos")]
     {
         vec![
@@ -190,7 +198,7 @@ pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
     }
     #[cfg(target_os = "windows")]
     {
-        if media_foundation::has_hevc_mft_support() {
+        if media_foundation::has_hevc_encoder_support() {
             vec![
                 VideoCodecKind::H265,
                 VideoCodecKind::H264,
@@ -213,4 +221,49 @@ pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
             VideoCodecKind::RawRgba,
         ]
     }
+}
+
+/// Report supported video codecs for **decoding** (controller side) in preference order.
+/// Only advertises H.265 when hardware-accelerated HEVC decoding is actually available so
+/// controllers do not fall into a slow software HEVC decoder.
+pub fn supported_decode_codecs() -> Vec<VideoCodecKind> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            VideoCodecKind::H265,
+            VideoCodecKind::H264,
+            VideoCodecKind::LosslessRgba,
+            VideoCodecKind::RawRgba,
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if media_foundation::has_hevc_decoder_support() {
+            vec![
+                VideoCodecKind::H265,
+                VideoCodecKind::H264,
+                VideoCodecKind::LosslessRgba,
+                VideoCodecKind::RawRgba,
+            ]
+        } else {
+            vec![
+                VideoCodecKind::H264,
+                VideoCodecKind::LosslessRgba,
+                VideoCodecKind::RawRgba,
+            ]
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        vec![
+            VideoCodecKind::H264,
+            VideoCodecKind::LosslessRgba,
+            VideoCodecKind::RawRgba,
+        ]
+    }
+}
+
+/// Report supported codecs on this platform in preference order (defaults to host encode codecs).
+pub fn supported_video_codecs() -> Vec<VideoCodecKind> {
+    supported_encode_codecs()
 }

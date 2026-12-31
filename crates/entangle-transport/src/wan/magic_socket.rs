@@ -116,8 +116,24 @@ impl fmt::Debug for MagicRouter {
 
 impl MagicRouter {
     pub fn bind(bind_addr: SocketAddr) -> io::Result<Arc<Self>> {
-        let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-        std_sock.set_nonblocking(true)?;
+        let domain = match bind_addr {
+            SocketAddr::V4(_) => socket2::Domain::IPV4,
+            SocketAddr::V6(_) => socket2::Domain::IPV6,
+        };
+        let sock = socket2::Socket::new(
+            domain,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        // Match quinn-udp's production buffer sizing (2 MiB) so Windows Winsock's 64 KiB
+        // default UDP buffer does not overflow and drop high-bitrate video keyframe bursts.
+        const DESIRED_UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
+        let _ = sock.set_recv_buffer_size(DESIRED_UDP_BUF_BYTES);
+        let _ = sock.set_send_buffer_size(DESIRED_UDP_BUF_BYTES);
+        sock.set_nonblocking(true)?;
+        sock.bind(&bind_addr.into())?;
+
+        let std_sock: std::net::UdpSocket = sock.into();
         let local_addr = std_sock.local_addr()?;
         let udp = Arc::new(UdpSocket::from_std(std_sock)?);
 
@@ -386,28 +402,40 @@ impl AsyncUdpSocket for MagicUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
+        let max_count = bufs.len().min(meta.len());
+        if max_count == 0 {
             return Poll::Ready(Ok(0));
         }
 
-        // 1. Drain any incoming relayed QUIC datagram first
-        if let Some((src_virtual, payload)) = self.router.inbound_relayed.lock().pop_front() {
-            let len = payload.len().min(bufs[0].len());
-            bufs[0][..len].copy_from_slice(&payload[..len]);
-            meta[0] = RecvMeta {
-                addr: src_virtual,
-                len,
-                stride: len,
-                ecn: None,
-                dst_ip: None,
-            };
-            return Poll::Ready(Ok(1));
+        // 1. Drain any incoming relayed QUIC datagrams first (batched up to `max_count`)
+        let mut count = 0usize;
+        {
+            let mut q = self.router.inbound_relayed.lock();
+            while count < max_count {
+                let Some((src_virtual, payload)) = q.pop_front() else {
+                    break;
+                };
+                let len = payload.len().min(bufs[count].len());
+                bufs[count][..len].copy_from_slice(&payload[..len]);
+                meta[count] = RecvMeta {
+                    addr: src_virtual,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                count += 1;
+            }
+        }
+        if count > 0 {
+            return Poll::Ready(Ok(count));
         }
 
         // Register waker so incoming Cloudflare WSS relay frames wake quinn promptly
         *self.router.recv_waker.lock() = Some(cx.waker().clone());
 
-        // 2. Poll underlying real UDP socket (intercepting STUN and ENTP/ENTA punch packets)
+        // 2. Poll underlying real UDP socket (intercepting STUN and ENTP/ENTA punch packets),
+        // then opportunistically batch-drain any additional ready datagrams in one poll.
         loop {
             let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[0]);
             match self.router.udp.poll_recv_from(cx, &mut read_buf) {
@@ -424,26 +452,57 @@ impl AsyncUdpSocket for MagicUdpSocket {
                             ecn: None,
                             dst_ip: None,
                         };
-                        return Poll::Ready(Ok(1));
+                        count = 1;
+                        while count < max_count {
+                            match self.router.udp.try_recv_from(&mut bufs[count]) {
+                                Ok((n, next_src)) => {
+                                    if let Some(next_addr) = self
+                                        .router
+                                        .handle_incoming_udp_packet(next_src, &bufs[count][..n])
+                                    {
+                                        meta[count] = RecvMeta {
+                                            addr: next_addr,
+                                            len: n,
+                                            stride: n,
+                                            ecn: None,
+                                            dst_ip: None,
+                                        };
+                                        count += 1;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                // On Windows, unconnected UDP sockets may surface WSAECONNRESET
+                                // from stray ICMP Port Unreachable packets; keep draining.
+                                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        return Poll::Ready(Ok(count));
                     }
                     // Packet was internal STUN or hole-punch control; keep polling
                 }
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
                     // Double-check relay queue to avoid lost wakeups between pop and waker registration
-                    if let Some((src_virtual, payload)) =
-                        self.router.inbound_relayed.lock().pop_front()
-                    {
-                        let len = payload.len().min(bufs[0].len());
-                        bufs[0][..len].copy_from_slice(&payload[..len]);
-                        meta[0] = RecvMeta {
+                    let mut q = self.router.inbound_relayed.lock();
+                    while count < max_count {
+                        let Some((src_virtual, payload)) = q.pop_front() else {
+                            break;
+                        };
+                        let len = payload.len().min(bufs[count].len());
+                        bufs[count][..len].copy_from_slice(&payload[..len]);
+                        meta[count] = RecvMeta {
                             addr: src_virtual,
                             len,
                             stride: len,
                             ecn: None,
                             dst_ip: None,
                         };
-                        return Poll::Ready(Ok(1));
+                        count += 1;
+                    }
+                    if count > 0 {
+                        return Poll::Ready(Ok(count));
                     }
                     return Poll::Pending;
                 }
